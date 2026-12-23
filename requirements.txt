@@ -1,0 +1,17 @@
+# RetroSyn 模型提供后端依赖（骨架阶段）
+# 生产按 docs/retrosyn/09-inference-service.md：Python 3.9 + torch 2.2.2 + PyG + rdkit 2023.9.6 + syntheseus 0.8.0
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.29,<1.0
+python-multipart>=0.0.9
+pydantic>=2.6,<3.0
+# 模型与化学核心依赖（安装顺序参考原 F:\retrochimera\web\requirements.txt，核心源码已复制在 core/）
+# torch==2.2.2
+# torchvision==0.17.2
+# numpy==1.26.4
+# torch-geometric==2.5.2
+# rdkit==2023.9.6
+# rdchiral
+# syntheseus==0.8.0
+# syntheseus-graphium==0.1.0
+# -e ./core
+# OCR（后续启用）：rapidocr-onnxruntime / paddleocr 等
