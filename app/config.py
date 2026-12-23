@@ -19,7 +19,7 @@ class Settings:
 
     host: str = os.environ.get("RETROSIN_HOST", "0.0.0.0")
     port: int = int(os.environ.get("RETROSIN_PORT", "8001"))
-    models_dir: Path = Path(os.environ.get("RETROSIN_MODELS_DIR", "models"))
+    models_dir: Path = Path(os.environ.get("RETROSIN_MODELS_DIR") or (Path(__file__).resolve().parent.parent / "models"))
     default_model: str = os.environ.get("RETROSIN_DEFAULT_MODEL", "uspto50k")
     protocol_version: int = 1
     auth_token: str = os.environ.get("RETROSIN_INFER_TOKEN", "")

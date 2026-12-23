@@ -23,3 +23,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8001
 
 当前骨架 `/v1/health` 返回服务/协议版本，`/v1/models` 检查 `models/` 下模型目录是否存在。
 模型完整依赖/权重/OCR 在后续阶段接入，详见 `../docs/retrosyn/09-inference-service.md`。
+
+
+## 当前已实现的 RSIP 端点
+
+- `GET /v1/health`、`GET /v1/models`（含 `runtime` 状态）
+- `POST /v1/models/load`（`{"model":"uspto50k","forward":false}`，同步加载；模型未下载时返回 503）
+- `POST /v1/chem/parse|depict|descriptors|ocr`
+- `POST /v1/jobs`（`predict` / `search`）、`GET /v1/jobs/{id}`、`POST /v1/jobs/{id}/cancel`
+
+配置 `RETROSIN_INFER_TOKEN` 后，除 `/v1/health` 外所有 `/v1/*` 端点必须携带
+`Authorization: Bearer <token>`。模型权重放在 `RETROSIN_MODELS_DIR`（默认 `./models`，不入库）。
+作业在内存中保留 1 小时；模型未加载时提交会立即以 `failed` 返回「模型未就绪」。
