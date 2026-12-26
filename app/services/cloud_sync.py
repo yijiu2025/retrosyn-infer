@@ -477,25 +477,35 @@ def poll_device_auth(device_code: str) -> Dict[str, Any]:
     return {"ok": True, "status": "authorized", **out}
 
 
-def login_with_password(account: str, password: str, url: str = "") -> Dict[str, Any]:
-    """一方客户端正常登录：账号/邮箱 + 密码换取 OAuth 2.1 令牌并同步共享数据。"""
+def adopt_tokens(access_token: str, refresh_token: str = "", expires_in: Any = 0, url: str = "") -> Dict[str, Any]:
+    """接收通用 oauth21 登录界面下发的 OAuth 2.1 令牌，验证后同步共享数据。
+
+    登录 UI 完全复用 oauth-web/oauth21（本地同源 iframe），这里只负责在服务端
+    校验令牌有效性、持久化并绑定算力节点，不自行实现任何登录表单或密码校验。
+    """
+    access = str(access_token or "").strip()
+    if not access:
+        raise RuntimeError("登录响应缺少 accessToken")
     base = normalize_server(url or server())
-    code, body = _request(
-        "POST",
-        "/api/retrosyn/v1/auth/login",
-        {"account": str(account or "").strip(), "password": str(password or "")},
-        base=base,
-        timeout=12.0,
-    )
+    # 先向目标服务器验证令牌，避免把无效/错服务器令牌写入本机
+    code, body = _request("GET", "/api/retrosyn/v1/me", token=access, base=base, timeout=12.0)
     if code != 200:
-        raise RuntimeError(_msg(body) or f"登录失败 HTTP {code}")
-    data = _unwrap(body)
-    if not data.get("access_token"):
-        raise RuntimeError("服务器未返回访问令牌")
-    _save_tokens(data, base)
+        raise RuntimeError(_msg(body) or f"云端令牌校验失败 HTTP {code}")
+    try:
+        expires = float(expires_in or 0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    _save_tokens(
+        {
+            "access_token": access,
+            "refresh_token": refresh_token,
+            "expires_in": expires or 3600,
+        },
+        base,
+    )
     status(sync=True)
     node = ensure_node_token()
-    event_log.log_event("info", "cloud", "已通过账号密码登录云端并同步共享数据")
+    event_log.log_event("info", "cloud", "已通过通用 oauth21 登录界面接入云端并同步共享数据")
     out = status(sync=False)
     out["node_binding"] = node
     return {"ok": True, "status": "authorized", **out}

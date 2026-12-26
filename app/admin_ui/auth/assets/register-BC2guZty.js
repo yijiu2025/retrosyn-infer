@@ -1,0 +1,1 @@
+import{E as e,P as t,W as n}from"./form-vendor-CX8_t45D.js";import{t as r}from"./StandardRegister-TaztcDLz.js";var i=t({__name:`index`,setup(t){return(t,i)=>(n(),e(r,{device:`tablet`}))}});export{i as default};

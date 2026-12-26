@@ -461,13 +461,15 @@ def cloud_refresh_endpoint() -> dict:
     return {"ok": True, "endpoint": res, "status": cloud_sync.status(sync=False)}
 
 
-@router.post("/cloud/login")
-def cloud_password_login(body: Dict[str, Any]) -> dict:
+@router.post("/cloud/adopt-token")
+def cloud_adopt_token(body: Dict[str, Any]) -> dict:
+    """接收同源 oauth21 登录界面 postMessage 下发的 OAuth 2.1 令牌。"""
     data = body or {}
     try:
-        return cloud_sync.login_with_password(
-            str(data.get("account") or ""),
-            str(data.get("password") or ""),
+        return cloud_sync.adopt_tokens(
+            str(data.get("access_token") or ""),
+            str(data.get("refresh_token") or ""),
+            data.get("expires_in") or 0,
             str(data.get("server") or ""),
         )
     except ValueError as exc:

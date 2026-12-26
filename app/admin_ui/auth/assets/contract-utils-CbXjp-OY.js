@@ -1,0 +1,1 @@
+import{w as e}from"./form-vendor-CX8_t45D.js";function t(t,n,r,i){return{value:e({get:()=>t.value??``,set:e=>{t.value=e}}),attrs:n,invalid:r,error:i}}function n(e){return(t,n)=>n===void 0?e(t):e(t,n)}function r(e){return e}export{t as n,n as r,r as t};

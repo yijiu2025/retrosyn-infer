@@ -12,9 +12,11 @@ from __future__ import annotations
 import os
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+import httpx
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -164,6 +166,59 @@ def create_app() -> FastAPI:
         if not index.is_file():
             return JSONResponse(status_code=503, content={"ok": False, "error": "管理后台静态文件缺失"})
         return FileResponse(str(index), media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+    # ---- 通用 OAuth 2.1 登录界面（本地集成 oauth-web/oauth21 生产产物） ----
+    AUTH_UI_DIR = ADMIN_UI_DIR / "auth"
+    if AUTH_UI_DIR.is_dir():
+        app.mount("/auth/assets", StaticFiles(directory=str(AUTH_UI_DIR / "assets")), name="auth-assets")
+
+    @app.get("/auth", include_in_schema=False)
+    @app.get("/auth/", include_in_schema=False)
+    @app.get("/auth/{rest:path}", include_in_schema=False)
+    async def auth_spa(rest: str = ""):
+        if not AUTH_UI_DIR.is_dir():
+            return JSONResponse(status_code=503, content={"ok": False, "error": "通用登录界面缺失"})
+        candidate = (AUTH_UI_DIR / rest).resolve() if rest else None
+        if candidate and candidate.is_file() and str(candidate).startswith(str(AUTH_UI_DIR.resolve())):
+            return FileResponse(str(candidate), headers={"Cache-Control": "no-store"})
+        index = AUTH_UI_DIR / "index.html"
+        return FileResponse(str(index), media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+    # ---- 同源 /api 代理：让本地集成的 oauth21 登录页直连当前云端地址 ----
+    # 只转发到 cloud_sync.server()（由固定公开地址发现控制），不接受任意目标 URL。
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False)
+    async def cloud_api_proxy(rest: str, request: Request):
+        base = cloud_sync.server()
+        target = base + "/api/" + rest
+        if request.url.query:
+            target += "?" + request.url.query
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in ("host", "content-length", "accept-encoding", "connection")
+        }
+        parsed = urllib.parse.urlparse(base)
+        headers["host"] = parsed.netloc
+        headers["origin"] = base
+        headers["referer"] = base + "/auth/"
+        body = await request.body()
+        try:
+            async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
+                resp = await client.request(request.method, target, headers=headers, content=body)
+        except httpx.HTTPError as exc:
+            return JSONResponse(status_code=502, content={"ok": False, "error": f"云端连接失败：{type(exc).__name__}"})
+        out = [
+            (k.encode("latin-1"), v.encode("latin-1"))
+            for k, v in resp.headers.items()
+            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding", "connection", "set-cookie")
+        ]
+        for cookie in resp.headers.get_list("set-cookie"):
+            # 去掉上游 Domain，否则浏览器会拒收非本机的 Cookie
+            parts = [p for p in cookie.split(";") if not p.strip().lower().startswith("domain=")]
+            out.append((b"set-cookie", ";".join(parts).encode("latin-1")))
+        result = Response(content=resp.content, status_code=resp.status_code)
+        result.raw_headers = out
+        return result
 
     @app.get("/", include_in_schema=False)
     async def root() -> dict:
