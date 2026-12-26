@@ -30,6 +30,18 @@ _CLAIM_WAIT_S = 20.0
 _BACKOFF_STEPS = (5.0, 10.0, 20.0, 40.0, 60.0)
 _MAX_FAILS = 5
 
+# 基础设施类故障可回队；任务参数/受限结构/模型未就绪等确定性错误直接终止
+_RETRIABLE_CODES = {
+    "WORKER_UNAVAILABLE",
+    "MODEL_LOAD_FAILED",
+    "WORKER_BAD_RESPONSE",
+    "WORKER_OOM",
+    "DEVICE_ERROR",
+    "INFER_TIMEOUT",
+}
+_DETERMINISTIC_CODES = {"BAD_REQUEST", "MODEL_NOT_READY", "INVALID_TASK", "INVALID_SMILES", "RESTRICTED"}
+_TRANSIENT_HINTS = ("oom", "out of memory", "memory", "terminated", "cuda", "device", "gpu", "timeout", "connection", "网络", "内存", "设备")
+
 
 def _json_safe(value: Any) -> Any:
     try:
@@ -508,9 +520,36 @@ class ProviderAgent:
         threading.Thread(
             target=self._request,
             args=("POST", f"/provider/jobs/{pjob_id}/fail"),
-            kwargs={"payload": {"lease_id": lease_id, "error": message[:500], "task_fingerprint": fingerprint}, "timeout": 8.0},
+            kwargs={
+                "payload": {
+                    "lease_id": lease_id,
+                    "error": message[:500],
+                    "error_code": "INVALID_TASK",
+                    "retriable": False,
+                    "task_fingerprint": fingerprint,
+                },
+                "timeout": 8.0,
+            },
             daemon=True,
         ).start()
+
+    @staticmethod
+    def _failure_payload(job: Any, lease_id: str, fingerprint: str) -> Dict[str, Any]:
+        code = str(getattr(job, "error_code", "") or "")
+        text = str(getattr(job, "error", "") or "")
+        low = text.lower()
+        retriable = code in _RETRIABLE_CODES or (
+            code in ("WORKER_ERROR", "INTERNAL") and any(h in low for h in _TRANSIENT_HINTS)
+        )
+        if code in _DETERMINISTIC_CODES:
+            retriable = False
+        return {
+            "lease_id": lease_id,
+            "error": text[:500] or "执行失败",
+            "error_code": code or ("RETROSIN_DEVICE_ERROR" if retriable else "RETROSIN_INVALID_TASK"),
+            "retriable": retriable,
+            "task_fingerprint": fingerprint,
+        }
 
     # ------------------------------------------------------------------ 结果 / 进度上报
     def _report_loop(self, gen: int) -> None:
@@ -575,7 +614,7 @@ class ProviderAgent:
 
         if status == "failed":
             kind, code, _d, msg = self._request(
-                "POST", base + "/fail", {"lease_id": lease_id, "error": (job.error or "执行失败")[:500], "task_fingerprint": fingerprint}, timeout=8.0
+                "POST", base + "/fail", self._failure_payload(job, lease_id, fingerprint), timeout=8.0
             )
             if kind == "ok" or code in (409, 410):
                 with self._lock:
@@ -589,7 +628,7 @@ class ProviderAgent:
         if status == "cancelled":
             reason = "本地任务优先，已释放回队" if job.preempted else (job.error or "已取消")
             kind, code, _d, msg = self._request(
-                "POST", base + "/release", {"lease_id": lease_id, "reason": reason, "task_fingerprint": fingerprint}, timeout=8.0
+                "POST", base + "/release", {"lease_id": lease_id, "reason": reason, "retriable": True, "task_fingerprint": fingerprint}, timeout=8.0
             )
             if kind == "ok" or code in (409, 410):
                 with self._lock:
