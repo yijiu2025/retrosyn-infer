@@ -882,7 +882,7 @@
     stopCloudPolling();
     var server = (state.cloud && state.cloud.server) || 'http://103.236.82.211:5005';
     openModal('登录云端账号 · 同步共享数据',
-      '<div class="field"><label>云端服务器地址</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://103.236.82.211:5005">' +
+      '<div class="field"><label>云端服务器地址</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://主机:5005">' +
       '<div class="hint">只保存本机 SQLite；登录走服务器 OAuth 2.1 设备授权，不做管理后台会话换签</div></div>' +
       '<div class="banner info"><div>登录后可自动同步积分、算力贡献与节点数据；不登录也能本地推理，但贡献与积分无法记录到云端。</div></div>' +
       '<div class="btn-row"><button class="btn primary" id="clStart">获取登录验证码</button></div>' +
@@ -913,6 +913,27 @@
     } catch (e) { toast(e.message, 'error'); }
   }
   window.rsCloudSync = syncCloud;
+
+  async function refreshCloudEndpoint() {
+    try {
+      var out = await api('/admin/api/cloud/endpoint/refresh', { method: 'POST' });
+      state.cloud = out.status;
+      updateCloudTopbar();
+      toast('已检查最新云端地址：' + state.cloud.server, 'ok');
+      loadPage(false);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  window.rsCloudRefreshEndpoint = refreshCloudEndpoint;
+
+  async function useAutoCloudServer() {
+    try {
+      state.cloud = await api('/admin/api/cloud/server/auto', { method: 'POST' });
+      updateCloudTopbar();
+      toast('已恢复自动获取最新云端地址：' + state.cloud.server, 'ok');
+      loadPage(false);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  window.rsCloudAutoServer = useAutoCloudServer;
 
   async function bindCloudNode() {
     try {
@@ -971,17 +992,22 @@
     var contrib = c.contribution || {};
     var html = '';
     if (!c.logged_in) {
+      var ep = c.endpoint || {};
+      var autoTag = ep.auto ? '<span class="pill green">自动获取最新地址</span>' : '<span class="pill orange">手动指定</span>';
       html = cloudBannerHtml() +
         '<div class="grid c2">' +
           '<div class="card"><div class="card-head"><h3 class="card-title">登录云端账号</h3><span class="card-sub">OAuth 2.1 设备授权，一次登录长期同步</span></div>' +
             '<ol class="cloud-steps">' +
-              '<li>确认服务器地址：<code>' + esc(c.server || 'http://103.236.82.211:5005') + '</code>（可在下方修改）</li>' +
+              '<li>云端地址：' + autoTag + ' <code>' + esc(c.server || '') + '</code>（来源：' + esc(ep.source || '本地缓存') + '，每 5 分钟自动检查更新）</li>' +
               '<li>点击「获取登录验证码」，打开验证页面并输入显示的验证码</li>' +
               '<li>在服务器网页登录并确认授权；本机自动获取令牌并拉取共享数据</li>' +
               '<li>开启「算力共享」时，自动签发归属该账号的节点令牌，贡献与积分自动记账</li>' +
             '</ol>' +
             '<div class="sep"></div>' +
-            '<div class="field"><label>云端服务器地址</label><div class="copy-box"><input id="acServer" type="text" value="' + esc(c.server || c.default_server || 'http://103.236.82.211:5005') + '"><button class="btn sm" id="acSaveServer">保存地址</button></div></div>' +
+            '<div class="btn-row" style="margin-bottom:10px"><button class="btn sm" id="acRefreshEp">↻ 立即检查最新地址</button>' +
+              (ep.auto ? '' : '<button class="btn sm" id="acAutoEp">恢复自动获取</button>') + '</div>' +
+            '<div class="field"><label>手动覆盖云端服务器地址（可选）</label><div class="copy-box"><input id="acServer" type="text" value="' + esc(c.server || c.default_server || '') + '" placeholder="http://主机:5005"><button class="btn sm" id="acSaveServer">手动指定</button></div>' +
+              '<div class="hint">留空自动获取时，换服务器只需更新固定公开配置文件，所有节点自动切换；手动指定后不再自动跟随</div></div>' +
             '<button class="btn primary" id="acLoginBtn">登录云端账号</button>' +
           '</div>' +
           '<div class="card"><div class="card-head"><h3 class="card-title">不登录会怎样？</h3></div>' +
@@ -1024,8 +1050,10 @@
         '</div>' +
         '<div class="card"><div class="card-head"><h3 class="card-title">节点令牌与共享算力</h3><div class="btn-row">' +
           '<button class="btn sm primary" id="acBindNode">自动绑定 / 修复节点令牌</button>' +
+          '<button class="btn sm" id="acRefreshEp">↻ 检查最新地址</button>' +
           '<button class="btn sm" onclick="rsNav(\'provider\')">前往算力共享 →</button></div></div>' +
-          '<div class="kv small"><span class="k">节点 ID</span><span class="mono">' + esc(c.node_public_id || '尚未自动签发') + '</span>' +
+          '<div class="kv small"><span class="k">云端地址</span><span>' + (c.endpoint && c.endpoint.auto ? '<span class="pill green">自动获取</span>' : '<span class="pill orange">手动指定</span>') + ' <span class="mono">' + esc(c.server) + '</span> <span class="muted">来源 ' + esc((c.endpoint && c.endpoint.source) || '本地缓存') + '</span></span>' +
+          '<span class="k">节点 ID</span><span class="mono">' + esc(c.node_public_id || '尚未自动签发') + '</span>' +
           '<span class="k">绑定方式</span><span>' + (c.provider_bound_mode === 'managed' ? '由当前账号自动签发，贡献自动计入积分' : (c.provider_bound_mode === 'manual' ? '手动填写的 Provider Token' : '未绑定；开启共享算力时会自动签发')) + '</span>' +
           '<span class="k">云端节点</span><span>' + (providers.length ? providers.map(function (p) { return '<span class="pill ' + (p.status === 'online' ? 'green' : '') + '">' + esc(p.name || p.publicId) + ' · ' + esc(p.status || 'offline') + '</span>'; }).join(' ') : '<span class="muted">暂无节点</span>') + '</span>' +
           '<span class="k">同步说明</span><span>每 60 秒自动同步一次账户与贡献；开启共享算力后自动绑定节点令牌并立即重连</span></div></div>' +
@@ -1037,14 +1065,17 @@
         var b2 = $('#acAutoSync'); if (b2) b2.addEventListener('click', toggleCloudAutoSync);
         var b3 = $('#acLogout'); if (b3) b3.addEventListener('click', logoutCloud);
         var b4 = $('#acBindNode'); if (b4) b4.addEventListener('click', bindCloudNode);
+        var b5 = $('#acRefreshEp'); if (b5) b5.addEventListener('click', refreshCloudEndpoint);
       }, 0);
       box.innerHTML = html;
       return;
     }
     box.innerHTML = html;
-    setTimeout(function () {
-      var btn = $('#acLoginBtn'); if (btn) btn.addEventListener('click', openCloudLogin);
-      var sv = $('#acSaveServer');
+      setTimeout(function () {
+        var btn = $('#acLoginBtn'); if (btn) btn.addEventListener('click', openCloudLogin);
+        var rf = $('#acRefreshEp'); if (rf) rf.addEventListener('click', refreshCloudEndpoint);
+        var ae = $('#acAutoEp'); if (ae) ae.addEventListener('click', useAutoCloudServer);
+        var sv = $('#acSaveServer');
       if (sv) sv.addEventListener('click', async function () {
         try {
           state.cloud = await api('/admin/api/cloud/server', { method: 'POST', body: { url: $('#acServer').value.trim() } });

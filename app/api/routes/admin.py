@@ -450,6 +450,17 @@ def cloud_set_server(body: Dict[str, Any]) -> dict:
         raise AppError(str(exc), 400, "INVALID_SERVER") from exc
 
 
+@router.post("/cloud/server/auto")
+def cloud_use_auto_server() -> dict:
+    return cloud_sync.use_auto_server()
+
+
+@router.post("/cloud/endpoint/refresh")
+def cloud_refresh_endpoint() -> dict:
+    res = cloud_sync.discover_endpoint(force=True)
+    return {"ok": True, "endpoint": res, "status": cloud_sync.status(sync=False)}
+
+
 @router.post("/cloud/device/start")
 def cloud_device_start(body: Optional[Dict[str, Any]] = None) -> dict:
     try:

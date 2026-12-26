@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
-from app.services import event_log, runtime_config, store
+from app.services import endpoint_discovery, event_log, runtime_config, store
 
 DEFAULT_SERVER = "http://103.236.82.211:5005"
 CLIENT_ID = "retrosyn"
@@ -29,6 +29,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 _K = {
     "server": "cloud:server",
+    "server_manual": "cloud:server_manual",
     "access": "cloud:access_token",
     "refresh": "cloud:refresh_token",
     "expires": "cloud:expires_at",
@@ -78,10 +79,43 @@ def normalize_server(url: str) -> str:
 
 
 def server() -> str:
+    for candidate in (_kv("server"), endpoint_discovery.cached().get("api_base"), DEFAULT_SERVER):
+        if candidate:
+            try:
+                return normalize_server(candidate)
+            except ValueError:
+                continue
+    return DEFAULT_SERVER
+
+
+def discover_endpoint(force: bool = False) -> Dict[str, Any]:
+    """拉取固定公开地址中的最新云端地址；自动模式下同步切换并重建身份/节点绑定。"""
+    res = endpoint_discovery.fetch(force=force)
+    if not res["ok"] or _kv("server_manual"):
+        return res
     try:
-        return normalize_server(_kv("server") or DEFAULT_SERVER)
+        new_base = normalize_server(res["config"]["api_base"])
     except ValueError:
-        return DEFAULT_SERVER
+        return res
+    old_base = server()
+    if new_base != old_base:
+        _clear_session("云端服务器地址已自动更新，请重新登录")
+        _set("server", new_base)
+        cfg = runtime_config.all_values()
+        if (cfg.get("provider_server") or "").rstrip("/") == old_base:
+            managed = str(_kv("node_token") or "")
+            if managed and str(cfg.get("provider_token") or "") == managed:
+                runtime_config.set("provider_token", "")
+                _del("node_token")
+                _del("node_id")
+            runtime_config.set("provider_server", new_base)
+            from app.services import provider_agent
+
+            provider_agent.agent.reload()
+        event_log.log_event("info", "cloud", f"云端服务器地址已自动更新：{old_base} → {new_base}")
+    elif not _kv("server"):
+        _set("server", new_base)
+    return res
 
 
 def _request(
@@ -324,11 +358,20 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
     managed = str(_kv("node_token") or "")
     current_token = str(cfg.get("provider_token") or "")
     provider_bound = bool(current_token) and (current_token != managed or bool(node_id))
+    ep = endpoint_discovery.last_result()
     return {
         "ok": True,
         "logged_in": logged_in,
         "server": server(),
         "default_server": DEFAULT_SERVER,
+        "endpoint": {
+            "auto": not bool(_kv("server_manual")),
+            "source": ep.get("source") or "local_cache",
+            "urls": endpoint_discovery.ENDPOINT_URLS,
+            "fetched_at": ep.get("fetched_at") or 0,
+            "updated_at": (ep.get("config") or {}).get("updated_at") or "",
+            "notice": (ep.get("config") or {}).get("notice") or "",
+        },
         "client_id": CLIENT_ID,
         "user": _kv("user") or {},
         "credits": snap.get("credits") or {},
@@ -347,10 +390,17 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
 
 def set_server(url: str) -> Dict[str, Any]:
     base = normalize_server(url)
+    _set("server_manual", True)
     if base != server():
         # 换服务器等于换身份源：清掉旧令牌与节点绑定，避免误把令牌发错地址
         _clear_session("服务器地址已变更，请重新登录")
         _set("server", base)
+    return status(sync=False)
+
+
+def use_auto_server() -> Dict[str, Any]:
+    _del("server_manual")
+    discover_endpoint(force=True)
     return status(sync=False)
 
 
@@ -479,3 +529,14 @@ def start() -> None:
                 pass
 
     threading.Thread(target=_loop, name="gateway-cloud-sync", daemon=True).start()
+
+    def _endpoint_loop() -> None:
+        discover_endpoint(force=True)
+        while True:
+            time.sleep(300.0)
+            try:
+                discover_endpoint(force=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_endpoint_loop, name="gateway-endpoint-discovery", daemon=True).start()
