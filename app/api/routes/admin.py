@@ -17,6 +17,7 @@ from app.services import (
     access as access_policy,
     auth as admin_auth,
     catalog,
+    cloud_sync,
     event_log,
     hardware,
     job_manager,
@@ -403,9 +404,13 @@ def put_settings(body: Dict[str, Any]) -> dict:
         changed.append("provider_token")
     if changed:
         event_log.log_event("info", "admin", "修改配置：" + ", ".join(changed))
-    # 共享算力相关变更 → 立即按新配置重连
+    # 共享算力相关变更 → 立即按新配置重连；已登录云端账号时自动绑定归属令牌
     if any(k.startswith("provider_") or k == "node_name" for k in changed):
-        threading.Thread(target=provider_agent.agent.reconnect, daemon=True).start()
+        def _reconnect_and_bind() -> None:
+            if cloud_sync.status(sync=False).get("logged_in") and runtime_config.get("provider_enabled"):
+                cloud_sync.ensure_node_token()
+            provider_agent.agent.reconnect()
+        threading.Thread(target=_reconnect_and_bind, daemon=True).start()
     return {"ok": True, "changed": changed, "settings": runtime_config.public_settings()}
 
 
@@ -427,6 +432,57 @@ def reconnect_provider() -> dict:
 def pause_provider(body: Optional[Dict[str, Any]] = None) -> dict:
     body = body or {}
     return {"ok": True, **provider_agent.agent.set_paused(bool(body.get("paused", True)))}
+
+
+# ---------------------------------------------------------------------------
+# cloud（云端账号绑定与共享数据同步）
+# ---------------------------------------------------------------------------
+@router.get("/cloud/status")
+def cloud_status() -> dict:
+    return cloud_sync.status(sync=False)
+
+
+@router.post("/cloud/server")
+def cloud_set_server(body: Dict[str, Any]) -> dict:
+    try:
+        return cloud_sync.set_server(str((body or {}).get("url") or ""))
+    except ValueError as exc:
+        raise AppError(str(exc), 400, "INVALID_SERVER") from exc
+
+
+@router.post("/cloud/device/start")
+def cloud_device_start(body: Optional[Dict[str, Any]] = None) -> dict:
+    try:
+        return cloud_sync.start_device_auth(str((body or {}).get("server") or ""))
+    except ValueError as exc:
+        raise AppError(str(exc), 400, "INVALID_SERVER") from exc
+    except RuntimeError as exc:
+        raise AppError(str(exc), 502, "DEVICE_AUTH_FAILED") from exc
+
+
+@router.post("/cloud/device/poll")
+def cloud_device_poll(body: Dict[str, Any]) -> dict:
+    return cloud_sync.poll_device_auth(str((body or {}).get("device_code") or ""))
+
+
+@router.post("/cloud/sync")
+def cloud_sync_now() -> dict:
+    return cloud_sync.sync_now()
+
+
+@router.post("/cloud/node/bind")
+def cloud_bind_node() -> dict:
+    return {"ok": True, **cloud_sync.ensure_node_token(force=True)}
+
+
+@router.post("/cloud/auto-sync")
+def cloud_auto_sync(body: Dict[str, Any]) -> dict:
+    return cloud_sync.set_auto_sync(bool((body or {}).get("enabled", True)))
+
+
+@router.post("/cloud/logout")
+def cloud_logout(body: Optional[Dict[str, Any]] = None) -> dict:
+    return cloud_sync.logout(revoke=bool((body or {}).get("revoke", True)))
 
 
 # ---------------------------------------------------------------------------

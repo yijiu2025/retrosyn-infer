@@ -23,7 +23,11 @@
     loadingKeys: {},
     reqSeq: {},
     docsTab: 'models',
-    docsMode: 'search'
+    docsMode: 'search',
+    cloud: null,
+    cloudDevice: null,
+    cloudPollTimer: null,
+    curlMode: 'predict'
   };
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
@@ -120,7 +124,7 @@
     $('#modalFoot').innerHTML = footHtml || '<button class="btn" onclick="closeModal()">关闭</button>';
     $('#modal').classList.remove('hidden');
   }
-  function closeModal() { $('#modal').classList.add('hidden'); }
+  function closeModal() { $('#modal').classList.add('hidden'); stopCloudPolling(); }
   window.closeModal = closeModal;
 
   function copyText(text, okMsg) {
@@ -210,6 +214,7 @@
     }
     var versionEl = $('#brandVersion');
     if (versionEl && who && who.version) versionEl.textContent = who.version;
+    refreshCloudStatus();
     var urlPage = new URLSearchParams(location.search).get('page');
     if (urlPage && document.querySelector('.nav-item[data-page="' + urlPage + '"]')) state.nav.page = urlPage;
     var saved = state.nav.page || localStorage.getItem('rs_admin_page');
@@ -223,6 +228,7 @@
       el.addEventListener('click', function () { navigate(el.getAttribute('data-page')); });
     });
     $('#btnRefresh').addEventListener('click', function () { loadPage(true); });
+    $('#topCloud').addEventListener('click', function () { navigate('account'); });
     $('#gateBtn').addEventListener('click', async function () {
       var value = $('#gateInput').value || '';
       if (value.length < 6) { $('#gateError').textContent = '管理密码至少 6 位'; return; }
@@ -287,15 +293,17 @@
   }
 
   var PAGE_TITLES = {
-    overview: ['概览', '模型池状态 · 今日用量 · 接入信息'],
-    usage: ['用量管理', '按周期查看调用量、耗时、模型分布与 API Key 用量'],
+    overview: ['概览', '服务状态 · 模型池 · 今日用量 · 云端账号入口'],
+    usage: ['用量统计', '按周期查看调用量、耗时、模型分布与 API Key 用量'],
     models: ['模型管理', '多模型常驻 · 按需加载 · 预加载配置'],
-    provider: ['算力共享', '上报后台共享算力（本地 API 优先，共享为辅）'],
     jobs: ['任务中心', 'predict / search 作业队列与历史'],
-    users: ['Key 管理中心', 'API Key 创建/轮换/停用 · 每日配额 · 使用次数'],
+    account: ['账号与同步', '登录云端账号 · 自动同步积分与算力贡献 · 节点绑定'],
+    provider: ['算力共享', '上报后台共享算力（本地 API 优先，共享为辅）'],
+    access: ['接入指南', '三步接入 · 接口速查 · curl / JS / Python 示例'],
+    users: ['Key 管理', 'API Key 创建/轮换/停用 · 每日配额 · 使用次数'],
     docs: ['接口文档', '模型清单 · 请求参数 · 返回数据格式 · 错误码 · 接入示例'],
-    logs: ['日志', '模型生命周期 · 共享算力重连 · 作业失败原因'],
-    settings: ['设置 · 接入', '运行参数（只读） · 接入示例 · 数据目录']
+    logs: ['运行日志', '模型生命周期 · 共享算力重连 · 云端同步 · 作业失败原因'],
+    settings: ['运行环境', '环境变量（只读） · 运行时生效值 · 数据目录']
   };
 
   function finishPageSwitch(animate) {
@@ -368,6 +376,8 @@
     else if (page === 'usage') paintUsage(data);
     else if (page === 'models') paintModels(data);
     else if (page === 'provider') paintProvider(data);
+    else if (page === 'account') paintAccount(data);
+    else if (page === 'access') paintAccess(data);
     else if (page === 'jobs') paintJobs();
     else if (page === 'users') paintUsers(data);
     else if (page === 'docs') paintDocs(data);
@@ -411,6 +421,8 @@
       else if (page === 'usage') await loadUsage(box, showLoading);
       else if (page === 'models') await loadModels(box, showLoading);
       else if (page === 'provider') await loadProvider(box, showLoading);
+      else if (page === 'account') await loadAccount(box, showLoading);
+      else if (page === 'access') await loadAccess(box, showLoading);
       else if (page === 'jobs') await loadJobs(box, showLoading);
       else if (page === 'users') await loadUsers(box, showLoading);
       else if (page === 'docs') await loadDocs(box, showLoading);
@@ -490,6 +502,37 @@
     else if (num(counts.failed) > 0) { sideDot.className = 'dot red'; sideStatus.textContent = '有模型加载失败'; }
     else { sideDot.className = 'dot orange'; sideStatus.textContent = '服务在线 · 无就绪模型'; }
     $('#sideBase').textContent = (ov.service && (ov.service.base_url || '')) || '';
+  }
+
+  async function refreshCloudStatus() {
+    try {
+      var next = await api('/admin/api/cloud/status');
+      var changed = JSON.stringify(next) !== JSON.stringify(state.cloud);
+      state.cloud = next;
+      updateCloudTopbar();
+      if (changed) {
+        state.sig.overview = '';
+        state.sig.provider = '';
+        state.sig.account = '';
+      }
+    } catch (e) { /* 云端状态拉取失败不影响本地管理 */ }
+    return state.cloud;
+  }
+
+  function updateCloudTopbar() {
+    var el = $('#topCloud');
+    if (!el || !state.cloud) return;
+    var c = state.cloud;
+    if (c.logged_in) {
+      var name = (c.user && (c.user.name || c.user.username || c.user.uid)) || '已登录';
+      el.textContent = '☁ ' + name + ' · 已同步';
+      el.className = 'pill pill-btn green';
+      el.title = '云端账号已连接，点击管理同步与节点绑定';
+    } else {
+      el.textContent = '未登录 · 仅本地';
+      el.className = 'pill pill-btn orange';
+      el.title = '未登录云端账号：本地可用，但贡献与积分无法记录；点击进入登录';
+    }
   }
 
   // ------------------------------------------------------------------ 通用片段
@@ -655,6 +698,364 @@
       '</div>';
   }
 
+  // ------------------------------------------------------------------ 云端账号 · 接入指南（公共片段）
+  function cloudBannerHtml() {
+    var c = state.cloud || { logged_in: false };
+    if (c.logged_in) {
+      var u = c.user || {};
+      var name = u.name || u.username || u.uid || '已登录';
+      var cred = c.credits || {};
+      var contrib = c.contribution || {};
+      return '<div class="cloud-hero">' +
+        '<div><div class="cloud-hero-title"><span class="pill green">已登录云端</span>' + esc(name) + ' · 共享数据自动同步</div>' +
+        '<div class="cloud-hero-desc">算力池 ' + fmtNum(cred.earn_balance) + ' 分 · 购买池 ' + fmtNum(cred.purchased_balance) +
+        ' 分 · 贡献积分 ' + fmtNum(contrib.credits) + ' 分 · 完成 ' + fmtInt(contrib.done_jobs) + ' 单' +
+        (c.synced_at ? ' · 最近同步 ' + fmtAgo(c.synced_at) : '') +
+        (c.last_error ? ' <span style="color:var(--red)">同步提示：' + esc(c.last_error) + '</span>' : '') + '</div></div>' +
+        '<div class="cloud-hero-actions"><button class="btn sm" onclick="rsNav(\'account\')">账号与同步</button>' +
+        '<button class="btn sm primary" onclick="rsCloudSync()">立即同步</button></div></div>';
+    }
+    return '<div class="cloud-hero offline">' +
+      '<div><div class="cloud-hero-title"><span class="pill orange">仅本地模式</span>未登录云端账号，数据无法记录到云端</div>' +
+      '<div class="cloud-hero-desc">本地推理可正常使用；登录后可自动同步积分、算力贡献与节点数据，并把提供算力的收益记入账号。开启「算力共享」前推荐先登录。</div></div>' +
+      '<div class="cloud-hero-actions"><button class="btn primary sm" onclick="rsCloudLogin()">登录云端账号</button>' +
+      '<button class="btn sm" onclick="rsNav(\'account\')">查看详情</button></div></div>';
+  }
+
+  function accessGuideHtml(a) {
+    var baseUrl = a.base_url || location.origin;
+    var defaultModel = a.default_model || '—';
+    var availableModels = (a.models || []).join(' / ') || '无';
+    var keyList = a.users || [];
+    var keyHintHtml = keyList.length
+      ? '<div class="tag-row">' + keyList.map(function (k) {
+          return '<span class="pill" title="' + esc(k.name) + '">' + esc(k.name) + ' · ' + esc(k.hint) + '</span>';
+        }).join('') + '</div>'
+      : '<span class="muted">尚未创建 API Key，请到「Key 管理」新建</span>';
+    var curlPredict = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
+      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"mode": "predict", "model": "' + defaultModel + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\'';
+    var curlSearch = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
+      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"mode": "search", "model": "' + defaultModel + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'';
+    var endpoints = [
+      ['GET', '/v1/models/available', '获取已启动模型（调用前先确认）'],
+      ['GET', '/v1/hardware', '实时硬件与模型推荐'],
+      ['POST', '/v1/infer', '统一入口：mode=predict / search / feasibility / forward'],
+      ['POST', '/v1/predict · /v1/search · /v1/forward', '兼容别名'],
+      ['POST', '/v1/jobs', '异步作业提交'],
+      ['GET', '/v1/jobs/{id}/events', 'SSE 进度流'],
+      ['GET', '/v1/models', '模型列表与状态']
+    ];
+    var endpointRows = endpoints.map(function (e) {
+      return '<div class="endpoint-row"><span class="api-code">' + e[0] + '</span><span class="mono">' + esc(e[1]) + '</span><span class="muted">' + esc(e[2]) + '</span></div>';
+    }).join('');
+    var snippets = a.snippets || {};
+    var titles = {
+      curl_infer: 'curl · 统一入口 /v1/infer',
+      curl_predict: 'curl · 单步预测 /v1/predict',
+      curl_search: 'curl · 多步搜索（默认预设）',
+      curl_search_cli: 'curl · 多步搜索（fast 预设 · 上游等价）',
+      js_fetch: 'JavaScript fetch',
+      python: 'Python requests'
+    };
+    var snippetBlocks = Object.keys(snippets).map(function (k) {
+      return '<div class="card"><div class="card-head"><h3 class="card-title">' + (titles[k] || k) + '</h3><button class="btn sm" data-copy-snip="' + esc(k) + '">复制</button></div><pre>' + esc(snippets[k]) + '</pre></div>';
+    }).join('');
+
+    return '<div class="card"><div class="card-head"><h3 class="card-title">接入信息 · 三步完成配置</h3><div class="btn-row">' +
+      '<span class="card-sub">配好 Base URL + API Key + 模型名即可像大模型 API 一样调用</span>' +
+      '<button class="btn sm ghost" onclick="rsNav(\'docs\')">完整接口文档 →</button></div></div>' +
+      '<div class="access-steps">' +
+        '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">1</i>Base URL</span><span class="pill blue">本机服务</span></div>' +
+          '<div class="access-step-body"><div class="copy-box"><input readonly value="' + esc(baseUrl) + '" onclick="this.select()"><button class="btn sm" onclick="rsCopy(' + JSON.stringify(baseUrl).replace(/"/g, '&quot;') + ')">复制</button></div>' +
+          '<span class="muted">填到 RetroSyn 前端「模型设置 → 接口地址」</span></div></div>' +
+        '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">2</i>API Key</span><button class="btn sm ghost" onclick="rsNav(\'users\')">Key 管理 →</button></div>' +
+          '<div class="access-step-body"><div style="margin-bottom:6px">' + (a.auth_required ? '<span class="pill green">强制鉴权</span> <span class="muted">所有 /v1 请求需带 Bearer Key</span>' : '<span class="pill orange">仅本机免 Key</span> <span class="muted">远程调用需带 Key</span>') + '</div>' + keyHintHtml + '</div></div>' +
+        '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">3</i>模型</span><button class="btn sm ghost" onclick="rsNav(\'models\')">模型管理 →</button></div>' +
+          '<div class="access-step-body"><div style="margin-bottom:6px"><span class="pill blue">' + esc(defaultModel) + '</span> <span class="muted">默认模型</span></div>' +
+          '<div>已启动可调用：<strong>' + esc(availableModels) + '</strong></div>' +
+          '<span class="muted">未启动模型直接报错，不自动加载；启动/卸载仅限管理后台</span></div></div>' +
+      '</div>' +
+      '<details class="access-fold"><summary>接口速查（7 个常用端点）</summary><div class="endpoint-list">' + endpointRows + '</div></details>' +
+      '<details class="access-fold" open><summary>curl 快速示例</summary>' +
+        '<div class="curl-bar"><div class="doc-tabs">' +
+          '<button class="doc-tab active" data-curl-tab="predict">单步预测</button>' +
+          '<button class="doc-tab" data-curl-tab="search">多步搜索</button>' +
+        '</div><div class="btn-row">' +
+          '<button class="btn sm" data-curl-pane="predict" onclick="rsCopy(' + JSON.stringify(curlPredict).replace(/"/g, '&quot;') + ')">复制预测示例</button>' +
+          '<button class="btn sm" data-curl-pane="search" style="display:none" onclick="rsCopy(' + JSON.stringify(curlSearch).replace(/"/g, '&quot;') + ')">复制搜索示例</button>' +
+        '</div></div>' +
+        '<div data-curl-pane="predict"><pre class="docspre">' + esc(curlPredict) + '</pre></div>' +
+        '<div data-curl-pane="search" style="display:none"><pre class="docspre">' + esc(curlSearch) + '</pre></div>' +
+      '</details></div>' +
+      '<div class="grid c2" style="margin-top:14px">' + snippetBlocks + '</div>';
+  }
+
+  async function loadAccess() {
+    var data = await api('/admin/api/access');
+    if (state.page !== 'access') return;
+    state.data.access = data;
+    renderIfChanged('access', data);
+  }
+
+  function paintAccess(data) {
+    var box = $('#content');
+    if (!box) return;
+    if (!$('#acRoot')) {
+      box.innerHTML = '<div id="acRoot"></div>';
+      var root = $('#acRoot');
+      root.addEventListener('click', function (e) {
+        var tabBtn = e.target.closest('[data-curl-tab]');
+        if (tabBtn) {
+          var mode = tabBtn.getAttribute('data-curl-tab');
+          root.querySelectorAll('[data-curl-tab]').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-curl-tab') === mode); });
+          root.querySelectorAll('[data-curl-pane]').forEach(function (p) { p.style.display = p.getAttribute('data-curl-pane') === mode ? '' : 'none'; });
+          return;
+        }
+        var btn = e.target.closest('[data-copy-snip]');
+        if (!btn) return;
+        var key = btn.getAttribute('data-copy-snip');
+        var snippets = (state.data.access && state.data.access.snippets) || {};
+        copyText(snippets[key] || '', '示例已复制');
+      });
+    }
+    paintZone('#acRoot', accessGuideHtml(data || {}));
+  }
+
+  // ------------------------------------------------------------------ 云端账号登录与同步
+  function stopCloudPolling() {
+    if (state.cloudPollTimer) { clearInterval(state.cloudPollTimer); state.cloudPollTimer = null; }
+  }
+
+  function renderCloudDeviceStage(out) {
+    var start = $('#clStart');
+    if (start) { start.disabled = true; start.textContent = '已获取验证码'; }
+    var stage = $('#clStage');
+    if (!stage) return;
+    stage.innerHTML = '<div class="sep"></div>' +
+      '<div style="font-size:12.5px;color:var(--text-2)">请在浏览器打开下方地址，登录 RetroSyn 后输入验证码并确认授权（10 分钟内有效）：</div>' +
+      '<div class="user-code">' + esc(out.user_code) + '</div>' +
+      '<div class="btn-row" style="margin-bottom:10px">' +
+        '<a class="btn primary sm" href="' + esc(out.verification_uri) + '" target="_blank" rel="noopener">打开验证页面 ↗</a>' +
+        '<button class="btn sm" onclick="rsCopy(' + JSON.stringify(out.verification_uri).replace(/"/g, '&quot;') + ')">复制验证链接</button>' +
+      '</div>' +
+      '<div id="clStatus" class="small muted">等待授权中…（每 ' + out.interval + ' 秒自动检查）</div>';
+  }
+
+  function startCloudPolling(deviceCode, interval) {
+    stopCloudPolling();
+    var poll = async function () {
+      try {
+        var out = await api('/admin/api/cloud/device/poll', { method: 'POST', body: { device_code: deviceCode } });
+        if (out.status === 'authorized') {
+          stopCloudPolling();
+          state.cloud = out;
+          updateCloudTopbar();
+          closeModal();
+          toast('已登录 ' + ((out.user && (out.user.name || out.user.username)) || '云端账号') + '，共享数据已同步', 'ok');
+          if (state.page === 'account' || state.page === 'overview' || state.page === 'provider') loadPage(false);
+          return;
+        }
+        if (out.status === 'pending' || out.status === 'slow_down') {
+          var st = $('#clStatus');
+          if (st) st.textContent = '等待授权中…（若提示 slow_down，将放慢检查频率）';
+          return;
+        }
+        stopCloudPolling();
+        var s = $('#clStatus');
+        if (s) s.innerHTML = '<span style="color:var(--red)">' + esc(out.message || '授权失败') + '</span>';
+        var start = $('#clStart');
+        if (start) { start.disabled = false; start.textContent = '重新获取验证码'; }
+      } catch (e) {
+        stopCloudPolling();
+        var s2 = $('#clStatus');
+        if (s2) s2.innerHTML = '<span style="color:var(--red)">' + esc(e.message) + '</span>';
+      }
+    };
+    state.cloudPollTimer = setInterval(poll, Math.max(3, interval) * 1000);
+  }
+
+  function openCloudLogin() {
+    stopCloudPolling();
+    var server = (state.cloud && state.cloud.server) || 'http://103.236.82.211:5005';
+    openModal('登录云端账号 · 同步共享数据',
+      '<div class="field"><label>云端服务器地址</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://103.236.82.211:5005">' +
+      '<div class="hint">只保存本机 SQLite；登录走服务器 OAuth 2.1 设备授权，不做管理后台会话换签</div></div>' +
+      '<div class="banner info"><div>登录后可自动同步积分、算力贡献与节点数据；不登录也能本地推理，但贡献与积分无法记录到云端。</div></div>' +
+      '<div class="btn-row"><button class="btn primary" id="clStart">获取登录验证码</button></div>' +
+      '<div id="clStage"></div>',
+      '<button class="btn" onclick="closeModal()">取消</button>');
+    $('#clStart').addEventListener('click', async function () {
+      var btn = $('#clStart');
+      btn.disabled = true; btn.textContent = '获取中…';
+      try {
+        var out = await api('/admin/api/cloud/device/start', { method: 'POST', body: { server: $('#clServer').value.trim() } });
+        state.cloudDevice = out;
+        renderCloudDeviceStage(out);
+        startCloudPolling(out.device_code, out.interval || 5);
+      } catch (e) {
+        $('#clStage').innerHTML = '<div class="banner err" style="margin-top:10px">' + esc(e.message) + '</div>';
+        btn.disabled = false; btn.textContent = '重新获取验证码';
+      }
+    });
+  }
+  window.rsCloudLogin = openCloudLogin;
+
+  async function syncCloud() {
+    try {
+      var c = await api('/admin/api/cloud/sync', { method: 'POST' });
+      state.cloud = c; updateCloudTopbar();
+      toast('云端数据已同步', 'ok');
+      if (state.page === 'account' || state.page === 'overview') loadPage(false);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  window.rsCloudSync = syncCloud;
+
+  async function bindCloudNode() {
+    try {
+      var out = await api('/admin/api/cloud/node/bind', { method: 'POST' });
+      if (!out.ok) { toast(out.message || '节点绑定失败：请先登录并开启共享算力', 'error'); return; }
+      toast('已自动绑定云端算力节点令牌', 'ok');
+      await refreshCloudStatus();
+      loadPage(false);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  window.rsCloudBindNode = bindCloudNode;
+
+  async function toggleCloudAutoSync() {
+    try {
+      var c = await api('/admin/api/cloud/auto-sync', { method: 'POST', body: { enabled: !(state.cloud && state.cloud.auto_sync) } });
+      state.cloud = c; updateCloudTopbar();
+      toast(c.auto_sync ? '已开启自动同步' : '已关闭自动同步', 'ok');
+      loadPage(false);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  window.rsCloudAutoSync = toggleCloudAutoSync;
+
+  function logoutCloud() {
+    openModal('退出云端账号',
+      '<p style="margin-top:0">退出后本机管理页将切换为<strong>仅本地模式</strong>：云端同步停止，自动绑定的节点令牌会失效，贡献与积分不再记录。</p>' +
+      '<p class="muted" style="margin-bottom:0">本地模型推理与 API Key 不受影响。</p>',
+      '<button class="btn" onclick="closeModal()">取消</button><button class="btn danger" id="clConfirmOut">确认退出</button>');
+    $('#clConfirmOut').addEventListener('click', async function () {
+      try {
+        var c = await api('/admin/api/cloud/logout', { method: 'POST' });
+        state.cloud = c; updateCloudTopbar();
+        closeModal();
+        toast('已退出云端账号', 'ok');
+        loadPage(false);
+      } catch (e) { toast(e.message, 'error'); }
+    });
+  }
+  window.rsCloudLogout = logoutCloud;
+
+  // ------------------------------------------------------------------ 账号与同步
+  async function loadAccount() {
+    var c = await api('/admin/api/cloud/status');
+    state.cloud = c;
+    updateCloudTopbar();
+    if (state.page !== 'account') return;
+    state.data.account = c;
+    renderIfChanged('account', c);
+  }
+
+  function paintAccount(c) {
+    var box = $('#content');
+    if (!box) return;
+    c = c || { logged_in: false };
+    var u = c.user || {};
+    var cred = c.credits || {};
+    var contrib = c.contribution || {};
+    var html = '';
+    if (!c.logged_in) {
+      html = cloudBannerHtml() +
+        '<div class="grid c2">' +
+          '<div class="card"><div class="card-head"><h3 class="card-title">登录云端账号</h3><span class="card-sub">OAuth 2.1 设备授权，一次登录长期同步</span></div>' +
+            '<ol class="cloud-steps">' +
+              '<li>确认服务器地址：<code>' + esc(c.server || 'http://103.236.82.211:5005') + '</code>（可在下方修改）</li>' +
+              '<li>点击「获取登录验证码」，打开验证页面并输入显示的验证码</li>' +
+              '<li>在服务器网页登录并确认授权；本机自动获取令牌并拉取共享数据</li>' +
+              '<li>开启「算力共享」时，自动签发归属该账号的节点令牌，贡献与积分自动记账</li>' +
+            '</ol>' +
+            '<div class="sep"></div>' +
+            '<div class="field"><label>云端服务器地址</label><div class="copy-box"><input id="acServer" type="text" value="' + esc(c.server || c.default_server || 'http://103.236.82.211:5005') + '"><button class="btn sm" id="acSaveServer">保存地址</button></div></div>' +
+            '<button class="btn primary" id="acLoginBtn">登录云端账号</button>' +
+          '</div>' +
+          '<div class="card"><div class="card-head"><h3 class="card-title">不登录会怎样？</h3></div>' +
+            '<div class="kv small">' +
+              '<span class="k">本地推理</span><span><span class="pill green">正常可用</span> 模型加载、预测/搜索、API Key、用量统计全部保留在本机</span>' +
+              '<span class="k">云端记录</span><span><span class="pill orange">无法记录</span> 算力贡献、积分收益、节点在线状态不会上报到服务器</span>' +
+              '<span class="k">算力共享</span><span>可以开启，但<strong>强烈建议先登录</strong>：否则接单产生的贡献与积分不会归属任何账号</span>' +
+              '<span class="k">数据安全</span><span>令牌仅存本机 SQLite，不写入浏览器；退出即停止自动同步与结算</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+    } else {
+      var name = u.name || u.username || u.uid || '云端用户';
+      var initial = String(name).slice(0, 1).toUpperCase();
+      var providers = contrib.providers || [];
+      var recent = contrib.recent || [];
+      var recentRows = recent.length ? recent.map(function (r) {
+        return '<tr><td class="small muted">' + esc(r.createdAt || r.created_at || '') + '</td><td>' + esc(r.status || '') + '</td><td>' + esc(r.model || r.kind || '') + '</td><td class="num">' + esc(r.credits || 0) + '</td><td>' + esc(r.error || r.note || '') + '</td></tr>';
+      }).join('') : '<tr><td colspan="5"><div class="empty">暂无贡献记录</div></td></tr>';
+      html =
+        '<div class="cloud-hero">' +
+          '<div class="cloud-user"><div class="cloud-avatar">' + esc(initial) + '</div><div>' +
+            '<div class="cloud-name">' + esc(name) + ' <span class="pill green">已登录</span> <span class="pill ' + (c.auto_sync ? 'blue' : '') + '">' + (c.auto_sync ? '自动同步中' : '手动同步') + '</span></div>' +
+            '<div class="cloud-sub">' + esc(u.email || u.uid || '') + ' · 服务器 ' + esc(c.server) + ' · 最近同步 ' + fmtAgo(c.synced_at) + '</div>' +
+          '</div></div>' +
+          '<div class="cloud-hero-actions">' +
+            '<button class="btn primary sm" id="acSync">↻ 立即同步</button>' +
+            '<button class="btn sm" id="acAutoSync">' + (c.auto_sync ? '关闭自动同步' : '开启自动同步') + '</button>' +
+            '<button class="btn danger sm" id="acLogout">退出登录</button>' +
+          '</div>' +
+        '</div>' +
+        (c.last_error ? '<div class="banner warn">' + esc(c.last_error) + '</div>' : '') +
+        '<div class="grid c4" style="margin-bottom:16px">' +
+          '<div class="stat"><div class="stat-label">积分总余额</div><div class="stat-big">' + fmtNum(num(cred.earn_balance) + num(cred.purchased_balance)) + '<small>分</small></div><div class="stat-foot"><span>算力池 <b>' + fmtNum(cred.earn_balance) + '</b></span><span>购买池 <b>' + fmtNum(cred.purchased_balance) + '</b></span></div></div>' +
+          '<div class="stat"><div class="stat-label">累计贡献积分</div><div class="stat-big">' + fmtNum(contrib.credits) + '<small>分</small></div><div class="stat-foot"><span>已完成 <b>' + fmtInt(contrib.done_jobs) + '</b> 单</span><span>可疑 <b>' + fmtInt(contrib.suspicious_jobs) + '</b></span></div></div>' +
+          '<div class="stat"><div class="stat-label">在线共享节点</div><div class="stat-big">' + fmtInt(contrib.online_providers) + '<small>个</small></div><div class="stat-foot"><span>共享模型 <b>' + esc((contrib.shared_models || []).join(' / ') || '—') + '</b></span></div></div>' +
+          '<div class="stat"><div class="stat-label">本机节点绑定</div><div class="stat-big" style="font-size:18px">' +
+            (c.provider_bound ? '<span class="pill green">' + (c.provider_bound_mode === 'managed' ? '自动绑定' : '手动配置') + '</span>' : '<span class="pill orange">未绑定</span>') +
+            '</div><div class="stat-foot"><span>节点 <b>' + esc(c.node_name || '—') + '</b></span></div></div>' +
+        '</div>' +
+        '<div class="card"><div class="card-head"><h3 class="card-title">节点令牌与共享算力</h3><div class="btn-row">' +
+          '<button class="btn sm primary" id="acBindNode">自动绑定 / 修复节点令牌</button>' +
+          '<button class="btn sm" onclick="rsNav(\'provider\')">前往算力共享 →</button></div></div>' +
+          '<div class="kv small"><span class="k">节点 ID</span><span class="mono">' + esc(c.node_public_id || '尚未自动签发') + '</span>' +
+          '<span class="k">绑定方式</span><span>' + (c.provider_bound_mode === 'managed' ? '由当前账号自动签发，贡献自动计入积分' : (c.provider_bound_mode === 'manual' ? '手动填写的 Provider Token' : '未绑定；开启共享算力时会自动签发')) + '</span>' +
+          '<span class="k">云端节点</span><span>' + (providers.length ? providers.map(function (p) { return '<span class="pill ' + (p.status === 'online' ? 'green' : '') + '">' + esc(p.name || p.publicId) + ' · ' + esc(p.status || 'offline') + '</span>'; }).join(' ') : '<span class="muted">暂无节点</span>') + '</span>' +
+          '<span class="k">同步说明</span><span>每 60 秒自动同步一次账户与贡献；开启共享算力后自动绑定节点令牌并立即重连</span></div></div>' +
+        '<div class="card"><div class="card-head"><h3 class="card-title">最近算力贡献</h3><span class="card-sub">来自服务器贡献账本</span></div>' +
+          '<div class="table-wrap"><table class="tbl"><thead><tr><th>时间</th><th>状态</th><th>模型 / 类型</th><th class="num">积分</th><th>备注</th></tr></thead><tbody>' + recentRows + '</tbody></table></div></div>';
+
+      setTimeout(function () {
+        var b1 = $('#acSync'); if (b1) b1.addEventListener('click', syncCloud);
+        var b2 = $('#acAutoSync'); if (b2) b2.addEventListener('click', toggleCloudAutoSync);
+        var b3 = $('#acLogout'); if (b3) b3.addEventListener('click', logoutCloud);
+        var b4 = $('#acBindNode'); if (b4) b4.addEventListener('click', bindCloudNode);
+      }, 0);
+      box.innerHTML = html;
+      return;
+    }
+    box.innerHTML = html;
+    setTimeout(function () {
+      var btn = $('#acLoginBtn'); if (btn) btn.addEventListener('click', openCloudLogin);
+      var sv = $('#acSaveServer');
+      if (sv) sv.addEventListener('click', async function () {
+        try {
+          state.cloud = await api('/admin/api/cloud/server', { method: 'POST', body: { url: $('#acServer').value.trim() } });
+          updateCloudTopbar();
+          toast('服务器地址已保存', 'ok');
+          loadPage(false);
+        } catch (e) { toast(e.message, 'error'); }
+      });
+    }, 0);
+  }
+
   // ------------------------------------------------------------------ 概览
   async function loadOverview(box, showLoading) {
     var data = await api('/admin/api/overview');
@@ -678,7 +1079,7 @@
     if (!root) {
       var box = $('#content');
       if (!box) return;
-      box.innerHTML = '<div id="ovRoot"><div id="ovStats"></div><div id="ovHw"></div><div id="ovPool"></div><div id="ovCharts"></div><div id="ovAccess"></div></div>';
+      box.innerHTML = '<div id="ovRoot"><div id="ovStats"></div><div id="ovAccount"></div><div id="ovHw"></div><div id="ovPool"></div><div id="ovCharts"></div></div>';
       root = $('#ovRoot');
       bindOverviewActions();
     }
@@ -739,35 +1140,8 @@
         }).join('')
       : '<div class="empty">今日暂无请求</div>';
 
-    // 接入信息：三步快速接入 + 折叠式接口速查 + 可切换 curl 示例
-    var baseUrl = svc.base_url || (location.origin);
-    var curlPredict = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
-      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
-      '  -H "Content-Type: application/json" \\\n' +
-      '  -d \'{"mode": "predict", "model": "' + ov.default_model + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\'';
-    var curlSearch = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
-      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
-      '  -H "Content-Type: application/json" \\\n' +
-      '  -d \'{"mode": "search", "model": "' + ov.default_model + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'';
-    var keyList = ((ov.access || {}).keys || []);
-    var keyHintHtml = keyList.length
-      ? '<div class="tag-row">' + keyList.map(function (k) { return '<span class="pill ' + (k.disabled ? 'red' : '') + '" title="' + esc(k.name) + '">' + esc(k.name) + ' · ' + esc(k.hint) + '</span>'; }).join('') + '</div>'
-      : '<span class="muted">尚未创建 API Key，请到 Key 管理中心新建</span>';
-    var endpoints = [
-      ['GET', '/v1/models/available', '获取已启动模型（调用前先确认）'],
-      ['GET', '/v1/hardware', '实时硬件与模型推荐'],
-      ['POST', '/v1/infer', '统一入口：mode=predict / search / feasibility / forward'],
-      ['POST', '/v1/predict · /v1/search · /v1/forward', '兼容别名'],
-      ['POST', '/v1/jobs', '异步作业提交'],
-      ['GET', '/v1/jobs/{id}/events', 'SSE 进度流'],
-      ['GET', '/v1/models', '模型列表与状态']
-    ];
-    var endpointRows = endpoints.map(function (e) {
-      return '<div class="endpoint-row"><span class="api-code">' + e[0] + '</span><span class="mono">' + esc(e[1]) + '</span><span class="muted">' + esc(e[2]) + '</span></div>';
-    }).join('');
-    var availableModels = (ov.available_models || []).join(' / ') || '无';
-
     paintZone('#ovStats', cards);
+    paintZone('#ovAccount', cloudBannerHtml());
     paintZone('#ovHw', hardwarePanelHtml(ov));
     paintZone('#ovPool',
       '<div class="card"><div class="card-head"><h3 class="card-title">模型池</h3><div class="btn-row"><span class="card-sub">默认模型：' + esc(ov.default_model || '—') + ' · 启动耗时 / 调用耗时</span><button class="btn sm" onclick="rsNav(\'models\')">模型管理</button></div></div>' +
@@ -777,30 +1151,6 @@
         '<div class="card"><div class="card-head"><h3 class="card-title">今日模型分布</h3><button class="btn sm ghost" onclick="rsNav(\'usage\')">用量管理 →</button></div>' + byModelHtml + '</div>' +
         '<div class="card"><div class="card-head"><h3 class="card-title">近 7 日请求</h3><span class="card-sub">共 ' + fmtInt((ov.usage_week_totals || {}).total) + ' 次</span></div>' + barChart(weekBars) + '</div>' +
       '</div>');
-    paintZone('#ovAccess',
-      '<div class="card"><div class="card-head"><h3 class="card-title">接入信息</h3><div class="btn-row"><span class="card-sub">配好 Base URL + API Key + 模型名即可像大模型 API 一样调用</span><button class="btn sm ghost" onclick="rsNav(\'docs\')">完整接口文档 →</button></div></div>' +
-        '<div class="access-steps">' +
-          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">1</i>Base URL</span><span class="pill blue">本机服务</span></div>' +
-            '<div class="access-step-body"><div class="copy-box"><input readonly value="' + esc(baseUrl) + '" onclick="this.select()"><button class="btn sm" onclick="rsCopy(' + JSON.stringify(baseUrl).replace(/"/g, '&quot;') + ')">复制</button></div>' +
-            '<span class="muted">填到 RetroSyn 前端「模型设置 → 接口地址」</span></div></div>' +
-          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">2</i>API Key</span><button class="btn sm ghost" onclick="rsNav(\'users\')">Key 管理中心 →</button></div>' +
-            '<div class="access-step-body"><div style="margin-bottom:6px">' + (svc.auth_required ? '<span class="pill green">强制鉴权</span> <span class="muted">所有 /v1 请求需带 Bearer Key</span>' : '<span class="pill orange">仅本机免 Key</span> <span class="muted">远程调用需带 Key</span>') + '</div>' + keyHintHtml + '</div></div>' +
-          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">3</i>模型</span><button class="btn sm ghost" onclick="rsNav(\'models\')">模型管理 →</button></div>' +
-            '<div class="access-step-body"><div style="margin-bottom:6px"><span class="pill blue">' + esc(ov.default_model) + '</span> <span class="muted">默认模型</span></div>' +
-            '<div>已启动可调用：<strong>' + esc(availableModels) + '</strong></div><span class="muted">未启动模型直接报错，不自动加载；启动/卸载仅限管理后台</span></div></div>' +
-        '</div>' +
-        '<details class="access-fold"><summary>接口速查（7 个常用端点）</summary><div class="endpoint-list">' + endpointRows + '</div></details>' +
-        '<details class="access-fold" open><summary>curl 快速示例</summary>' +
-          '<div class="curl-bar"><div class="doc-tabs">' +
-            '<button class="doc-tab active" data-curl-tab="predict">单步预测</button>' +
-            '<button class="doc-tab" data-curl-tab="search">多步搜索</button>' +
-          '</div><div class="btn-row">' +
-            '<button class="btn sm" data-curl-pane="predict" onclick="rsCopy(' + JSON.stringify(curlPredict).replace(/"/g, '&quot;') + ')">复制预测示例</button>' +
-            '<button class="btn sm" data-curl-pane="search" style="display:none" onclick="rsCopy(' + JSON.stringify(curlSearch).replace(/"/g, '&quot;') + ')">复制搜索示例</button>' +
-          '</div></div>' +
-          '<div data-curl-pane="predict"><pre class="docspre">' + esc(curlPredict) + '</pre></div>' +
-          '<div data-curl-pane="search" style="display:none"><pre class="docspre">' + esc(curlSearch) + '</pre></div>' +
-        '</details></div>');
   }
 
   function bindOverviewActions() {
@@ -809,20 +1159,6 @@
     root.dataset.bound = '1';
     // 事件委托只绑一次：内容区重绘不会丢失点击监听
     root.addEventListener('click', async function (e) {
-      var tabBtn = e.target.closest('[data-curl-tab]');
-      if (tabBtn) {
-        var mode = tabBtn.getAttribute('data-curl-tab');
-        var box = $('#ovAccess');
-        if (box) {
-          box.querySelectorAll('[data-curl-tab]').forEach(function (b) {
-            b.classList.toggle('active', b.getAttribute('data-curl-tab') === mode);
-          });
-          box.querySelectorAll('[data-curl-pane]').forEach(function (p) {
-            p.style.display = p.getAttribute('data-curl-pane') === mode ? '' : 'none';
-          });
-        }
-        return;
-      }
       var btn = e.target.closest('[data-ov-act]');
       if (!btn) return;
       var act = btn.getAttribute('data-ov-act');
@@ -1203,7 +1539,13 @@
       return '<label class="check-pill ' + (on ? 'on' : '') + '" data-pmodel="' + k + '"><input type="checkbox" ' + (on ? 'checked' : '') + '>' + k + '</label>';
     }).join('');
 
-    var html = banner +
+    var cloud = state.cloud || {};
+    var cloudBanner = cloud.logged_in
+      ? '<div class="banner info"><div><b>已登录云端账号：' + esc((cloud.user && (cloud.user.name || cloud.user.username)) || '') + '</b> · 共享算力贡献与积分会自动同步到云端；开启共享时自动绑定归属该账号的节点令牌。<button class="btn sm ghost" onclick="rsNav(\'account\')">账号与同步 →</button></div></div>'
+      : '<div class="cloud-hero offline"><div><div class="cloud-hero-title"><span class="pill orange">推荐开启登录</span>未登录时无法记录算力贡献与积分</div>' +
+        '<div class="cloud-hero-desc">本地推理不受影响；但提供算力产生的任务与积分无法归属账号、无法记账。登录后可自动同步共享数据并自动签发节点令牌。</div></div>' +
+        '<div class="cloud-hero-actions"><button class="btn primary sm" onclick="rsCloudLogin()">登录云端账号</button><button class="btn sm" onclick="rsNav(\'account\')">了解详情</button></div></div>';
+    var html = cloudBanner + banner +
       '<div class="grid c4" style="margin-bottom:16px">' +
         '<div class="stat"><div class="stat-label">连接状态</div><div class="stat-big" style="font-size:20px"><span class="pill ' + st.cls + '" style="font-size:13px">' + esc(st.label) + '</span></div><div class="stat-foot" style="margin-top:6px">' + esc(data.message || '') + '</div></div>' +
         '<div class="stat"><div class="stat-label">后台服务器</div><div class="stat-big" style="font-size:15px;word-break:break-all">' + esc(data.server || '未配置') + '</div><div class="stat-foot"><span>节点 <b>' + esc(data.node_name || '—') + '</b></span></div></div>' +
@@ -1270,12 +1612,26 @@
         };
         var token = $('#pvToken').value.trim();
         if (token) payload.provider_token = token;
-        try {
-          await api('/admin/api/settings', { method: 'PUT', body: payload });
-          toast('已保存，正在重连后台…', 'ok');
-          $('#pvToken').value = '';
-          setTimeout(function () { if (state.page === 'provider') loadPage(false); }, 1200);
-        } catch (err) { toast(err.message, 'error'); }
+        var doSave = async function () {
+          try {
+            await api('/admin/api/settings', { method: 'PUT', body: payload });
+            toast('已保存，正在重连后台…', 'ok');
+            $('#pvToken').value = '';
+            setTimeout(function () { if (state.page === 'provider') loadPage(false); }, 1200);
+          } catch (err) { toast(err.message, 'error'); }
+        };
+        if (payload.provider_enabled && !(state.cloud && state.cloud.logged_in) && !token) {
+          openModal('推荐先登录云端账号',
+            '<p style="margin-top:0">你正在开启「算力共享」，但当前<strong>未登录云端账号</strong>且未手动填写节点令牌。</p>' +
+            '<p class="muted">不登录也能启动本地节点，但社区任务贡献、积分收益与节点数据<strong>无法记录到云端</strong>。推荐先登录后再开启。</p>',
+            '<button class="btn" onclick="closeModal()">取消</button>' +
+            '<button class="btn" id="pvSaveAnyway">仍然仅本地启用</button>' +
+            '<button class="btn primary" id="pvLoginFirst">先登录云端账号</button>');
+          $('#pvLoginFirst').addEventListener('click', function () { closeModal(); openCloudLogin(); });
+          $('#pvSaveAnyway').addEventListener('click', function () { closeModal(); doSave(); });
+          return;
+        }
+        await doSave();
         return;
       }
       if (e.target.closest('#pvReconnect')) {
@@ -1298,6 +1654,7 @@
   }
 
   async function loadProvider(box, showLoading) {
+    if (!state.cloud) await refreshCloudStatus();
     var data = await api('/admin/api/provider');
     if (state.page !== 'provider') return;
     state.data.provider = data;
@@ -1793,11 +2150,11 @@
     renderIfChanged('logs', data);
   }
 
-  // ------------------------------------------------------------------ 设置 · 接入
+  // ------------------------------------------------------------------ 运行环境（只读）
   async function loadSettings(box, showLoading) {
-    var results = await Promise.all([api('/admin/api/settings'), api('/admin/api/access')]);
+    var data = await api('/admin/api/settings');
     if (state.page !== 'settings') return;
-    state.data.settings = { settings: results[0], access: results[1] };
+    state.data.settings = { settings: data };
     renderIfChanged('settings', state.data.settings);
   }
 
@@ -1805,39 +2162,14 @@
     var box = $('#content');
     if (!box) return;
     if (!$('#stRoot')) {
-      box.innerHTML = '<div id="stRoot"><div id="stAccess"></div><div id="stSnippets"></div><div id="stEnv"></div><div id="stRuntime"></div></div>';
-      var root = $('#stRoot');
-      // 事件委托只绑一次，分区重绘不会丢失复制按钮
-      root.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-copy-snip]');
-        if (!btn) return;
-        var key = btn.getAttribute('data-copy-snip');
-        var a = state.data.settings && state.data.settings.access;
-        copyText(((a && a.snippets) || {})[key] || '', '示例已复制');
-      });
+      box.innerHTML = '<div id="stRoot"><div id="stEnv"></div><div id="stRuntime"></div></div>';
     }
-    var s = data.settings || {};
-    var a = data.access || {};
+    var s = (data && data.settings) || {};
     var env = s.env || {};
     var envRows = Object.keys(env).map(function (k) {
       return '<tr><td class="mono small">' + esc(k) + '</td><td class="mono small">' + esc(env[k]) + '</td></tr>';
     }).join('');
-    var snippets = a.snippets || {};
-    var snippetBlocks = Object.keys(snippets).map(function (k) {
-      var titles = { curl_infer: 'curl · 统一入口 /v1/infer', curl_predict: 'curl · 单步预测 /v1/predict', curl_search: 'curl · 多步搜索（默认预设）', curl_search_cli: 'curl · 多步搜索（fast 预设 · 上游等价）', js_fetch: 'JavaScript fetch', python: 'Python requests' };
-      return '<div class="card"><div class="card-head"><h3 class="card-title">' + (titles[k] || k) + '</h3><button class="btn sm" data-copy-snip="' + k + '">复制</button></div><pre>' + esc(snippets[k]) + '</pre></div>';
-    }).join('');
 
-    paintZone('#stAccess',
-      '<div class="card"><div class="card-head"><h3 class="card-title">接入信息</h3><span class="card-sub">像大模型 API 一样配置即可使用；首次启动默认模型按硬件推荐自动设定</span></div>' +
-      '<div class="kv">' +
-        '<div class="k">Base URL</div><div class="copy-box"><input readonly value="' + esc(a.base_url) + '" onclick="this.select()"><button class="btn sm" onclick="rsCopy(' + JSON.stringify(a.base_url).replace(/"/g, '&quot;') + ')">复制</button></div>' +
-        '<div class="k">指派模型</div><div><span class="pill blue">' + esc(a.default_model) + '</span> <span class="small muted">本机可调用：' + esc((a.models || []).join(' / ') || '无') + ' · ' + (a.allow_model_switch ? '允许调用方切换' : '使用者不可切换模型') + ' · 推荐首选 ' + esc(a.recommended_primary || '—') + '</span></div>' +
-        '<div class="k">获取可用模型</div><div class="mono small">GET ' + esc(a.v1_url) + '/models/available · GET ' + esc(a.v1_url) + '/hardware</div>' +
-        '<div class="k">鉴权</div><div>' + (a.auth_required ? '需要 <code>Authorization: Bearer &lt;API Key&gt;</code>（含本机）' : '当前仅本机免 Key；可在「Key 管理中心」开启强制 Key') + '</div>' +
-        '<div class="k">已有 Key</div><div>' + ((a.users || []).length ? (a.users || []).map(function (u) { return '<span class="pill" title="' + esc(u.name) + '">' + esc(u.name) + ' · ' + esc(u.hint) + '</span>'; }).join(' ') : '<span class="small muted">暂无（请到「Key 管理中心」新建）</span>') + '</div>' +
-      '</div></div>');
-    paintZone('#stSnippets', '<div class="grid c2">' + snippetBlocks + '</div>');
     paintZone('#stEnv',
       '<div class="card"><div class="card-head"><h3 class="card-title">运行环境（只读）</h3><span class="card-sub">修改请编辑 model-backend/.env 后重启服务</span></div>' +
         '<div class="table-wrap"><table class="tbl"><thead><tr><th>环境变量</th><th>当前值</th></tr></thead><tbody>' + envRows + '</tbody></table></div>' +

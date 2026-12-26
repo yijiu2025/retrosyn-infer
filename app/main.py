@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import config
 from app.errors import AppError, error_body
-from app.services import event_log, model_manager, provider_agent, rate_limit, retention, store
+from app.services import cloud_sync, event_log, model_manager, provider_agent, rate_limit, retention, store
 
 ADMIN_UI_DIR = Path(__file__).resolve().parent / "admin_ui"
 
@@ -82,6 +82,7 @@ def _bootstrap() -> None:
     except Exception as exc:  # noqa: BLE001
         event_log.log_event("error", "gateway", f"共享算力代理启动异常：{type(exc).__name__}: {exc}")
     retention.start()
+    cloud_sync.start()
 
 
 def create_app() -> FastAPI:
@@ -162,7 +163,7 @@ def create_app() -> FastAPI:
         index = ADMIN_UI_DIR / "index.html"
         if not index.is_file():
             return JSONResponse(status_code=503, content={"ok": False, "error": "管理后台静态文件缺失"})
-        return FileResponse(str(index), media_type="text/html; charset=utf-8")
+        return FileResponse(str(index), media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
 
     @app.get("/", include_in_schema=False)
     async def root() -> dict:
