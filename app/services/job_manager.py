@@ -106,7 +106,7 @@ def build_predict_result(model: str, raw: List[Dict[str, Any]], target_smiles: s
                 "probability": float(item.get("probability", 0.0) or 0.0),
             }
         )
-    return {"model": model, "target": target_smiles, "reactions": reactions}
+    return {"model": model, "target": target_smiles, "reactions": reactions, "results": reactions}
 
 
 class _ModelQueue:

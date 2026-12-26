@@ -261,10 +261,10 @@ class ProviderAgent:
         return model_manager.manager.status_list()
 
     def registered_models(self) -> List[str]:
-        """本节点**注册上报**的模型：后台登记 ∩ 已安装 ∩ 硬件可运行。
+        """本节点**注册上报**的模型：后台登记 ∩ 已安装 ∩ 已加载就绪 ∩ 硬件可运行。
 
-        默认（后台未指定共享模型）时自动采用硬件推荐的可运行模型，
-        服务端据此按节点能力配置调度，不会收到本机跑不动的模型。
+        社区任务按上报模型派发，本地 JobManager 只执行已就绪的模型（不会自动加载），
+        因此只上报 state == 'ready' 的模型，避免派到未加载模型后立刻失败回队。
         """
         cfg = self._cfg()
         mgr = model_manager.manager
@@ -273,7 +273,12 @@ class ProviderAgent:
         by_key = {it["key"]: it for it in rec["models"]}
         wanted = [k for k in cfg["models"] if k in catalog.BY_KEY]
         candidates = wanted if wanted else rec["recommended_models"]
-        return [k for k in candidates if by_key.get(k, {}).get("installed") and by_key[k]["can_run_idle"]]
+        return [
+            k for k in candidates
+            if by_key.get(k, {}).get("installed")
+            and by_key[k]["can_run_idle"]
+            and states.get(k) == "ready"
+        ]
 
     def share_models(self) -> List[str]:
         """上报与接单使用的注册模型列表（与 `registered_models()` 单一来源）。"""
