@@ -880,14 +880,49 @@
 
   function openCloudLogin() {
     stopCloudPolling();
-    var server = (state.cloud && state.cloud.server) || 'http://103.236.82.211:5005';
+    var server = (state.cloud && state.cloud.server) || '';
     openModal('登录云端账号 · 同步共享数据',
-      '<div class="field"><label>云端服务器地址</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://主机:5005">' +
-      '<div class="hint">只保存本机 SQLite；登录走服务器 OAuth 2.1 设备授权，不做管理后台会话换签</div></div>' +
+      '<div class="field"><label>账号 / 邮箱</label><input id="clAccount" type="text" autocomplete="username" placeholder="用户名或注册邮箱"></div>' +
+      '<div class="field"><label>密码</label><input id="clPassword" type="password" autocomplete="current-password" placeholder="输入账号密码"></div>' +
+      '<div class="field"><label>云端服务器地址（自动获取）</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://主机:5005">' +
+      '<div class="hint">令牌仅保存本机 SQLite；直接换取 OAuth 2.1 令牌，不签发管理后台会话、不做换签</div></div>' +
       '<div class="banner info"><div>登录后可自动同步积分、算力贡献与节点数据；不登录也能本地推理，但贡献与积分无法记录到云端。</div></div>' +
-      '<div class="btn-row"><button class="btn primary" id="clStart">获取登录验证码</button></div>' +
+      '<div class="btn-row"><button class="btn primary" id="clLoginBtn">登录并同步</button>' +
+      '<button class="btn" id="clDeviceBtn">改用设备码授权</button></div>' +
       '<div id="clStage"></div>',
       '<button class="btn" onclick="closeModal()">取消</button>');
+    $('#clLoginBtn').addEventListener('click', async function () {
+      var btn = $('#clLoginBtn');
+      btn.disabled = true; btn.textContent = '登录中…';
+      try {
+        var out = await api('/admin/api/cloud/login', {
+          method: 'POST',
+          body: { account: $('#clAccount').value.trim(), password: $('#clPassword').value, server: $('#clServer').value.trim() }
+        });
+        state.cloud = out; updateCloudTopbar();
+        closeModal();
+        toast('登录成功，云端数据已同步', 'ok');
+        loadPage(false);
+      } catch (e) {
+        $('#clStage').innerHTML = '<div class="banner err" style="margin-top:10px">' + esc(e.message) + '</div>';
+        btn.disabled = false; btn.textContent = '登录并同步';
+      }
+    });
+    $('#clDeviceBtn').addEventListener('click', openCloudDeviceLogin);
+  }
+  window.rsCloudLogin = openCloudLogin;
+
+  function openCloudDeviceLogin() {
+    stopCloudPolling();
+    var server = (state.cloud && state.cloud.server) || '';
+    openModal('设备码授权 · 登录云端账号',
+      '<div class="field"><label>云端服务器地址</label><input id="clServer" type="text" value="' + esc(server) + '" placeholder="http://主机:5005">' +
+      '<div class="hint">适合无密码输入的场景；在浏览器打开验证页并输入验证码完成授权</div></div>' +
+      '<div class="btn-row"><button class="btn primary" id="clStart">获取登录验证码</button>' +
+      '<button class="btn" id="clPwdBtn">改用账号密码登录</button></div>' +
+      '<div id="clStage"></div>',
+      '<button class="btn" onclick="closeModal()">取消</button>');
+    $('#clPwdBtn').addEventListener('click', openCloudLogin);
     $('#clStart').addEventListener('click', async function () {
       var btn = $('#clStart');
       btn.disabled = true; btn.textContent = '获取中…';
@@ -902,7 +937,7 @@
       }
     });
   }
-  window.rsCloudLogin = openCloudLogin;
+  window.rsCloudDeviceLogin = openCloudDeviceLogin;
 
   async function syncCloud() {
     try {
@@ -996,19 +1031,17 @@
       var autoTag = ep.auto ? '<span class="pill green">自动获取最新地址</span>' : '<span class="pill orange">手动指定</span>';
       html = cloudBannerHtml() +
         '<div class="grid c2">' +
-          '<div class="card"><div class="card-head"><h3 class="card-title">登录云端账号</h3><span class="card-sub">OAuth 2.1 设备授权，一次登录长期同步</span></div>' +
-            '<ol class="cloud-steps">' +
-              '<li>云端地址：' + autoTag + ' <code>' + esc(c.server || '') + '</code>（来源：' + esc(ep.source || '本地缓存') + '，每 5 分钟自动检查更新）</li>' +
-              '<li>点击「获取登录验证码」，打开验证页面并输入显示的验证码</li>' +
-              '<li>在服务器网页登录并确认授权；本机自动获取令牌并拉取共享数据</li>' +
-              '<li>开启「算力共享」时，自动签发归属该账号的节点令牌，贡献与积分自动记账</li>' +
-            '</ol>' +
+          '<div class="card"><div class="card-head"><h3 class="card-title">登录云端账号</h3><span class="card-sub">账号 / 邮箱 + 密码，一次登录长期同步</span></div>' +
+            '<div class="field"><label>账号 / 邮箱</label><input id="acAccount" type="text" autocomplete="username" placeholder="用户名或注册邮箱"></div>' +
+            '<div class="field"><label>密码</label><input id="acPassword" type="password" autocomplete="current-password" placeholder="输入账号密码"></div>' +
+            '<div class="btn-row"><button class="btn primary" id="acLoginBtn">登录并同步</button>' +
+              '<button class="btn sm" id="acDeviceBtn">设备码授权</button></div>' +
             '<div class="sep"></div>' +
-            '<div class="btn-row" style="margin-bottom:10px"><button class="btn sm" id="acRefreshEp">↻ 立即检查最新地址</button>' +
+            '<div class="kv small"><span class="k">云端地址</span><span>' + autoTag + ' <code>' + esc(c.server || '') + '</code><div class="hint">来源：' + esc(ep.source || '本地缓存') + '，每 5 分钟自动检查更新</div></span>' +
+            '<span class="k">地址维护</span><span><div class="btn-row"><button class="btn sm" id="acRefreshEp">↻ 立即检查最新地址</button>' +
               (ep.auto ? '' : '<button class="btn sm" id="acAutoEp">恢复自动获取</button>') + '</div>' +
-            '<div class="field"><label>手动覆盖云端服务器地址（可选）</label><div class="copy-box"><input id="acServer" type="text" value="' + esc(c.server || c.default_server || '') + '" placeholder="http://主机:5005"><button class="btn sm" id="acSaveServer">手动指定</button></div>' +
-              '<div class="hint">留空自动获取时，换服务器只需更新固定公开配置文件，所有节点自动切换；手动指定后不再自动跟随</div></div>' +
-            '<button class="btn primary" id="acLoginBtn">登录云端账号</button>' +
+              '<div class="copy-box" style="margin-top:8px"><input id="acServer" type="text" value="' + esc(c.server || c.default_server || '') + '" placeholder="http://主机:5005"><button class="btn sm" id="acSaveServer">手动指定</button></div>' +
+              '<div class="hint">自动获取时，换服务器只需更新固定公开配置文件，所有节点自动切换；手动指定后不再自动跟随</div></span></div>' +
           '</div>' +
           '<div class="card"><div class="card-head"><h3 class="card-title">不登录会怎样？</h3></div>' +
             '<div class="kv small">' +
@@ -1072,7 +1105,22 @@
     }
     box.innerHTML = html;
       setTimeout(function () {
-        var btn = $('#acLoginBtn'); if (btn) btn.addEventListener('click', openCloudLogin);
+        var btn = $('#acLoginBtn'); if (btn) btn.addEventListener('click', async function () {
+          btn.disabled = true; btn.textContent = '登录中…';
+          try {
+            state.cloud = await api('/admin/api/cloud/login', {
+              method: 'POST',
+              body: { account: ($('#acAccount') || {}).value || '', password: ($('#acPassword') || {}).value || '' }
+            });
+            updateCloudTopbar();
+            toast('登录成功，云端数据已同步', 'ok');
+            loadPage(false);
+          } catch (e) {
+            toast(e.message, 'error');
+            btn.disabled = false; btn.textContent = '登录并同步';
+          }
+        });
+        var db = $('#acDeviceBtn'); if (db) db.addEventListener('click', openCloudDeviceLogin);
         var rf = $('#acRefreshEp'); if (rf) rf.addEventListener('click', refreshCloudEndpoint);
         var ae = $('#acAutoEp'); if (ae) ae.addEventListener('click', useAutoCloudServer);
         var sv = $('#acSaveServer');

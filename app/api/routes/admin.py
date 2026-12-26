@@ -461,6 +461,21 @@ def cloud_refresh_endpoint() -> dict:
     return {"ok": True, "endpoint": res, "status": cloud_sync.status(sync=False)}
 
 
+@router.post("/cloud/login")
+def cloud_password_login(body: Dict[str, Any]) -> dict:
+    data = body or {}
+    try:
+        return cloud_sync.login_with_password(
+            str(data.get("account") or ""),
+            str(data.get("password") or ""),
+            str(data.get("server") or ""),
+        )
+    except ValueError as exc:
+        raise AppError(str(exc), 400, "INVALID_SERVER") from exc
+    except RuntimeError as exc:
+        raise AppError(str(exc), 401, "CLOUD_LOGIN_FAILED") from exc
+
+
 @router.post("/cloud/device/start")
 def cloud_device_start(body: Optional[Dict[str, Any]] = None) -> dict:
     try:

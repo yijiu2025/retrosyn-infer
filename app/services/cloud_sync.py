@@ -477,6 +477,30 @@ def poll_device_auth(device_code: str) -> Dict[str, Any]:
     return {"ok": True, "status": "authorized", **out}
 
 
+def login_with_password(account: str, password: str, url: str = "") -> Dict[str, Any]:
+    """一方客户端正常登录：账号/邮箱 + 密码换取 OAuth 2.1 令牌并同步共享数据。"""
+    base = normalize_server(url or server())
+    code, body = _request(
+        "POST",
+        "/api/retrosyn/v1/auth/login",
+        {"account": str(account or "").strip(), "password": str(password or "")},
+        base=base,
+        timeout=12.0,
+    )
+    if code != 200:
+        raise RuntimeError(_msg(body) or f"登录失败 HTTP {code}")
+    data = _unwrap(body)
+    if not data.get("access_token"):
+        raise RuntimeError("服务器未返回访问令牌")
+    _save_tokens(data, base)
+    status(sync=True)
+    node = ensure_node_token()
+    event_log.log_event("info", "cloud", "已通过账号密码登录云端并同步共享数据")
+    out = status(sync=False)
+    out["node_binding"] = node
+    return {"ok": True, "status": "authorized", **out}
+
+
 def logout(revoke: bool = True) -> Dict[str, Any]:
     access = str(_kv("access") or "")
     refresh = str(_kv("refresh") or "")
