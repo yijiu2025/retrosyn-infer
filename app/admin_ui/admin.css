@@ -321,3 +321,29 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
   .api-facts { grid-template-columns: 1fr; }
   .api-fact--wide { grid-column: auto; }
 }
+
+/* ---------- 概览：接入信息 ---------- */
+.access-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.access-step { background: var(--panel-2); border: 1px solid var(--border-2); border-radius: 9px; padding: 11px 12px; min-width: 0; }
+.access-step-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+.access-step-title { font-size: 12.5px; font-weight: 650; color: var(--text); display: inline-flex; align-items: center; }
+.access-step-num { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 11px; font-weight: 700; margin-right: 6px; }
+.access-step-body { font-size: 12px; color: var(--text-2); line-height: 1.55; }
+.access-step-body .muted { color: var(--muted); font-size: 11.5px; }
+.access-step-body .copy-box { margin-bottom: 6px; }
+.access-step-body .copy-box input { min-width: 0; padding: 5px 8px; }
+.access-fold { border-top: 1px solid var(--border-2); margin-top: 12px; padding-top: 10px; }
+.access-fold summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-2); list-style: none; display: flex; align-items: center; gap: 6px; }
+.access-fold summary::-webkit-details-marker { display: none; }
+.access-fold summary::before { content: '▸'; color: var(--muted); font-size: 11px; }
+.access-fold[open] summary::before { content: '▾'; }
+.endpoint-list { display: grid; gap: 6px; margin-top: 9px; }
+.endpoint-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.endpoint-row .mono { color: var(--text); }
+.endpoint-row .muted { color: var(--muted); font-size: 11.5px; }
+.curl-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 10px 0 8px; }
+.curl-bar .doc-tabs { margin-bottom: 0; }
+@media (max-width: 900px) {
+  .access-steps { grid-template-columns: 1fr; }
+  .access-step-body .copy-box input { flex: 1 1 160px; }
+}

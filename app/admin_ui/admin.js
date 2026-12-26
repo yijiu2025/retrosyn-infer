@@ -739,14 +739,33 @@
         }).join('')
       : '<div class="empty">今日暂无请求</div>';
 
-    // 接入信息
+    // 接入信息：三步快速接入 + 折叠式接口速查 + 可切换 curl 示例
     var baseUrl = svc.base_url || (location.origin);
-    var curl = 'curl ' + baseUrl + '/v1/models/available -H "Authorization: Bearer <你的API Key>"\n' +
-      'curl -X POST ' + baseUrl + '/v1/infer \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <你的API Key>" \\\n  -d \'{"mode": "predict", "model": "' + esc(ov.default_model) + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\'';
+    var curlPredict = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
+      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"mode": "predict", "model": "' + ov.default_model + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\'';
+    var curlSearch = 'curl -X POST ' + baseUrl + '/v1/infer \\\n' +
+      '  -H "Authorization: Bearer <你的API Key>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"mode": "search", "model": "' + ov.default_model + '", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'';
     var keyList = ((ov.access || {}).keys || []);
     var keyHintHtml = keyList.length
       ? '<div class="tag-row">' + keyList.map(function (k) { return '<span class="pill ' + (k.disabled ? 'red' : '') + '" title="' + esc(k.name) + '">' + esc(k.name) + ' · ' + esc(k.hint) + '</span>'; }).join('') + '</div>'
-      : '<span class="small muted">尚未创建 API Key —— 在「Key 管理中心」新建后即可像大模型 API 一样调用；所有 /v1 请求均需携带 API Key。</span>';
+      : '<span class="muted">尚未创建 API Key，请到 Key 管理中心新建</span>';
+    var endpoints = [
+      ['GET', '/v1/models/available', '获取已启动模型（调用前先确认）'],
+      ['GET', '/v1/hardware', '实时硬件与模型推荐'],
+      ['POST', '/v1/infer', '统一入口：mode=predict / search / feasibility / forward'],
+      ['POST', '/v1/predict · /v1/search · /v1/forward', '兼容别名'],
+      ['POST', '/v1/jobs', '异步作业提交'],
+      ['GET', '/v1/jobs/{id}/events', 'SSE 进度流'],
+      ['GET', '/v1/models', '模型列表与状态']
+    ];
+    var endpointRows = endpoints.map(function (e) {
+      return '<div class="endpoint-row"><span class="api-code">' + e[0] + '</span><span class="mono">' + esc(e[1]) + '</span><span class="muted">' + esc(e[2]) + '</span></div>';
+    }).join('');
+    var availableModels = (ov.available_models || []).join(' / ') || '无';
 
     paintZone('#ovStats', cards);
     paintZone('#ovHw', hardwarePanelHtml(ov));
@@ -759,15 +778,29 @@
         '<div class="card"><div class="card-head"><h3 class="card-title">近 7 日请求</h3><span class="card-sub">共 ' + fmtInt((ov.usage_week_totals || {}).total) + ' 次</span></div>' + barChart(weekBars) + '</div>' +
       '</div>');
     paintZone('#ovAccess',
-      '<div class="card"><div class="card-head"><h3 class="card-title">接入信息</h3><span class="card-sub">前端 / CoreFlow 只要配置好 Base URL + API Key + 模型名即可调用</span></div>' +
-        '<div class="kv">' +
-          '<div class="k">Base URL</div><div class="copy-box"><input readonly value="' + esc(baseUrl) + '" onclick="this.select()"><button class="btn sm" onclick="rsCopy(\'' + esc(baseUrl) + '\')">复制</button></div>' +
-          '<div class="k">推理接口</div><div class="small"><code>GET /v1/models/available</code> 先获取已启动模型 · <code>GET /v1/hardware</code> 实时硬件推荐 · <code>POST /v1/infer</code> 统一入口（mode=predict/search/feasibility/forward，用 model 参数选择） · <code>POST /v1/predict</code> / <code>/v1/search</code> / <code>/v1/forward</code> 兼容别名 · <code>POST /v1/jobs</code> 异步作业 · <code>GET /v1/jobs/{id}/events</code> SSE 进度流 · <code>GET /v1/models</code> 模型列表</div>' +
-          '<div class="k">默认模型</div><div><span class="pill blue">' + esc(ov.default_model) + '</span> <span class="small muted">已启动可调用：' + esc(((ov.available_models || []).join(' / ')) || '无') + '；请求带 <code>model</code> 仅可选已启动模型，未启动模型直接报错（不自动加载），启动/卸载仅限管理后台</span></div>' +
-          '<div class="k">鉴权</div><div>' + (svc.auth_required ? '<span class="pill green">强制 API Key</span> <span class="small muted">所有 /v1 请求（含本机）均需 Authorization: Bearer &lt;API Key&gt;，可在「Key 管理中心」创建/轮换</span>' : '<span class="pill">仅本机免鉴权</span> <span class="small muted">本机回环调用无需 Key；设置 RETROSIN_INFER_TOKEN 后远程调用需带 Key</span>') + '</div>' +
-          '<div class="k">API Key</div><div>' + keyHintHtml + '</div>' +
-          '<div class="k">curl 示例</div><div><pre>' + esc(curl) + '</pre><button class="btn sm" style="margin-top:6px" onclick="rsCopy(' + JSON.stringify(curl).replace(/"/g, '&quot;') + ')">复制 curl</button></div>' +
-        '</div></div>');
+      '<div class="card"><div class="card-head"><h3 class="card-title">接入信息</h3><div class="btn-row"><span class="card-sub">配好 Base URL + API Key + 模型名即可像大模型 API 一样调用</span><button class="btn sm ghost" onclick="rsNav(\'docs\')">完整接口文档 →</button></div></div>' +
+        '<div class="access-steps">' +
+          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">1</i>Base URL</span><span class="pill blue">本机服务</span></div>' +
+            '<div class="access-step-body"><div class="copy-box"><input readonly value="' + esc(baseUrl) + '" onclick="this.select()"><button class="btn sm" onclick="rsCopy(' + JSON.stringify(baseUrl).replace(/"/g, '&quot;') + ')">复制</button></div>' +
+            '<span class="muted">填到 RetroSyn 前端「模型设置 → 接口地址」</span></div></div>' +
+          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">2</i>API Key</span><button class="btn sm ghost" onclick="rsNav(\'users\')">Key 管理中心 →</button></div>' +
+            '<div class="access-step-body"><div style="margin-bottom:6px">' + (svc.auth_required ? '<span class="pill green">强制鉴权</span> <span class="muted">所有 /v1 请求需带 Bearer Key</span>' : '<span class="pill orange">仅本机免 Key</span> <span class="muted">远程调用需带 Key</span>') + '</div>' + keyHintHtml + '</div></div>' +
+          '<div class="access-step"><div class="access-step-head"><span class="access-step-title"><i class="access-step-num">3</i>模型</span><button class="btn sm ghost" onclick="rsNav(\'models\')">模型管理 →</button></div>' +
+            '<div class="access-step-body"><div style="margin-bottom:6px"><span class="pill blue">' + esc(ov.default_model) + '</span> <span class="muted">默认模型</span></div>' +
+            '<div>已启动可调用：<strong>' + esc(availableModels) + '</strong></div><span class="muted">未启动模型直接报错，不自动加载；启动/卸载仅限管理后台</span></div></div>' +
+        '</div>' +
+        '<details class="access-fold"><summary>接口速查（7 个常用端点）</summary><div class="endpoint-list">' + endpointRows + '</div></details>' +
+        '<details class="access-fold" open><summary>curl 快速示例</summary>' +
+          '<div class="curl-bar"><div class="doc-tabs">' +
+            '<button class="doc-tab active" data-curl-tab="predict">单步预测</button>' +
+            '<button class="doc-tab" data-curl-tab="search">多步搜索</button>' +
+          '</div><div class="btn-row">' +
+            '<button class="btn sm" data-curl-pane="predict" onclick="rsCopy(' + JSON.stringify(curlPredict).replace(/"/g, '&quot;') + ')">复制预测示例</button>' +
+            '<button class="btn sm" data-curl-pane="search" style="display:none" onclick="rsCopy(' + JSON.stringify(curlSearch).replace(/"/g, '&quot;') + ')">复制搜索示例</button>' +
+          '</div></div>' +
+          '<div data-curl-pane="predict"><pre class="docspre">' + esc(curlPredict) + '</pre></div>' +
+          '<div data-curl-pane="search" style="display:none"><pre class="docspre">' + esc(curlSearch) + '</pre></div>' +
+        '</details></div>');
   }
 
   function bindOverviewActions() {
@@ -776,6 +809,20 @@
     root.dataset.bound = '1';
     // 事件委托只绑一次：内容区重绘不会丢失点击监听
     root.addEventListener('click', async function (e) {
+      var tabBtn = e.target.closest('[data-curl-tab]');
+      if (tabBtn) {
+        var mode = tabBtn.getAttribute('data-curl-tab');
+        var box = $('#ovAccess');
+        if (box) {
+          box.querySelectorAll('[data-curl-tab]').forEach(function (b) {
+            b.classList.toggle('active', b.getAttribute('data-curl-tab') === mode);
+          });
+          box.querySelectorAll('[data-curl-pane]').forEach(function (p) {
+            p.style.display = p.getAttribute('data-curl-pane') === mode ? '' : 'none';
+          });
+        }
+        return;
+      }
       var btn = e.target.closest('[data-ov-act]');
       if (!btn) return;
       var act = btn.getAttribute('data-ov-act');
