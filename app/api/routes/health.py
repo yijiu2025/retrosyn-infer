@@ -1,54 +1,63 @@
-"""健康检查与模型状态路由（RSIP v1 骨架）。"""
+"""健康检查路由（公开，不需要鉴权）。"""
 from __future__ import annotations
 
-from fastapi import APIRouter
+import time
 
-from app.config import forward_status, model_status, settings
-from fastapi import HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Request
+
+from app import config
+from app.api import deps
+from app.services import access, auth, model_manager, provider_agent, runtime_config
 
 router = APIRouter(prefix="/v1", tags=["health"])
 
+_STARTED_AT = time.time()
+
 
 @router.get("/health")
-async def health() -> dict:
-    """返回服务健康状态与协议版本。"""
+async def health(request: Request) -> dict:
+    """存活探测公开；模型池/队列/共享算力等详细状态仅对已鉴权调用方或本机返回。"""
+    from app.services import job_manager as jm_mod
+
+    token = deps._bearer(request)
+    privileged = (
+        config.public_health_detail()
+        or bool(token and deps.resolve_user(token))
+        or bool(token and auth.verify_credential(token))
+    )
+    base = {
+        "status": "ok",
+        "ok": True,
+        "service": "retrosyn-infer",
+        "version": config.VERSION,
+        "protocol_version": config.PROTOCOL_VERSION,
+        "auth_required": bool(runtime_config.get("api_key_required")),
+    }
+    if not privileged:
+        return base
+
+    mgr = model_manager.manager
+    counts = mgr.loaded_count()
+    try:
+        prov = provider_agent.agent.snapshot()
+        provider = {
+            "enabled": prov["enabled"],
+            "status": prov["status"],
+            "online": prov["online"],
+            "accepting": prov["accepting"],
+        }
+    except Exception:  # noqa: BLE001
+        provider = {"enabled": False, "status": "disabled", "online": False, "accepting": False}
     return {
         "status": "ok",
+        "ok": True,
         "service": "retrosyn-infer",
-        "version": "0.1.0",
-        "protocol_version": settings.protocol_version,
+        "version": config.VERSION,
+        "protocol_version": config.PROTOCOL_VERSION,
+        "uptime_s": round(time.time() - _STARTED_AT, 1),
+        "default_model": access.assigned_model(),
+        "models": counts,
+        "queue": jm_mod.jobs.queue_snapshot(),
+        "provider": provider,
+        "auth_required": bool(runtime_config.get("api_key_required")),
     }
-
-
-@router.get("/models")
-async def models() -> dict:
-    """返回模型目录与安装状态。"""
-    from app.services.job_manager import host
-
-    return {
-        "models": model_status(),
-        "forward": forward_status(),
-        "default_model": settings.default_model,
-        "protocol_version": settings.protocol_version,
-        "runtime": host.status(),
-    }
-
-
-class ModelLoadBody(BaseModel):
-    model: str = "uspto50k"
-    forward: bool = False
-
-
-@router.post("/models/load")
-async def load_model(body: ModelLoadBody) -> dict:
-    """加载/切换模型（骨架：同步调用 ModelHost；生产建议独立模型进程）。"""
-    from app.services.job_manager import host
-
-    try:
-        host.load(body.model)
-        if body.forward:
-            host.load_forward()
-        return {"accepted": True, "model": body.model, "state": host.state}
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=str(exc)) from exc

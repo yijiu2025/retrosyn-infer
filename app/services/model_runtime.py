@@ -312,17 +312,44 @@ def wrap_with_forward_filter(backward_model, forward_model, top_k: int = 5):
     """
     if forward_model is None:
         raise RuntimeError(
-            "可行性过滤需要一个正向模型作判据，但当前没有加载任何正向模型。"
-            "请在「运行参数 → 拆分约束 → 可行性过滤」里点「加载正向模型」"
-            "（或先跑 scripts/download_model.py 把 checkpoint 放好）。"
+            "可行性过滤需要一个正向模型作判据，但当前没有加载独立的正向模型。"
+            "请在管理后台「正向模型」卡片点「加载」，并确认 RETROSIN_FORWARD_PORT 已指向该进程。"
         )
     from syntheseus.reaction_prediction.filters.forward import ForwardReactionFilterModel
     from syntheseus.reaction_prediction.filters.wrapper import FilteredBackwardReactionModel
 
+    batch = int(os.environ.get("RETROSIN_FORWARD_FILTER_BATCH", "8") or 8)
+
+    class _ChunkedForwardFilter(ForwardReactionFilterModel):
+        """把 ForwardReactionFilterModel 的整批前向校验拆成小批。
+
+        🔴 为什么必须拆：syntheseus 原版 `_get_acceptance` 把当次所有候选反应
+           **一次性** 丢给正向模型。一次搜索里逆向模型一次能吐 50+ 条候选，
+           正向模型内部 augmentation=10 × beam=20，等于同时解码上千条序列，
+           单次调用在 12GB 卡上就要 20GB+ 显存 ⇒ 直接 OOM（且 try/except 拦不住
+           里的 CUDA 分配失败，整个请求 500）。按 8 条一批拆开后，实测峰值约
+           4GB（uspto50k + 正向模型同时常驻），结果与一次性校验一致（只是
+           批内多了几次小 kernel，耗时可控）。
+        """
+
+        def _get_acceptance(self, reactions):
+            chunk_size = max(1, batch)
+            accepted = []
+            for i in range(0, len(reactions), chunk_size):
+                chunk = reactions[i : i + chunk_size]
+                preds = self.forward_model(
+                    [rxn.reactants for rxn in chunk], num_results=self.top_k
+                )
+                accepted.extend(
+                    any(rxn.product in pred.products for pred in plist)
+                    for rxn, plist in zip(chunk, preds)
+                )
+            return accepted
+
     return FilteredBackwardReactionModel(
         backward_model=backward_model,
         filter_models={
-            "forward": ForwardReactionFilterModel(forward_model=forward_model, top_k=int(top_k))
+            "forward": _ChunkedForwardFilter(forward_model=forward_model, top_k=int(top_k))
         },
     )
 
@@ -331,36 +358,226 @@ def wrap_with_forward_filter(backward_model, forward_model, top_k: int = 5):
 # 搜索算法注册表
 # --------------------------------------------------------------------------
 # 🔴 只登记**不需要任何额外训练产物**就能跑的算法 —— 也就是客户端换个下拉就能切。
-#    syntheseus 里还有 MCTS / PDVN-MCTS，但它们要 policy 模型（PDVN 构造里直接
-#    `assert self.policy is not None`），缺了产物就起不来，所以不进这张表。
-#
+#    MCTS / PDVN-MCTS 使用上游默认 policy=ReactionModelProbPolicy（直接复用已加载的
+#    逆向模型给候选打分，不需要 PDVN 策略权重文件），因此同样可以零额外产物运行。
 #    key -> (展示名, 一句话说明)。后端在这里做**唯一**的合法性判定，
 #    非法值一律退回默认算法（`run_retro_search` 里的 `if algorithm not in ...`）。
 SEARCH_ALGORITHMS = {
-    "retro_star": ("Retro*", "最佳优先：按「剩余步数估计 + 反应代价」挑最有望的节点先展开"),
-    "bfs": ("广度优先 BFS", "逐层铺开：不做取舍，覆盖最全，但调用预算吃得很凶"),
+    "retro_star": ("Retro*", "最佳优先：按「剩余步数估计 + 反应代价」挑最有望的节点先展开（AndOrGraph）"),
+    "bfs": ("广度优先 BFS", "逐层铺开：不做取舍，覆盖最全，但调用预算吃得很凶（AndOrGraph）"),
+    "mcts": ("蒙特卡洛树 MCTS", "P-UCB 平衡探索与利用，按「分子集合」逐条模拟展开（MolSetGraph）"),
+    "pdvn": ("PDVN-MCTS", "双价值（可合成性 + 成本）+ 死胡同惩罚的 AND/OR 树搜索（AndOrGraph）"),
 }
 DEFAULT_SEARCH_ALGORITHM = "retro_star"
 
+# 搜索预设：面向普通用户的一键档位；显式传入的同名字段优先级更高。
+# "fast" 与上游 core/retrochimera/cli/run_search.py 默认配置等价。
+SEARCH_PRESETS = {
+    "fast": {
+        "algorithm": "retro_star",
+        "value_fn": "constant",
+        "prevent_repeat_mol_in_trees": True,
+        "and_node_cost_fn_class": "ReactionModelLogProbCost",
+    },
+    "balanced": {
+        "algorithm": "retro_star",
+        "value_fn": "complexity",
+        "prevent_repeat_mol_in_trees": False,
+        "and_node_cost_fn_class": "ReactionModelLogProbCost",
+    },
+    "broad": {
+        "algorithm": "bfs",
+        "value_fn": "complexity",
+        "prevent_repeat_mol_in_trees": False,
+        "and_node_cost_fn_class": "ReactionModelLogProbCost",
+    },
+    "verified": {
+        "algorithm": "retro_star",
+        "value_fn": "constant",
+        "use_forward_filter": True,
+        "prevent_repeat_mol_in_trees": True,
+        "and_node_cost_fn_class": "ReactionModelLogProbCost",
+    },
+    # 与上游 syntheseus/cli/search.py 的 MCTSConfig / PDVNConfig 默认值对齐
+    "mcts": {
+        "algorithm": "mcts",
+        "value_fn": "constant",
+        "use_forward_filter": False,
+        "prevent_repeat_mol_in_trees": True,
+        "mcts_bound_constant": 1.0,
+        "mcts_bound_function": "pucb_bound",
+        "mcts_min_num_visit_to_expand": 1,
+        "mcts_reward_function_class": "HasSolutionValueFunction",
+        "mcts_policy_class": "ReactionModelProbPolicy",
+        "mcts_value_constant": 0.5,
+    },
+    "pdvn": {
+        "algorithm": "pdvn",
+        "value_fn": "constant",
+        "use_forward_filter": False,
+        "prevent_repeat_mol_in_trees": True,
+        "pdvn_c_dead": 5.0,
+        "pdvn_bound_constant": 100.0,
+        "pdvn_bound_function": "pucb_bound",
+        "pdvn_value_syn_constant": 0.5,
+        "pdvn_value_cost_constant": 0.0,
+        "pdvn_and_cost_constant": 0.1,
+    },
+}
+DEFAULT_SEARCH_PRESET = "fast"
+
+# run_retro_search 的基线默认值，保证 resolve 后的参数字典键完整
+BASE_SEARCH_DEFAULTS = {
+    "algorithm": "retro_star",
+    "value_fn": "complexity",
+    "use_forward_filter": False,
+    "prevent_repeat_mol_in_trees": False,
+    "and_node_cost_fn_class": "ReactionModelLogProbCost",
+    "stop_on_first_solution": False,
+    "expand_purchasable_target": False,
+    "remove_stereo_from_targets": False,
+    "canonicalize_inventory": False,
+    "limit_iterations": 1_000_000,
+    "limit_graph_nodes": 100_000_000,
+    "mcts_bound_constant": 1.0,
+    "mcts_bound_function": "pucb_bound",
+    "mcts_min_num_visit_to_expand": 1,
+    "mcts_reward_function_class": "HasSolutionValueFunction",
+    "mcts_policy_class": "ReactionModelProbPolicy",
+    "mcts_value_constant": 0.5,
+    "pdvn_c_dead": 5.0,
+    "pdvn_bound_constant": 100.0,
+    "pdvn_bound_function": "pucb_bound",
+    "pdvn_value_syn_constant": 0.5,
+    "pdvn_value_cost_constant": 0.0,
+    "pdvn_and_cost_constant": 0.1,
+}
+
+# AND 节点代价函数白名单（对应上游 and_node_cost_fn_class）
+AND_NODE_COST_FNS = ("ReactionModelLogProbCost", "ConstantNodeEvaluator")
+MCTS_BOUND_FNS = ("pucb_bound", "uct_bound")
+MCTS_REWARD_FNS = ("HasSolutionValueFunction", "ConstantNodeEvaluator")
+MCTS_POLICY_FNS = ("ReactionModelProbPolicy",)
+
+
+ALGORITHM_TO_PRESET = {"bfs": "broad", "mcts": "mcts", "pdvn": "pdvn"}
+
+
+def resolve_search_params(params: dict) -> tuple[dict, str]:
+    """把 `preset` / 遗留 `search_backend` 展开成具体搜索参数。
+
+    - search_backend="cli" 兼容映射为 preset="fast"（同源同进程，不再有引擎分叉）
+    - 显式 algorithm 与 preset 冲突时切换到算法对应的预设，保证回显一致
+    - 显式传入的字段覆盖 preset 默认值
+    """
+    src = dict(params or {})
+    preset = str(src.get("preset") or "").strip().lower()
+    explicit_alg = str(src.get("algorithm") or "").strip().lower()
+    if explicit_alg not in SEARCH_ALGORITHMS:
+        explicit_alg = ""
+    if preset not in SEARCH_PRESETS:
+        backend = str(src.get("search_backend") or "").strip().lower()
+        if explicit_alg in ALGORITHM_TO_PRESET:
+            preset = ALGORITHM_TO_PRESET[explicit_alg]
+        elif backend == "cli":
+            preset = "fast"
+        elif backend == "resident" and "value_fn" not in src and "algorithm" not in src:
+            preset = "balanced"
+        else:
+            preset = DEFAULT_SEARCH_PRESET
+    elif explicit_alg in ALGORITHM_TO_PRESET and SEARCH_PRESETS[preset]["algorithm"] != explicit_alg:
+        preset = ALGORITHM_TO_PRESET[explicit_alg]
+    defaults = dict(BASE_SEARCH_DEFAULTS)
+    defaults.update(SEARCH_PRESETS[preset])
+    defaults.update({k: v for k, v in src.items() if v is not None and k != "preset"})
+    return defaults, preset
+
+
+def _make_node_evaluator(class_name, *, constant=0.0, allowed=()):
+    """按上游 `node_evaluation.common` 类名构造评估器（白名单，避免任意类实例化）。"""
+    from syntheseus.search.node_evaluation import common as eval_common
+    from syntheseus.search.utils.misc import lookup_by_name
+
+    name = class_name if class_name in allowed else allowed[0]
+    if name == "ConstantNodeEvaluator":
+        return lookup_by_name(eval_common, name)(constant=float(constant))
+    return lookup_by_name(eval_common, name)()
+
+
+def _lookup_bound_function(class_name):
+    """上游 MCTS 的 bound_function：pucb_bound / uct_bound。"""
+    from syntheseus.search.algorithms.mcts import base as mcts_base
+    from syntheseus.search.utils.misc import lookup_by_name
+
+    name = class_name if class_name in MCTS_BOUND_FNS else "pucb_bound"
+    return lookup_by_name(mcts_base, name)
+
 
 def _build_searcher(algorithm, *, reaction_model, mol_inventory, value_fn,
-                    max_heavy_atoms, **common):
+                    max_heavy_atoms, and_node_cost_fn=None, options=None, **common):
     """按算法名构造搜索器。各算法**共用同一套** `SearchAlgorithm` 构造参数
     （`limit_reaction_model_calls` / `time_limit_s` / `max_expansion_depth` …），
-    差别只在要不要 value function 这类**算法专属**入参 —— 所以这里是一个 switch
-    而不是两条搜索流程。
+    差别只在算法专属入参 —— 所以这里是一个 switch 而不是几条搜索流程。
 
     🔴 为什么必须分开构造、不能统一传 `value_function=...`：
         `SearchAlgorithm.__init__` 收的是 **kwargs 直通 `object.__init__`**，
-        多传一个它不认识的 `value_function` 会直接 TypeError。Retro* 那两个专属
-        参数来自 `ValueFunctionMixin`，BFS 不吃也不认。
+        多传一个它不认识的 `value_function` 会直接 TypeError。专属参数分别来自
+        `ValueFunctionMixin`（Retro*/MCTS）和 `BaseMCTS`（MCTS/PDVN）。
     """
+    options = options or {}
     if algorithm == "bfs":
         from syntheseus.search.algorithms.breadth_first import AndOr_BreadthFirstSearch
 
         return AndOr_BreadthFirstSearch(
             reaction_model=reaction_model,
             mol_inventory=mol_inventory,
+            **common,
+        )
+
+    if algorithm == "mcts":
+        from syntheseus.search.algorithms.mcts.molset import MolSetMCTS
+        from syntheseus.search.node_evaluation.common import ConstantNodeEvaluator
+
+        # 上游 MCTSConfig 默认：value_function=ConstantNodeEvaluator(0.5)、
+        # reward_function=HasSolutionValueFunction、policy=ReactionModelProbPolicy、
+        # bound_function=pucb_bound、bound_constant=1.0。policy 直接复用逆向模型打分，
+        # 不需要任何额外的 PDVN 策略权重文件。
+        return MolSetMCTS(
+            reaction_model=reaction_model,
+            mol_inventory=mol_inventory,
+            value_function=ConstantNodeEvaluator(float(options.get("mcts_value_constant", 0.5))),
+            reward_function=_make_node_evaluator(
+                options.get("mcts_reward_function_class", "HasSolutionValueFunction"),
+                constant=1.0,
+                allowed=MCTS_REWARD_FNS,
+            ),
+            policy=_make_node_evaluator(
+                options.get("mcts_policy_class", "ReactionModelProbPolicy"),
+                allowed=MCTS_POLICY_FNS,
+            ),
+            bound_function=_lookup_bound_function(options.get("mcts_bound_function", "pucb_bound")),
+            bound_constant=float(options.get("mcts_bound_constant", 1.0)),
+            min_num_visit_to_expand=max(1, int(options.get("mcts_min_num_visit_to_expand", 1))),
+            **common,
+        )
+
+    if algorithm == "pdvn":
+        from syntheseus.search.algorithms.pdvn import PDVN_MCTS
+        from syntheseus.search.node_evaluation.common import ConstantNodeEvaluator
+
+        # 上游 PDVNConfig 默认：双价值 ConstantNodeEvaluator(0.5)/(0.0)、
+        # and_node_cost_fn=ConstantNodeEvaluator(0.1)、c_dead=5.0、
+        # bound_constant=100.0、policy=ReactionModelProbPolicy。
+        return PDVN_MCTS(
+            reaction_model=reaction_model,
+            mol_inventory=mol_inventory,
+            c_dead=float(options.get("pdvn_c_dead", 5.0)),
+            value_function_syn=ConstantNodeEvaluator(float(options.get("pdvn_value_syn_constant", 0.5))),
+            value_function_cost=ConstantNodeEvaluator(float(options.get("pdvn_value_cost_constant", 0.0))),
+            and_node_cost_fn=ConstantNodeEvaluator(float(options.get("pdvn_and_cost_constant", 0.1))),
+            policy=_make_node_evaluator("ReactionModelProbPolicy", allowed=MCTS_POLICY_FNS),
+            bound_function=_lookup_bound_function(options.get("pdvn_bound_function", "pucb_bound")),
+            bound_constant=float(options.get("pdvn_bound_constant", 100.0)),
             **common,
         )
 
@@ -371,114 +588,72 @@ def _build_searcher(algorithm, *, reaction_model, mol_inventory, value_fn,
         reaction_model=reaction_model,
         mol_inventory=mol_inventory,
         value_function=make_value_function(value_fn, mol_inventory, max_heavy_atoms),
-        and_node_cost_fn=ReactionModelLogProbCost(),
+        and_node_cost_fn=and_node_cost_fn or ReactionModelLogProbCost(),
         **common,
     )
 
 
-def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=120.0,
-                     max_depth=3, max_heavy_atoms=10, value_fn="complexity",
-                     purchasable=None, required_materials=None,
-                     use_forward_filter=False, forward_top_k=5, forward_model=None,
-                     algorithm="retro_star"):
-    """按 `algorithm` 跑一次多步搜索并提取路线（**纯函数，只依赖传入的 model 对象**）。
+def _reaction_step(rxn):
+    """把单条 SingleProductReaction 转成前端统一的 step 形状。"""
+    try:
+        prob = rxn.metadata.get("probability")
+    except Exception:  # noqa: BLE001
+        prob = None
+    reactants = sorted(m.smiles for m in rxn.reactants)
+    return {
+        "product": rxn.product.smiles,
+        "reactants": reactants,
+        "reactants_joined": ".".join(reactants),
+        "probability": float(prob) if prob is not None else None,
+    }
 
-    🔴 为什么接受「model 对象」而不是 model_key：
-       搜索任务要在**模型服务进程**里跑（复用那里已加载的模型，不在别处
-       再载一份）。同步 /api/search 走 HTTP 转发后同样落到这里。
-       两者共用这一份逻辑，避免「异步任务和同步接口各写一遍、结果不一致」。
 
-    use_forward_filter / forward_top_k / forward_model：
-       见 `wrap_with_forward_filter`。关上时（默认）`forward_model` 传什么都会被忽略。
+def _molset_route_steps(nodes, graph):
+    """从 MolSetGraph 的一条已解路线（MolSetNode 集合）中按边顺序还原反应步骤。
 
-    algorithm：
-       搜索算法，见 `SEARCH_ALGORITHMS`。两种算法共用同一套 `SearchAlgorithm`
-       构造参数（详见 `_build_searcher`），差异只在要不要 value function /
-       AND 节点代价，所以这里是「选一个构造子」而不是写两条搜索流程。
-
-    返回 dict（不含 jsonify 包装）：{ok, target, model, routes, starting_materials,
-    purchasable, required_materials, filtered_out, algorithm, value_fn, forward_filter,
-    forward_top_k, acceptance_rate, stats, load_seconds, search_seconds}。
-    异常由调用方决定如何呈现。
+    MolSetGraph 与 AndOrGraph 的核心区别：
+      - AndOrGraph 的 AndNode 自带 `reaction` 属性，一条路线是 AndNode 集合；
+      - MolSetGraph 的节点是「待分解分子集合」，反应挂在**有向边**上，每展开一步
+        只从集合中挑一个产物替换成它的反应物，因此一条路线是从 root 到叶的
+        线性节点链，步骤必须沿边 `graph.edges[cur, nxt]["reaction"]` 依次取出。
     """
-    from syntheseus import Molecule
+    node_set = set(nodes)
+    root = graph.root_node
+    if root not in node_set:
+        return []
+    steps = []
+    cur = root
+    seen = {cur}
+    while True:
+        succ = [c for c in graph.successors(cur) if c in node_set and c not in seen]
+        if len(succ) != 1:
+            break
+        nxt = succ[0]
+        edge = graph._graph.get_edge_data(cur, nxt) or {}
+        rxn = edge.get("reaction")
+        if rxn is None:
+            break
+        steps.append(_reaction_step(rxn))
+        seen.add(nxt)
+        cur = nxt
+    return steps
+
+
+def extract_routes(graph, *, max_routes=5, required_materials=None):
+    """从 syntheseus AndOrGraph / MolSetGraph 提取路线，统一输出形状。
+
+    返回 (routes, starting_materials, filtered_out)。
+    """
     from syntheseus.search.analysis.route_extraction import iter_routes_time_order
-    from syntheseus.search.graph.and_or import AndNode, OrNode
-
-    # 参数保护（与 /api/search 同一套边界，别让服务端收到越界值）
-    max_routes = max(1, min(int(max_routes), 20))
-    max_calls = max(5, min(int(max_calls), 400))
-    time_limit = max(10.0, min(float(time_limit), 600.0))
-    max_depth = max(1, min(int(max_depth), 8))
-    max_heavy_atoms = max(1, min(int(max_heavy_atoms), 40))
-    forward_top_k = max(1, min(int(forward_top_k), 50))
-    if algorithm not in SEARCH_ALGORITHMS:
-        algorithm = DEFAULT_SEARCH_ALGORITHM
-    if value_fn not in ("constant", "complexity"):
-        value_fn = "complexity"
-
-    inventory = make_inventory(max_heavy_atoms, purchasable)
-
-    # ---- 可行性过滤：把逆向模型包一层（不启用时 search_model 就是原模型） ----
-    # 🔴 包装要在**读预算基线之前**完成：构造包装会 reset 底层模型（见
-    #    wrap_with_forward_filter 的注释），反过来的话基线会拿到旧计数。
-    wrapped = False
-    search_model = model
-    if use_forward_filter:
-        search_model = wrap_with_forward_filter(model, forward_model, top_k=forward_top_k)
-        wrapped = True
-
-    # 🔴 预算是「本次搜索新增」的调用数，**绝不能**把 max_calls 直接交给 syntheseus。
-    #    should_stop_search 比的是 reaction_model.num_calls() >= limit，而
-    #    num_calls() 返回的是**缓存未命中累计数** —— 只在 reaction_model.reset()
-    #    时才归零。官方 CLI 每次搜索前都会调 alg.reset()
-    #    （syntheseus/cli/search.py，它内部就是 self.reaction_model.reset()），
-    #    所以那边天然是「每次」语义。我们的模型服务是**常驻**的（见 model_server.py），
-    #    一旦漏掉这一步，这个计数就跨搜索一路上涨：涨过 max_calls 之后，每次搜索
-    #    开局即被判「预算耗尽」⇒ **0 秒 0 结果**。
-    #    （用户报的「多步拆分没结果」正是这个 —— 不是拆不通，是预算被历史调用吃掉了：
-    #     实测 max_calls<=80 恒 0 秒 or_nodes=1，max_calls=120 才跑得动。）
-    #    这里用「当前基线 + 本次预算」表达同一含义，同时**不清 cache** ——
-    #    跨搜索复用同一分子的预测结果能显著加速「换参数重跑同一目标」。
-    _calls_base = search_model.num_calls()
-    t1 = time.time()
-    searcher = _build_searcher(
-        algorithm,
-        reaction_model=search_model,
-        mol_inventory=inventory,
-        value_fn=value_fn,
-        max_heavy_atoms=max_heavy_atoms,
-        limit_reaction_model_calls=_calls_base + max_calls,
-        time_limit_s=time_limit,
-        max_expansion_depth=max_depth,
-    )
-    graph, _ = searcher.run_from_mol(Molecule(smiles))
-    search_s = time.time() - t1
-
-    # ---- 提取路径 ----
-    or_nodes = [n for n in graph.nodes() if isinstance(n, OrNode)]
-    and_nodes = [n for n in graph.nodes() if isinstance(n, AndNode)]
+    from syntheseus.search.graph.and_or import AndNode
+    from syntheseus.search.graph.molset import MolSetNode
 
     routes = []
     for nodes in iter_routes_time_order(graph, max_routes=max_routes):
-        steps = []
-        for n in nodes:
-            if not isinstance(n, AndNode):
-                continue
-            rxn = n.reaction
-            try:
-                prob = rxn.metadata.get("probability")
-            except Exception:  # noqa: BLE001
-                prob = None
-            reactants = sorted(m.smiles for m in rxn.reactants)
-            steps.append(
-                {
-                    "product": rxn.product.smiles,
-                    "reactants": reactants,
-                    "reactants_joined": ".".join(reactants),
-                    "probability": float(prob) if prob is not None else None,
-                }
-            )
+        if any(isinstance(n, MolSetNode) for n in nodes):
+            steps = _molset_route_steps(nodes, graph)
+        else:
+            steps = [_reaction_step(n.reaction) for n in nodes if isinstance(n, AndNode)]
         if steps:
             probs = [s["probability"] for s in steps if s["probability"] is not None]
             total = 1.0
@@ -525,8 +700,161 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
             for react in s["reactants"]:
                 if react not in all_products:
                     starting_materials.add(react)
+    return routes, sorted(starting_materials), filtered_out
 
-    return {
+
+def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=120.0,
+                     max_depth=3, max_heavy_atoms=10, value_fn="complexity",
+                     purchasable=None, required_materials=None,
+                     use_forward_filter=False, forward_top_k=5, forward_model=None,
+                     algorithm="retro_star", save_graph=False, cli_results_dir=None,
+                     preset="balanced", limit_iterations=1_000_000, limit_graph_nodes=100_000_000,
+                     stop_on_first_solution=False, expand_purchasable_target=False,
+                     prevent_repeat_mol_in_trees=False, canonicalize_inventory=False,
+                     remove_stereo_from_targets=False, and_node_cost_fn_class="ReactionModelLogProbCost",
+                     mcts_bound_constant=1.0, mcts_bound_function="pucb_bound",
+                     mcts_min_num_visit_to_expand=1, mcts_reward_function_class="HasSolutionValueFunction",
+                     mcts_policy_class="ReactionModelProbPolicy", mcts_value_constant=0.5,
+                     pdvn_c_dead=5.0, pdvn_bound_constant=100.0, pdvn_bound_function="pucb_bound",
+                     pdvn_value_syn_constant=0.5, pdvn_value_cost_constant=0.0,
+                     pdvn_and_cost_constant=0.1):
+    """按 `algorithm` 跑一次多步搜索并提取路线（**纯函数，只依赖传入的 model 对象**）。
+
+    🔴 为什么接受「model 对象」而不是 model_key：
+       搜索任务要在**模型服务进程**里跑（复用那里已加载的模型，不在别处
+       再载一份）。同步 /api/search 走 HTTP 转发后同样落到这里。
+       两者共用这一份逻辑，避免「异步任务和同步接口各写一遍、结果不一致」。
+
+    use_forward_filter / forward_top_k / forward_model：
+       见 `wrap_with_forward_filter`。关上时（默认）`forward_model` 传什么都会被忽略。
+
+    algorithm：
+       搜索算法，见 `SEARCH_ALGORITHMS`。两种算法共用同一套 `SearchAlgorithm`
+       构造参数（详见 `_build_searcher`），差异只在要不要 value function /
+       AND 节点代价，所以这里是「选一个构造子」而不是写两条搜索流程。
+
+    返回 dict（不含 jsonify 包装）：{ok, target, model, routes, starting_materials,
+    purchasable, required_materials, filtered_out, algorithm, value_fn, forward_filter,
+    forward_top_k, acceptance_rate, stats, load_seconds, search_seconds}。
+    异常由调用方决定如何呈现。
+    """
+    from syntheseus import Molecule
+    from syntheseus.search.graph.and_or import AndNode, OrNode
+
+    # 参数保护（与 /api/search 同一套边界，别让服务端收到越界值）
+    max_routes = max(1, min(int(max_routes), 20))
+    max_calls = max(5, min(int(max_calls), 400))
+    time_limit = max(10.0, min(float(time_limit), 600.0))
+    max_depth = max(1, min(int(max_depth), 8))
+    max_heavy_atoms = max(1, min(int(max_heavy_atoms), 40))
+    forward_top_k = max(1, min(int(forward_top_k), 50))
+    limit_iterations = max(1, min(int(limit_iterations), 10_000_000))
+    limit_graph_nodes = max(1, min(int(limit_graph_nodes), 1_000_000_000))
+    if algorithm not in SEARCH_ALGORITHMS:
+        algorithm = DEFAULT_SEARCH_ALGORITHM
+    if value_fn not in ("constant", "complexity"):
+        value_fn = "complexity"
+    if and_node_cost_fn_class not in AND_NODE_COST_FNS:
+        and_node_cost_fn_class = "ReactionModelLogProbCost"
+    mcts_bound_function = mcts_bound_function if mcts_bound_function in MCTS_BOUND_FNS else "pucb_bound"
+    mcts_reward_function_class = (
+        mcts_reward_function_class if mcts_reward_function_class in MCTS_REWARD_FNS else "HasSolutionValueFunction"
+    )
+    mcts_policy_class = mcts_policy_class if mcts_policy_class in MCTS_POLICY_FNS else "ReactionModelProbPolicy"
+    pdvn_bound_function = pdvn_bound_function if pdvn_bound_function in MCTS_BOUND_FNS else "pucb_bound"
+    if algorithm in ("mcts", "pdvn"):
+        # MCTS 与 PDVN 都用 ReactionModelProbPolicy（P-UCB 要求 policy_score），
+        # 且上游默认用 ConstantNodeEvaluator 估值，不兼容 Retro* 的复杂度启发式。
+        value_fn = "constant"
+        use_forward_filter = False
+
+    # 上游 remove_stereo_from_targets：去掉目标立体化学后再搜索（返回原始与规范化目标）
+    original_smiles = smiles
+    if remove_stereo_from_targets:
+        from syntheseus import Molecule
+        from syntheseus.cli.search import remove_stereo_information
+
+        smiles = remove_stereo_information(Molecule(smiles)).smiles
+
+    inventory = make_inventory(max_heavy_atoms, purchasable)
+    # 本服务库存比对始终使用 canonical SMILES，等价于上游 canonicalize_inventory=True。
+
+    # ---- 可行性过滤：把逆向模型包一层（不启用时 search_model 就是原模型） ----
+    # 🔴 包装要在**读预算基线之前**完成：构造包装会 reset 底层模型（见
+    #    wrap_with_forward_filter 的注释），反过来的话基线会拿到旧计数。
+    wrapped = False
+    search_model = model
+    if use_forward_filter:
+        search_model = wrap_with_forward_filter(model, forward_model, top_k=forward_top_k)
+        wrapped = True
+
+    # 🔴 预算是「本次搜索新增」的调用数，**绝不能**把 max_calls 直接交给 syntheseus。
+    #    should_stop_search 比的是 reaction_model.num_calls() >= limit，而
+    #    num_calls() 返回的是**缓存未命中累计数** —— 只在 reaction_model.reset()
+    #    时才归零。官方 CLI 每次搜索前都会调 alg.reset()
+    #    （syntheseus/cli/search.py，它内部就是 self.reaction_model.reset()），
+    #    所以那边天然是「每次」语义。我们的模型服务是**常驻**的（见 model_server.py），
+    #    一旦漏掉这一步，这个计数就跨搜索一路上涨：涨过 max_calls 之后，每次搜索
+    #    开局即被判「预算耗尽」⇒ **0 秒 0 结果**。
+    #    （用户报的「多步拆分没结果」正是这个 —— 不是拆不通，是预算被历史调用吃掉了：
+    #     实测 max_calls<=80 恒 0 秒 or_nodes=1，max_calls=120 才跑得动。）
+    #    这里用「当前基线 + 本次预算」表达同一含义，同时**不清 cache** ——
+    #    跨搜索复用同一分子的预测结果能显著加速「换参数重跑同一目标」。
+    _calls_base = search_model.num_calls()
+    from syntheseus.search.node_evaluation.common import ConstantNodeEvaluator, ReactionModelLogProbCost
+
+    and_node_cost_fn = (
+        ConstantNodeEvaluator(0.0)
+        if and_node_cost_fn_class == "ConstantNodeEvaluator"
+        else ReactionModelLogProbCost()
+    )
+    alg_options = {
+        "mcts_bound_constant": mcts_bound_constant,
+        "mcts_bound_function": mcts_bound_function,
+        "mcts_min_num_visit_to_expand": mcts_min_num_visit_to_expand,
+        "mcts_reward_function_class": mcts_reward_function_class,
+        "mcts_policy_class": mcts_policy_class,
+        "mcts_value_constant": mcts_value_constant,
+        "pdvn_c_dead": pdvn_c_dead,
+        "pdvn_bound_constant": pdvn_bound_constant,
+        "pdvn_bound_function": pdvn_bound_function,
+        "pdvn_value_syn_constant": pdvn_value_syn_constant,
+        "pdvn_value_cost_constant": pdvn_value_cost_constant,
+        "pdvn_and_cost_constant": pdvn_and_cost_constant,
+    }
+    t1 = time.time()
+    searcher = _build_searcher(
+        algorithm,
+        reaction_model=search_model,
+        mol_inventory=inventory,
+        value_fn=value_fn,
+        max_heavy_atoms=max_heavy_atoms,
+        and_node_cost_fn=and_node_cost_fn,
+        options=alg_options,
+        limit_reaction_model_calls=_calls_base + max_calls,
+        time_limit_s=time_limit,
+        max_expansion_depth=max_depth,
+        limit_iterations=limit_iterations,
+        limit_graph_nodes=limit_graph_nodes,
+        stop_on_first_solution=bool(stop_on_first_solution),
+        expand_purchasable_target=bool(expand_purchasable_target),
+        prevent_repeat_mol_in_trees=bool(prevent_repeat_mol_in_trees),
+    )
+    graph, _ = searcher.run_from_mol(Molecule(smiles))
+    search_s = time.time() - t1
+
+    # ---- 提取路径 ----
+    from syntheseus.search.graph.molset import MolSetNode
+
+    or_nodes = [n for n in graph.nodes() if isinstance(n, OrNode)]
+    and_nodes = [n for n in graph.nodes() if isinstance(n, AndNode)]
+    molset_nodes = [n for n in graph.nodes() if isinstance(n, MolSetNode)]
+    graph_type = "MolSetGraph" if molset_nodes else "AndOrGraph"
+    routes, starting_materials, filtered_out = extract_routes(
+        graph, max_routes=max_routes, required_materials=required_materials
+    )
+
+    result = {
         "ok": True,
         "target": smiles,
         "routes": routes,
@@ -535,8 +863,17 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
         "required_materials": sorted(required_materials or []),
         "filtered_out": filtered_out,
         # 跑的到底是哪个算法：同一个分子换个算法结果会差很多，没有它用户只能猜
+        "preset": preset,
         "algorithm": algorithm,
+        "graph_type": graph_type,
         "value_fn": value_fn,
+        "and_node_cost_fn_class": and_node_cost_fn_class,
+        "remove_stereo_from_targets": bool(remove_stereo_from_targets),
+        "original_target": original_smiles,
+        "mcts_bound_function": mcts_bound_function if algorithm == "mcts" else None,
+        "mcts_bound_constant": float(mcts_bound_constant) if algorithm == "mcts" else None,
+        "pdvn_c_dead": float(pdvn_c_dead) if algorithm == "pdvn" else None,
+        "pdvn_bound_constant": float(pdvn_bound_constant) if algorithm == "pdvn" else None,
         # 可行性过滤：开没开、判据用的 top-k、以及**实际通过率**。
         # acceptance_rate 是「候选反应里有多少条通过了正向校验」—— 它把「过滤真的
         # 在起作用」和「过滤器把一切都放行了（等价于没开）」区分开。缺了它，用户
@@ -547,11 +884,52 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
         "stats": {
             "or_nodes": len(or_nodes),
             "and_nodes": len(and_nodes),
-            "expansions": len(and_nodes),
+            "molset_nodes": len(molset_nodes),
+            "graph_type": graph_type,
+            "expansions": len(and_nodes) + max(0, len(molset_nodes) - 1),
             "max_heavy_atoms": max_heavy_atoms,
+            # 上游 stats.json 等价字段直接随响应返回，不写磁盘也能看到完整统计
+            "index": 0,
+            "smiles": smiles,
+            "target_in_inventory": inventory.is_purchasable(Molecule(smiles)),
+            "rxn_model_calls_used": int(search_model.num_calls() - _calls_base),
+            "num_nodes_in_final_tree": len(graph),
+            "soln_time_wallclock": round(search_s, 3),
+            "soln_time_rxn_model_calls": int(search_model.num_calls() - _calls_base),
         },
         "search_seconds": round(search_s, 1),
     }
+
+    # 可选落盘：默认关闭（模型服务只提供算力，不积累用户文件）。
+    # 仅当管理员显式开启 RETROSIN_KEEP_CLI_GRAPHS 时写 stats.json / graph.pkl，
+    # 并由 retention.py 按 TTL 自动清理。
+    if save_graph and cli_results_dir:
+        try:
+            import json
+            import pickle
+            from pathlib import Path
+
+            out_dir = Path(cli_results_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stats = dict(result["stats"])
+            stats.update(
+                {
+                    "soln_time_rxn_model_calls": None,
+                    "engine": "resident_cli_equivalent",
+                }
+            )
+            (out_dir / "stats.json").write_text(
+                json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            with open(out_dir / "graph.pkl", "wb") as f_graph:
+                pickle.dump(graph, f_graph)
+            result["stats"] = stats
+            result["cli_results_dir"] = str(out_dir)
+        except Exception as exc:  # noqa: BLE001
+            # 落盘失败不影响主路线结果
+            result["graph_save_error"] = str(exc)
+
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -671,20 +1049,8 @@ class ModelHost:
         #:   阶段一进来就跳一截（实测 model 阶段一进就 30%+）。
         self._stage_started_at = 0.0
 
-        # --- 正向模型（「可行性过滤」的判据，与逆向模型互不影响）---
-        self._forward_model = None
-        self.forward_key = ""
-        #: idle | loading | ready | failed
-        self.forward_state = "idle"
-        self.forward_error = ""
-        self.forward_load_seconds = 0.0
-        #: 正向模型加载进度（0~100，**估算**）。与逆向模型的 `progress` 同义但
-        #: **独立存储** —— 两个模型可以同时在加载，共用一个变量会互相覆盖成对方的进度。
-        self.forward_progress = 0.0
-        #: 正向模型当前阶段的起点（秒级时间戳），供 _forward_progress_now 算阶段内耗时。
-        self._forward_stage_started_at = 0.0
-        #: 加载串行化 —— 前端可能连点两次「加载」，而它要几十秒，不串行就会载两份。
-        self._forward_lock = threading.Lock()
+        # 正向模型已拆分为独立进程（app.workers.forward_worker），本宿主只通过
+        # HTTP 代理调用，不再持有正向权重与状态。
 
     # ---------- 加载 / 卸载 ----------
     def load(self, key: str, on_phase=None) -> None:
@@ -702,8 +1068,8 @@ class ModelHost:
             #    🔴 同时重记阶段起点：否则插值拿总耗时直接除，阶段一进就跳一截。
             self.progress = {
                 "import": 0.0,
-                "model": 30.0,
-                "rules": 88.0,
+                "model": 8.0,
+                "rules": 42.0,
             }.get(name, self.progress)
             self._stage_started_at = time.time()
             if on_phase:
@@ -727,6 +1093,11 @@ class ModelHost:
         #    永远不出现。提前设上，加载全程 `model` 都有值、进度条才出得来。
         self.model_key = key
         _phase("import", "导入推理依赖（retrochimera / syntheseus）")
+        import torch
+
+        if torch.cuda.is_available():
+            # RTX 30/40 系启用 TF32 张量核，精度损失极小、矩阵乘明显提速
+            torch.set_float32_matmul_precision("high")
         from retrochimera import RetroChimeraModel
 
         _phase("model", f"加载模型权重：{os.path.basename(path)}")
@@ -752,120 +1123,6 @@ class ModelHost:
             self.ready_at = 0.0
             self.progress = 0.0
             self._stage_started_at = 0.0
-
-    # ---------- 正向模型（「可行性过滤」的判据） ----------
-    def load_forward(self, key: str = "", on_phase=None) -> None:
-        """加载正向模型。**幂等**：已经是它且就绪时直接返回，不会重载一份。
-
-        🔴 与逆向模型不同，它**不需要重启进程**：正向模型是个纯 transformer，
-           构造时不 spawn 规则子进程（唯一用到 multiprocessing 的地方在推理时的
-           `_get_reactions`，与逆向模型共用同一套已经跑通的写法）。所以完全可以在
-           HTTP 已经起来之后按需加载 —— 这正是「开关一打开就能用」能成立的前提。
-        """
-        key = key or default_forward_key()
-        if key not in FORWARD_MODELS:
-            raise ValueError(f"未知正向模型: {key}")
-
-        def _phase(text: str, anchor: float) -> None:
-            # 进度锚点：正向模型只有两段（导入依赖 15 / 加载权重 99），比逆向模型少一段
-            # 规则加载。阶段内爬升交给 _forward_progress_now 插值，所以这里只给下界。
-            self.forward_progress = anchor
-            self._forward_stage_started_at = time.time()
-            if on_phase:
-                try:
-                    on_phase(text)
-                except Exception:  # noqa: BLE001
-                    pass
-
-        with self._forward_lock:
-            if (
-                self.forward_state == "ready"
-                and self.forward_key == key
-                and self._forward_model is not None
-            ):
-                return  # 已经在跑同一个，别白载
-
-            info = FORWARD_MODELS[key]
-            path = info["path"]
-            if not (os.path.isdir(path) and os.listdir(path)):
-                self.forward_state = "failed"
-                self.forward_key = key
-                self.forward_error = f"正向模型目录不存在或不完整: {path}"
-                raise FileNotFoundError(self.forward_error)
-
-            self.forward_state = "loading"
-            self.forward_key = key
-            self.forward_error = ""
-            t0 = time.time()
-            # 进度归零重开：换模型重载时不能沿用上一轮的数字（否则界面一进来就显示
-            # 88% 然后再退回 15%，看起来像倒退卡死）。
-            self.forward_progress = 0.0
-            self._forward_stage_started_at = 0.0
-            try:
-                _phase("导入正向模型依赖（retrochimera / torch）", 15.0)
-                from retrochimera import ForwardChimeraDeNovoModel
-
-                _phase(f"加载正向模型权重：{os.path.basename(path)}", 88.0)
-                # device 由基类自动定（有 CUDA 用 cuda:0，否则 cpu），不用显式传。
-                model = ForwardChimeraDeNovoModel(model_dir=path)
-            except Exception as e:  # noqa: BLE001
-                # 失败也要把状态落到 failed：否则界面会永远停在「加载中」，
-                # 用户只会以为它卡死了，而真正的原因（缺文件 / 权重不匹配）埋在日志里。
-                self._forward_model = None
-                self.forward_state = "failed"
-                self.forward_error = f"{type(e).__name__}: {e}"
-                raise
-            self._forward_model = model
-            self.forward_load_seconds = round(time.time() - t0, 1)
-            self.forward_state = "ready"
-            self.forward_progress = 100.0
-
-    def unload_forward(self) -> None:
-        """释放正向模型（内存紧的时候用；不影响正在跑的逆向模型）。"""
-        with self._forward_lock:
-            self._forward_model = None
-            self.forward_key = ""
-            self.forward_state = "idle"
-            self.forward_error = ""
-            self.forward_load_seconds = 0.0
-            self.forward_progress = 0.0
-            self._forward_stage_started_at = 0.0
-
-    def _forward_progress_now(self) -> float:
-        """正向模型加载进度（0~100）。分段：导入依赖 0→15、加载权重 15→99，100 属ready。
-
-        🔴 与 `_progress_now` 同口径（都是**估算**，都用「阶段内耗时」而非总耗时插值），
-           但**锚点不同**：正向模型不 spawn 规则子进程，少一段最慢的规则加载。
-        """
-        if self.forward_state == "ready":
-            return 100.0
-        if self.forward_state != "loading" or not self._forward_stage_started_at:
-            return self.forward_progress
-        stage_elapsed = max(0.0, time.time() - self._forward_stage_started_at)
-        if self.forward_progress < 15.0:
-            lo, hi, est = 0.0, 15.0, 12.0
-        else:
-            lo, hi, est = 15.0, 99.0, 40.0
-        frac = min(1.0, stage_elapsed / max(est, 0.001))
-        return min(hi, lo + (hi - lo) * frac)
-
-    def forward_status(self) -> dict:
-        """正向模型状态。与逆向模型的 status 同构（都有 progress / load_seconds），
-        前端画加载进度条可以用同一套逻辑，不必为正向模型单开一条分支。
-
-        🔴 progress 是**估算**（与逆向模型的 `_progress_now` 同口径）：
-           正向模型只有「导入依赖 → 加载权重」两段，比逆向模型少一段规则加载，
-           所以分段锚点是 0→15 / 15→99，而不是 0→30 / 30→88 / 88→99。
-        """
-        return {
-            "key": self.forward_key,
-            "state": self.forward_state,
-            "error": self.forward_error,
-            "load_seconds": self.forward_load_seconds,
-            # 🔴 与逆向模型的 `progress` 同名同义（0~100，100 只在 ready）。
-            #    正向模型走自己的一条 _phase 链，锚点少一段：0→15、15→99。
-            "progress": self._forward_progress_now(),
-        }
 
     # ---------- 推理 / 搜索 ----------
     def _require(self):
@@ -893,17 +1150,29 @@ class ModelHost:
     def search(self, params: dict) -> dict:
         """多步路线搜索。params 见 run_retro_search 的签名（含 `algorithm`）。
 
-        🔴 正向模型由**这里**注入，而不是让调用方把对象传进来：正向模型常驻在本
-           进程，调用方（API / 前端）根本不持有它。调用方只说「要不要过滤」
-           （`use_forward_filter`），对象由宿主按当前真实状态补上 —— 没就绪就传
-           None，`wrap_with_forward_filter` 会给出说得清原因的错误。
+        正向模型已拆分为独立进程（app.workers.forward_worker）：开启
+        `use_forward_filter` 时这里注入 `ForwardHTTPProxy`，由网关通过
+        `RETROSIN_FORWARD_PORT` 告知独立正向 worker 的地址，不在本进程加载权重。
         """
         model = self._require()
         params = dict(params)
-        params["forward_model"] = (
-            self._forward_model if self.forward_state == "ready" else None
-        )
-        return run_retro_search(model, **params)
+        if params.get("use_forward_filter"):
+            from app.services import forward_runtime as fr
+
+            port = int(os.environ.get("RETROSIN_FORWARD_PORT") or 0)
+            if not port:
+                raise RuntimeError(
+                    "正向模型已拆分为独立进程，但尚未配置 RETROSIN_FORWARD_PORT；"
+                    "请先在管理后台加载正向模型。"
+                )
+            params["forward_model"] = fr.ForwardHTTPProxy(port, top_k=params.get("forward_top_k", 5))
+        else:
+            params["forward_model"] = None
+        backend = str(params.pop("search_backend", "resident") or "resident").strip().lower()
+        out = run_retro_search(model, **params)
+        if backend == "cli":
+            out["search_backend"] = "cli"
+        return out
 
     # ---------- 状态 ----------
     def status(self) -> dict:
@@ -914,9 +1183,6 @@ class ModelHost:
             "error": self.error,
             "load_seconds": self.load_seconds,
             "progress": self._progress_now(),
-            # 正向模型（可行性过滤用）单独一份，不跟逆向模型的 state 混：
-            # 两者可以同时在跑，且生命周期完全独立（一个是进程级、一个可热挂）。
-            "forward": self.forward_status(),
         }
         if self.started_at:
             if self.state == "loading":
@@ -926,15 +1192,13 @@ class ModelHost:
         return out
 
     def _progress_now(self) -> float:
-        """当前加载进度（0~100）。三个阶段（import→30 / model→88 / rules→99），
-        100 只属于 ready。阶段内用「**阶段内已耗时** / 该阶段预估时长」插值，让进度条
-        平滑爬行而不是只在阶段切换时跳一下 —— 阶段时长不可预测，所以是**估算**：
-        权重加载那步（model）实际由外部库内部循环决定，这里只能按经验给个上限。
+        """当前加载进度（0~100）。三个阶段锚点：import→8 / model→42 / rules→98，
+        100 只属于 ready。前两段按阶段耗时插值估算；规则阶段（最耗时）由规则子进程
+        通过 `load_progress` 上报真实百分比（网关会据此覆盖本值），这里只作无上报时的兜底。
 
         🔴 必须用 `_stage_started_at`（阶段起点）算阶段内耗时，**不能**用
            `time.time() - started_at`（总耗时）：总耗时含前面阶段的时长，直接除会让
-           阶段一进来就跳一截（model 阶段进来时总耗时已 ≥ import 的十几秒，直接 /45
-           就是 30%+）。"""
+           阶段一进来就跳一截。"""
         if self.state == "ready":
             return 100.0
         if self.state != "loading" or not self.started_at:
@@ -945,11 +1209,11 @@ class ModelHost:
             # 阶段起点还没记（理论上 load() 第一个 _phase 就会记）—— 兜底用总耗时
             stage_elapsed = max(0.0, time.time() - self.started_at)
         # 三段各自的预估时长（秒）与目标上界
-        if self.progress < 30.0:
-            lo, hi, est = 0.0, 30.0, 20.0
-        elif self.progress < 88.0:
-            lo, hi, est = 30.0, 88.0, 45.0
+        if self.progress < 8.0:
+            lo, hi, est = 0.0, 8.0, 10.0
+        elif self.progress < 42.0:
+            lo, hi, est = 8.0, 42.0, 28.0
         else:
-            lo, hi, est = 88.0, 99.0, 12.0
+            lo, hi, est = 42.0, 98.0, 60.0
         frac = min(1.0, stage_elapsed / max(est, 0.001))
         return min(hi, lo + (hi - lo) * frac)

@@ -1,65 +1,141 @@
-"""服务配置（环境变量驱动；本地与云端使用同一套代码）。"""
+"""服务配置：环境变量 + `.env`（网关与 worker 共用）。
+
+所有配置都有默认值，本地开发可以零配置启动（`scripts/start-model.cmd` 会给出常用值）。
+"""
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
+from typing import List
+
+ROOT = Path(__file__).resolve().parent.parent
+VERSION = "0.2.0"
+PROTOCOL_VERSION = 1
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
+def _load_dotenv() -> None:
+    path = ROOT / ".env"
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_dotenv()
+
+
+def env_str(name: str, default: str = "") -> str:
     value = os.environ.get(name)
-    if value is None:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip()
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-@dataclass(frozen=True)
-class Settings:
-    """运行配置：模型目录、默认模型、OCR 与协议版本。"""
-
-    host: str = os.environ.get("RETROSIN_HOST", "0.0.0.0")
-    port: int = int(os.environ.get("RETROSIN_PORT", "8001"))
-    models_dir: Path = Path(os.environ.get("RETROSIN_MODELS_DIR") or (Path(__file__).resolve().parent.parent / "models"))
-    default_model: str = os.environ.get("RETROSIN_DEFAULT_MODEL", "uspto50k")
-    protocol_version: int = 1
-    auth_token: str = os.environ.get("RETROSIN_INFER_TOKEN", "")
-    ocr_enabled: bool = _env_bool("RETROSIN_OCR_ENABLED", True)
+def env_int(name: str, default: int) -> int:
+    try:
+        raw = os.environ.get(name, "")
+        return int(raw.strip()) if str(raw).strip() else default
+    except ValueError:
+        return default
 
 
-settings = Settings()
-
-MODEL_CATALOG = (
-    ("uspto50k", "USPTO-50K（默认，轻量）", "retrochimera_uspto50k"),
-    ("pistachio", "Pistachio（主推，性能最强）", "retrochimera_pistachio"),
-    ("uspto_full", "USPTO-FULL（全量 USPTO）", "retrochimera_uspto_full"),
-)
-FORWARD_MODEL = ("forward_pistachio", "ForwardChimera（正向可行性）", "forwardchimera_denovo_pistachio")
+def env_float(name: str, default: float) -> float:
+    try:
+        raw = os.environ.get(name, "")
+        return float(raw.strip()) if str(raw).strip() else default
+    except ValueError:
+        return default
 
 
-def model_status() -> list[dict]:
-    """返回模型目录与安装状态（骨架阶段只检查目录是否存在）。"""
-    items = []
-    for key, label, dirname in MODEL_CATALOG:
-        path = settings.models_dir / dirname
-        items.append(
-            {
-                "key": key,
-                "label": label,
-                "installed": path.is_dir(),
-                "state": "idle" if path.is_dir() else "unavailable",
-                "current": key == settings.default_model,
-            }
-        )
-    return items
+def data_dir() -> Path:
+    raw = env_str("RETROSIN_DATA_DIR")
+    return Path(raw) if raw else ROOT / "data"
 
 
-def forward_status() -> dict:
-    """返回正向模型安装状态。"""
-    key, label, dirname = FORWARD_MODEL
-    path = settings.models_dir / dirname
-    return {
-        "key": key,
-        "label": label,
-        "installed": path.is_dir(),
-        "state": "idle" if path.is_dir() else "unavailable",
-    }
+def models_dir() -> Path:
+    raw = env_str("RETROSIN_MODELS_DIR") or env_str("RETRO_MODELS_DIR")
+    return Path(raw) if raw else ROOT / "models"
+
+
+def service_token() -> str:
+    return env_str("RETROSIN_INFER_TOKEN")
+
+
+def admin_token() -> str:
+    return env_str("RETROSIN_ADMIN_TOKEN")
+
+
+def admin_api_token() -> str:
+    """主后端调用模型侧管理 API（签发用户 Key 等）的独立服务端令牌。"""
+    return env_str("RETROSIN_ADMIN_API_TOKEN")
+
+
+def public_docs() -> bool:
+    """是否公开 /docs 与 /openapi.json；公网部署默认关闭。"""
+    return env_bool("RETROSIN_PUBLIC_DOCS", False)
+
+
+def public_health_detail() -> bool:
+    """是否向未鉴权调用方公开 /v1/health 的详细模型/队列信息；默认仅返回最小存活信息。"""
+    return env_bool("RETROSIN_PUBLIC_HEALTH_DETAIL", False)
+
+
+def cors_origins() -> List[str]:
+    """允许的跨域来源白名单；为空则不注册 CORS 中间件（拒绝浏览器跨域）。"""
+    raw = env_str("RETROSIN_CORS_ORIGINS")
+    return [x.strip().rstrip("/") for x in raw.split(",") if x.strip()]
+
+
+def key_rate_per_min() -> int:
+    return max(1, env_int("RETROSIN_KEY_RATE_PER_MIN", 600))
+
+
+def key_max_concurrent() -> int:
+    return max(1, env_int("RETROSIN_KEY_MAX_CONCURRENT", 4))
+
+
+def rule_workers() -> int:
+    raw = env_str("RETROSIN_RULE_WORKERS") or env_str("RETRO_RULE_WORKERS")
+    try:
+        value = int(raw) if raw else 1
+    except ValueError:
+        value = 1
+    return max(1, min(16, value))
+
+
+def worker_port_base() -> int:
+    return env_int("RETROSIN_WORKER_PORT_BASE", 8110)
+
+
+def job_ttl_s() -> float:
+    return env_float("RETROSIN_JOB_TTL_S", 3600.0)
+
+
+def gateway_host() -> str:
+    return env_str("RETROSIN_HOST", "0.0.0.0")
+
+
+def gateway_port() -> int:
+    return env_int("RETROSIN_PORT", 8001)
+
+
+def ocr_enabled() -> bool:
+    return env_bool("RETROSIN_OCR_ENABLED", True)

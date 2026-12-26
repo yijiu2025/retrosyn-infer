@@ -1,10 +1,16 @@
-# RetroSyn 模型提供后端依赖（骨架阶段）
-# 生产按 docs/retrosyn/09-inference-service.md：Python 3.9 + torch 2.2.2 + PyG + rdkit 2023.9.6 + syntheseus 0.8.0
+# RetroSyn 模型服务（retrosyn-infer）依赖
+# 网关进程只需要轻量 Web 依赖（不 import torch）；模型加载/推理在独立 worker 进程内进行。
 fastapi>=0.110,<1.0
-uvicorn[standard]>=0.29,<1.0
+uvicorn>=0.29,<1.0
 python-multipart>=0.0.9
 pydantic>=2.6,<3.0
-# 模型与化学核心依赖（安装顺序参考原 F:\retrochimera\web\requirements.txt，核心源码已复制在 core/）
+# 可选：/v1 的 HTTP 客户端（当前网关（worker_client / provider_agent）使用标准库 urllib）
+httpx>=0.27,<1.0
+# 可选：内存/进程信息（nvidia-smi 用于 GPU 显存，无 nvidia-smi 时自动降级为无 GPU 信息）
+psutil>=5.9
+
+# ---- 模型与化学核心依赖（worker 进程内使用；安装顺序参考 core/pyproject.toml） ----
+# Python 3.9 + CUDA 12.1 环境参考：
 # torch==2.2.2
 # torchvision==0.17.2
 # numpy==1.26.4
@@ -14,4 +20,4 @@ pydantic>=2.6,<3.0
 # syntheseus==0.8.0
 # syntheseus-graphium==0.1.0
 # -e ./core
-# OCR（后续启用）：rapidocr-onnxruntime / paddleocr 等
+# OCR（可选）：rapidocr-onnxruntime

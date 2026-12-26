@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RetroSyn 模型服务 · 管理后台</title>
+<link rel="stylesheet" href="/admin/assets/admin.css">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">RS</div>
+      <div class="brand-text">
+        <div class="brand-name">RetroSyn Infer</div>
+        <div class="brand-ver">模型服务 v<span id="brandVersion">0.2.0</span></div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <div class="nav-group">概览</div>
+      <a class="nav-item" data-page="overview"><span class="nav-ico">◎</span>概览</a>
+      <a class="nav-item" data-page="usage"><span class="nav-ico">▤</span>用量管理</a>
+      <div class="nav-group">模型服务</div>
+      <a class="nav-item" data-page="models"><span class="nav-ico">◈</span>模型管理</a>
+      <a class="nav-item" data-page="jobs"><span class="nav-ico">⚙</span>任务中心</a>
+      <a class="nav-item" data-page="provider"><span class="nav-ico">⇄</span>算力共享</a>
+      <div class="nav-group">平台管理</div>
+      <a class="nav-item" data-page="users"><span class="nav-ico">⛁</span>Key 管理中心</a>
+      <a class="nav-item" data-page="docs"><span class="nav-ico">❖</span>接口文档</a>
+      <a class="nav-item" data-page="logs"><span class="nav-ico">≡</span>日志</a>
+      <a class="nav-item" data-page="settings"><span class="nav-ico">✦</span>设置 · 接入</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="dot-row"><span class="dot" id="sideDot"></span><span id="sideStatus">连接中…</span></div>
+      <div class="side-small" id="sideBase"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 id="pageTitle">概览</h1>
+        <span class="muted" id="pageSub"></span>
+      </div>
+      <div class="topbar-right">
+        <span class="pill" id="topModel">默认模型 —</span>
+        <span class="pill" id="topQueue">队列 0/0</span>
+        <button class="btn ghost sm" id="btnRefresh" title="刷新当前页">↻ 刷新</button>
+      </div>
+    </header>
+    <div id="content" class="content"><div class="loading">加载中…</div></div>
+  </main>
+</div>
+
+<div id="tokenGate" class="gate hidden">
+  <div class="gate-card">
+    <div class="gate-logo">RS</div>
+    <h2 id="gateTitle">管理后台登录</h2>
+    <p class="muted" id="gateDesc">请输入管理密码后进入管理后台。</p>
+    <div class="gate-row">
+      <input id="gateInput" type="password" placeholder="管理密码（至少 6 位）" autocomplete="new-password">
+      <button class="btn primary" id="gateBtn">进入</button>
+    </div>
+    <div class="gate-row hidden" id="gateConfirmRow" style="margin-top:10px">
+      <input id="gateConfirm" type="password" placeholder="再次输入管理密码" autocomplete="new-password">
+    </div>
+    <div class="gate-error" id="gateError"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head"><span id="modalTitle">标题</span><button class="btn ghost sm" id="modalClose">✕</button></div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-foot" id="modalFoot"></div>
+  </div>
+</div>
+
+<script src="/admin/assets/admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,695 @@
+"""共享算力出站代理（Provider 模式，本地优先）。
+
+职责（出站，网关 → 后台 CoreFlow）：
+- 注册 / 心跳 / 长轮询接单 / 进度续约 / 结果·失败·释放上报
+- 后台未实现（404）→ `unsupported`、Token 无效（401/403）→ `unauthorized`、
+  不可达 → `offline`、5xx → `error`；全部按 5→10→20→40→60s 退避重连，
+  **不崩溃、不影响本地 /v1 API**
+- 本地优先：`accepting_jobs` 依赖本地是否有作业/模型是否加载中；
+  社区任务执行中本地来了作业 → JobManager 触发 preempt_hook → 释放（release）回队
+
+注意：本模块只做 HTTP 出站，不 import torch / fastapi。
+"""
+from __future__ import annotations
+
+import json
+import random
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from app import config
+from app.errors import AppError
+from app.services import catalog, event_log, hardware, model_manager, runtime_config
+
+PROTOCOL_VERSION = 1
+_HEARTBEAT_INTERVAL_S = 10.0
+_CLAIM_WAIT_S = 20.0
+_BACKOFF_STEPS = (5.0, 10.0, 20.0, 40.0, 60.0)
+_MAX_FAILS = 5
+
+
+def _json_safe(value: Any) -> Any:
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return str(value)
+
+
+class ProviderAgent:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._started = False
+        self._registered = False
+        self._stopped = False
+        self.paused = False  # 后台「暂停接单」：不断连，只是不 claim / 心跳上报 accepting=false
+
+        self.status = "disabled"  # disabled | unconfigured | connecting | online | unsupported | unauthorized | offline | error
+        self.message = "未启用共享算力"
+        self.server = ""
+        self.node_name = ""
+        self.last_heartbeat_at = 0.0
+        self.last_claim_at = 0.0
+        self.last_progress_at = 0.0
+        self.registered_at = 0.0
+        self.next_retry_at = 0.0
+        self.backoff_s = 0.0
+        self.last_error = ""
+        self._fails = 0
+
+        self.stats = {"claimed": 0, "done": 0, "failed": 0, "released": 0, "report_failed": 0}
+        self.active: Dict[str, Any] = {}  # provider_job_id -> Job
+        self.recent: List[Dict[str, Any]] = []
+        self._last_progress: Dict[str, float] = {}
+        self._result_attempts: Dict[str, int] = {}
+        self._fingerprints: Dict[str, str] = {}
+
+        self.preempt_hook_installed = False
+
+    # ------------------------------------------------------------------ 事件记录
+    def _note(self, kind: str, message: str) -> None:
+        entry = {"ts": time.time(), "type": kind, "message": message[:300]}
+        with self._lock:
+            self.recent.append(entry)
+            if len(self.recent) > 40:
+                self.recent = self.recent[-40:]
+        if kind in ("error", "warn"):
+            event_log.log_event("warn" if kind == "warn" else "error", "provider", message[:400])
+
+    def _log_transition(self, level: str, message: str) -> None:
+        self._note(level, message)
+        event_log.log_event(level if level in ("info", "warn", "error") else "info", "provider", message)
+
+    # ------------------------------------------------------------------ 配置读取
+    def _cfg(self) -> Dict[str, Any]:
+        try:
+            cfg = runtime_config.all_values()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+        return {
+            "enabled": bool(cfg.get("provider_enabled")),
+            "server": str(cfg.get("provider_server") or "").strip().rstrip("/"),
+            "token": str(cfg.get("provider_token") or "").strip(),
+            "idle_only": bool(cfg.get("provider_idle_only", True)),
+            "models": list(cfg.get("provider_models") or []),
+            "max_concurrency": max(1, int(cfg.get("provider_max_concurrency") or 1)),
+            "node_name": str(cfg.get("node_name") or runtime_config.get("node_name") or ""),
+        }
+
+    # ------------------------------------------------------------------ 启动 / 重载 / 停止
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._stopped = False
+        self._install_preempt_hook()
+        self.reload()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            self._generation += 1
+            self._registered = False
+            self.status = "disabled"
+            self.message = "服务已停止"
+        self._stop_event = True
+
+    def reload(self) -> Dict[str, Any]:
+        """按当前配置（重新）建立连接；后台保存配置后调用。"""
+        cfg = self._cfg()
+        with self._lock:
+            self._generation += 1
+            gen = self._generation
+            self._registered = False
+            self._fails = 0
+            self.backoff_s = 0.0
+            self.next_retry_at = 0.0
+            self.last_error = ""
+            self.server = cfg["server"]
+            self.node_name = cfg["node_name"]
+            if not self._started:
+                self.status = "disabled"
+                self.message = "未启动"
+                return self.snapshot()
+            if cfg["enabled"] and not cfg["server"]:
+                self.status = "unconfigured"
+                self.message = "已启用共享算力，但未填写后台服务器地址"
+            elif cfg["enabled"] and not cfg["token"]:
+                self.status = "unconfigured"
+                self.message = "已填写服务器地址，但缺少 Provider Token（请向后台申请后填入）"
+            elif not cfg["enabled"]:
+                self.status = "disabled"
+                self.message = "未启用共享算力（本地自用模式）"
+            else:
+                self.status = "connecting"
+                self.message = "正在连接后台共享算力服务…"
+        if self.status in ("connecting",):
+            threading.Thread(target=self._heartbeat_loop, args=(gen,), name=f"provider-hb-{gen}", daemon=True).start()
+            threading.Thread(target=self._claim_loop, args=(gen,), name=f"provider-claim-{gen}", daemon=True).start()
+            threading.Thread(target=self._report_loop, args=(gen,), name=f"provider-report-{gen}", daemon=True).start()
+        return self.snapshot()
+
+    def _alive(self, gen: int) -> bool:
+        return gen == self._generation and not self._stopped
+
+    def _sleep(self, gen: int, seconds: float) -> bool:
+        """可被 generation 变化打断的 sleep；返回 False 表示已失效。"""
+        deadline = time.time() + max(0.0, seconds)
+        while time.time() < deadline:
+            if not self._alive(gen):
+                return False
+            time.sleep(min(0.25, max(0.05, deadline - time.time())))
+        return self._alive(gen)
+
+    # ------------------------------------------------------------------ HTTP 出站
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: float = 10.0,
+    ) -> Tuple[str, int, Dict[str, Any], str]:
+        """返回 (kind, status_code, data, message)；kind: ok | unsupported | unauthorized | error | offline"""
+        with self._lock:
+            server = self.server or self._cfg()["server"]
+        token = self._cfg()["token"]
+        if not server:
+            return "offline", 0, {}, "未配置后台地址"
+        url = server + "/api/retrosyn/v1" + path
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        data = None
+        if method.upper() != "GET":
+            data = json.dumps(payload or {}).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - 后台地址由用户配置
+                raw = resp.read().decode("utf-8", errors="replace")
+                body: Dict[str, Any] = {}
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                        body = parsed if isinstance(parsed, dict) else {"data": parsed}
+                    except json.JSONDecodeError:
+                        body = {"raw": raw[:400]}
+                return "ok", resp.status, body, ""
+        except urllib.error.HTTPError as exc:
+            raw = ""
+            try:
+                raw = exc.read().decode("utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+            body = {}
+            msg = ""
+            try:
+                parsed = json.loads(raw) if raw else {}
+                if isinstance(parsed, dict):
+                    body = parsed
+                    msg = str(parsed.get("error") or parsed.get("message") or parsed.get("detail") or "")
+            except Exception:  # noqa: BLE001
+                msg = raw[:200]
+            if exc.code == 404:
+                return "unsupported", 404, body, "后台暂未开放算力节点接口（/api/retrosyn/v1/provider/* 返回 404）"
+            if exc.code in (401, 403):
+                return "unauthorized", exc.code, body, msg or "Provider Token 无效或无权限"
+            return "error", exc.code, body, msg or f"后台返回 HTTP {exc.code}"
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            return "offline", 0, {}, f"无法连接后台：{reason}"
+        except Exception as exc:  # noqa: BLE001
+            return "error", 0, {}, f"{type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------------ 失败退避
+    def _mark_fail(self, kind: str, message: str) -> None:
+        with self._lock:
+            self._fails += 1
+            idx = min(len(_BACKOFF_STEPS) - 1, max(0, self._fails - 1))
+            self.backoff_s = _BACKOFF_STEPS[idx]
+            self.next_retry_at = time.time() + self.backoff_s
+            prev = self.status
+            self.status = kind
+            self.last_error = message
+            self.message = f"{message}（{int(self.backoff_s)} 秒后重试）"
+            self._registered = False if kind in ("unsupported", "unauthorized") else self._registered
+        if prev != kind or self._fails <= 1:
+            level = "warn" if kind in ("unsupported", "unauthorized") else "error"
+            self._log_transition(level, f"共享算力连接异常 [{kind}]：{message}（退避 {int(self.backoff_s)}s）")
+
+    def _mark_ok(self, message: str = "") -> None:
+        with self._lock:
+            changed = self.status != "online" or not self._registered
+            self._fails = 0
+            self.backoff_s = 0.0
+            self.next_retry_at = 0.0
+            self.last_error = ""
+            self.status = "online"
+            if message:
+                self.message = message
+            elif not self.message or changed:
+                self.message = "已连接后台，共享算力就绪"
+        if changed:
+            self._log_transition("info", f"共享算力已连接：{self.server}（节点 {self.node_name}）")
+
+    # ------------------------------------------------------------------ 状态计算
+    def _slots(self) -> List[Dict[str, Any]]:
+        return model_manager.manager.status_list()
+
+    def registered_models(self) -> List[str]:
+        """本节点**注册上报**的模型：后台登记 ∩ 已安装 ∩ 硬件可运行。
+
+        默认（后台未指定共享模型）时自动采用硬件推荐的可运行模型，
+        服务端据此按节点能力配置调度，不会收到本机跑不动的模型。
+        """
+        cfg = self._cfg()
+        mgr = model_manager.manager
+        states = {s.spec.key: s.state for s in mgr.slots.values()}
+        rec = hardware.recommendations(state_by_key=states)
+        by_key = {it["key"]: it for it in rec["models"]}
+        wanted = [k for k in cfg["models"] if k in catalog.BY_KEY]
+        candidates = wanted if wanted else rec["recommended_models"]
+        return [k for k in candidates if by_key.get(k, {}).get("installed") and by_key[k]["can_run_idle"]]
+
+    def share_models(self) -> List[str]:
+        """上报与接单使用的注册模型列表（与 `registered_models()` 单一来源）。"""
+        return self.registered_models()
+
+    def registration_payload(self) -> Dict[str, Any]:
+        """注册 / 心跳携带的模型与设备能力信息，供服务端按情况配置调用。"""
+        cfg = self._cfg()
+        mgr = model_manager.manager
+        states = {s.spec.key: s.state for s in mgr.slots.values()}
+        rec = hardware.recommendations(state_by_key=states)
+        by_key = {it["key"]: it for it in rec["models"]}
+        keys = self.registered_models()
+        default = mgr.default_model()
+        models = [
+            {
+                "key": k,
+                "label": by_key[k]["label"],
+                "state": states.get(k, "unloaded"),
+                "default": k == default,
+                "tier": by_key[k]["tier"],
+                "est_ram_gb": by_key[k]["est_ram_gb"],
+                "est_vram_gb": by_key[k]["est_vram_gb"],
+                "est_load_s": by_key[k]["est_load_s"],
+                "capability": by_key[k]["capability"],
+                "recommended": by_key[k]["recommended"],
+            }
+            for k in keys
+        ]
+        dev = rec["device"]
+        return {
+            "node_name": cfg["node_name"],
+            "protocol_version": PROTOCOL_VERSION,
+            "models": models,
+            "registered_models": keys,
+            "shared_models": keys,
+            "hardware": {
+                "cpu_cores": dev["cpu"]["cores"],
+                "cpu_model": dev["cpu"]["model"],
+                "ram_total_gb": dev["memory"]["total_gb"],
+                "ram_available_gb": dev["memory"]["available_gb"],
+                "gpu": (dev["gpu"] or {}).get("name"),
+                "vram_total_gb": dev["gpu_vram_total_gb"],
+                "vram_free_gb": dev["gpu_vram_free_gb"],
+            },
+            "recommended_models": rec["recommended_models"],
+            "version": config.VERSION,
+        }
+
+    def local_busy(self) -> bool:
+        """本地是否有作业或模型在加载（idle_only 时用于暂停接单）。"""
+        try:
+            if model_manager.manager.loaded_count().get("loading", 0) > 0:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        from app.services import job_manager as jm_mod
+
+        return jm_mod.jobs.has_local_work()
+
+    def accepting_jobs(self) -> bool:
+        with self._lock:
+            if self.status != "online" or self.paused:
+                return False
+            active = len(self.active)
+        cfg = self._cfg()
+        if active >= cfg["max_concurrency"]:
+            return False
+        if cfg["idle_only"] and self.local_busy():
+            return False
+        return True
+
+    def _current_job_payload(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            items = list(self.active.items())
+        for pjob_id, job in items:
+            if job.status in ("queued", "running"):
+                return {"job_id": pjob_id, "kind": job.kind, "model": job.model, "status": job.status}
+        return None
+
+    def _heartbeat_payload(self) -> Dict[str, Any]:
+        cfg = self._cfg()
+        payload = self.registration_payload()
+        payload.update(
+            {
+                "accepting_jobs": self.accepting_jobs() and self._alive(self._generation),
+                "paused": bool(self.paused),
+                "idle_only": cfg["idle_only"],
+                "load": {"running": len([j for j in self._active_jobs() if j.status == "running"]), "queued": len([j for j in self._active_jobs() if j.status == "queued"])},
+                "current_job": self._current_job_payload(),
+                "stats": dict(self.stats),
+            }
+        )
+        return payload
+
+    def _active_jobs(self) -> List[Any]:
+        with self._lock:
+            return list(self.active.values())
+
+    # ------------------------------------------------------------------ 心跳 / 注册
+    def _heartbeat_loop(self, gen: int) -> None:
+        while self._alive(gen):
+            cfg = self._cfg()
+            if not (cfg["enabled"] and cfg["server"] and cfg["token"]):
+                return
+            with self._lock:
+                registered = self._registered
+                wait_retry = time.time() < self.next_retry_at
+            if not registered:
+                if wait_retry:
+                    remaining = self.next_retry_at - time.time()
+                    if not self._sleep(gen, min(1.0, max(0.05, remaining))):
+                        return
+                    continue
+                payload = self.registration_payload()
+                kind, _code, data, msg = self._request("POST", "/provider/register", payload, timeout=8.0)
+                if kind == "ok":
+                    with self._lock:
+                        self._registered = True
+                        self.registered_at = time.time()
+                        self.last_heartbeat_at = time.time()
+                    self._mark_ok()
+                else:
+                    self._mark_fail(kind, msg)
+                    continue
+                if not self._sleep(gen, _HEARTBEAT_INTERVAL_S):
+                    return
+                continue
+
+            # 已注册 → 心跳
+            kind, _code, data, msg = self._request("POST", "/provider/heartbeat", self._heartbeat_payload(), timeout=8.0)
+            if kind == "ok":
+                with self._lock:
+                    self.last_heartbeat_at = time.time()
+                self._mark_ok()
+            else:
+                self._mark_fail(kind, msg)
+                # 网络抖动：保持 registered，仅退避后继续心跳；401/403/404 需重新注册
+                if kind in ("offline", "error"):
+                    with self._lock:
+                        self._registered = True
+            if not self._sleep(gen, _HEARTBEAT_INTERVAL_S):
+                return
+
+    # ------------------------------------------------------------------ 接单
+    def _claim_loop(self, gen: int) -> None:
+        while self._alive(gen):
+            if not self._alive(gen):
+                return
+            with self._lock:
+                online = self.status == "online" and self._registered
+            if not online:
+                if not self._sleep(gen, 0.8):
+                    return
+                continue
+            if not self.accepting_jobs():
+                if not self._sleep(gen, 1.2):
+                    return
+                continue
+            models = self.share_models()
+            if not models:
+                if not self._sleep(gen, 2.0):
+                    return
+                continue
+            kind, _code, data, msg = self._request(
+                "POST", "/provider/claim", {"models": models, "max_wait_s": int(_CLAIM_WAIT_S)}, timeout=_CLAIM_WAIT_S + 10.0
+            )
+            if kind == "ok":
+                with self._lock:
+                    self.last_claim_at = time.time()
+                job = data.get("job") if isinstance(data, dict) else None
+                if isinstance(job, dict) and job:
+                    self._handle_claim(job)
+                else:
+                    # 按服务端建议退避（带随机抖动），避免多节点同时空转打服务器
+                    retry = float(data.get("retry_after_s", 3) if isinstance(data, dict) else 3)
+                    wait = max(1.0, min(30.0, retry)) + random.uniform(0, 2.0)
+                    if not self._sleep(gen, wait):
+                        return
+            elif kind in ("unsupported", "unauthorized"):
+                # 连接层已标记，等心跳线程重连
+                if not self._sleep(gen, 2.0):
+                    return
+            else:
+                if not self._sleep(gen, 3.0):
+                    return
+
+    def _handle_claim(self, job: Dict[str, Any]) -> None:
+        from app.services import job_manager as jm_mod
+
+        pjob_id = str(job.get("job_id") or job.get("id") or "").strip()
+        kind = str(job.get("kind") or "predict")
+        params = job.get("params") if isinstance(job.get("params"), dict) else {}
+        lease_id = str(job.get("lease_id") or "")
+        fingerprint = str(job.get("task_fingerprint") or "")
+        model = job.get("model") or params.get("model")
+        if not pjob_id:
+            self._note("warn", "收到缺少 job_id 的社区任务，已忽略")
+            return
+        try:
+            j = jm_mod.jobs.submit(
+                kind,
+                dict(params),
+                model=model,
+                source="community",
+                user={"id": None, "name": "community"},
+                client_request_id="provider:" + pjob_id,
+                job_id="pg-" + pjob_id[:48],
+                lease_id=lease_id,
+            )
+        except AppError as exc:
+            self._note("warn", f"社区任务 {pjob_id[:8]} 无法执行：{exc.message}")
+            self._report_fail_direct(pjob_id, lease_id, exc.message, fingerprint)
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._note("error", f"社区任务 {pjob_id[:8]} 入队失败：{exc}")
+            self._report_fail_direct(pjob_id, lease_id, str(exc), fingerprint)
+            return
+        with self._lock:
+            self.active[pjob_id] = j
+            self._fingerprints[pjob_id] = fingerprint
+            self.stats["claimed"] += 1
+            self._result_attempts.pop(pjob_id, None)
+        self._note("info", f"接到社区任务 {pjob_id[:8]}（{kind} · {j.model}）")
+
+    def _report_fail_direct(self, pjob_id: str, lease_id: str, message: str, fingerprint: str = "") -> None:
+        threading.Thread(
+            target=self._request,
+            args=("POST", f"/provider/jobs/{pjob_id}/fail"),
+            kwargs={"payload": {"lease_id": lease_id, "error": message[:500], "task_fingerprint": fingerprint}, "timeout": 8.0},
+            daemon=True,
+        ).start()
+
+    # ------------------------------------------------------------------ 结果 / 进度上报
+    def _report_loop(self, gen: int) -> None:
+        while self._alive(gen):
+            if not self._sleep(gen, 1.5):
+                return
+            items = self._active_items()
+            if not items:
+                continue
+            with self._lock:
+                online = self.status == "online" and self._registered
+            if not online:
+                continue
+            for pjob_id, job in items:
+                if not self._alive(gen):
+                    return
+                self._report_one(pjob_id, job)
+
+    def _active_items(self) -> List[Tuple[str, Any]]:
+        with self._lock:
+            return list(self.active.items())
+
+    def _drop_active(self, pjob_id: str) -> None:
+        with self._lock:
+            self.active.pop(pjob_id, None)
+            self._last_progress.pop(pjob_id, None)
+            self._result_attempts.pop(pjob_id, None)
+            self._fingerprints.pop(pjob_id, None)
+
+    def _report_one(self, pjob_id: str, job: Any) -> None:
+        lease_id = job.lease_id or ""
+        fingerprint = self._fingerprints.get(pjob_id, "")
+        base = f"/provider/jobs/{pjob_id}"
+        status = job.status
+        if status in ("queued", "running"):
+            now = time.time()
+            last = self._last_progress.get(pjob_id, 0.0)
+            if now - last >= 3.0:
+                snap = job.snapshot()
+                progress = snap.get("progress") or {}
+                self._last_progress[pjob_id] = now
+                kind, _c, _d, _m = self._request(
+                    "POST", base + "/progress", {"lease_id": lease_id, "progress": progress, "task_fingerprint": fingerprint}, timeout=8.0
+                )
+                if kind == "ok":
+                    self.last_progress_at = now
+            return
+
+        if status == "done":
+            kind, code, _d, msg = self._request(
+                "POST", base + "/result", {"lease_id": lease_id, "result": _json_safe(job.result), "task_fingerprint": fingerprint}, timeout=15.0
+            )
+            if kind == "ok" or code in (409, 410):
+                with self._lock:
+                    self.stats["done" if kind == "ok" else "released"] += 1
+                if kind != "ok":
+                    self._note("warn", f"社区任务 {pjob_id[:8]} 结果被拒（租约失效 {code}）：{msg}")
+                self._drop_active(pjob_id)
+            else:
+                self._retry_or_give_up(pjob_id, "result", msg)
+            return
+
+        if status == "failed":
+            kind, code, _d, msg = self._request(
+                "POST", base + "/fail", {"lease_id": lease_id, "error": (job.error or "执行失败")[:500], "task_fingerprint": fingerprint}, timeout=8.0
+            )
+            if kind == "ok" or code in (409, 410):
+                with self._lock:
+                    self.stats["failed"] += 1
+                self._note("warn", f"社区任务 {pjob_id[:8]} 失败并已上报：{(job.error or '')[:160]}")
+                self._drop_active(pjob_id)
+            else:
+                self._retry_or_give_up(pjob_id, "fail", msg)
+            return
+
+        if status == "cancelled":
+            reason = "本地任务优先，已释放回队" if job.preempted else (job.error or "已取消")
+            kind, code, _d, msg = self._request(
+                "POST", base + "/release", {"lease_id": lease_id, "reason": reason, "task_fingerprint": fingerprint}, timeout=8.0
+            )
+            if kind == "ok" or code in (409, 410):
+                with self._lock:
+                    self.stats["released"] += 1
+                self._note("info", f"社区任务 {pjob_id[:8]} 已释放：{reason}")
+                self._drop_active(pjob_id)
+            else:
+                self._retry_or_give_up(pjob_id, "release", msg)
+            return
+
+    def _retry_or_give_up(self, pjob_id: str, what: str, msg: str) -> None:
+        with self._lock:
+            attempts = self._result_attempts.get(pjob_id, 0) + 1
+            self._result_attempts[pjob_id] = attempts
+            self.stats["report_failed"] += 1
+        if attempts >= _MAX_FAILS:
+            self._note("error", f"社区任务 {pjob_id[:8]} 的 {what} 上报连续失败 {attempts} 次，放弃：{msg}")
+            self._drop_active(pjob_id)
+
+    # ------------------------------------------------------------------ 本地抢占
+    def _install_preempt_hook(self) -> None:
+        from app.services import job_manager as jm_mod
+
+        if self.preempt_hook_installed:
+            return
+        self.preempt_hook_installed = True
+
+        def _hook(job: Any) -> None:
+            self.on_preempt(job)
+
+        jm_mod.jobs.preempt_hook = _hook
+
+    def on_preempt(self, job: Any) -> None:
+        """本地作业抢占了正在执行的社区任务：只做记录，释放动作在 report 线程里发 /release。"""
+        pjob_id = ""
+        with self._lock:
+            for key, active in self.active.items():
+                if active is job:
+                    pjob_id = key
+                    break
+        if pjob_id:
+            self._note("info", f"本地任务到达，抢占社区任务 {pjob_id[:8]}（将释放回队）")
+
+    # ------------------------------------------------------------------ 后台快照
+    def snapshot(self) -> Dict[str, Any]:
+        from app.services import job_manager as jm_mod
+
+        cfg = self._cfg()
+        with self._lock:
+            active = []
+            for pjob_id, job in self.active.items():
+                snap = job.snapshot()
+                active.append(
+                    {
+                        "provider_job_id": pjob_id,
+                        "job_id": snap.get("job_id"),
+                        "kind": snap.get("kind"),
+                        "model": snap.get("model"),
+                        "status": snap.get("status"),
+                        "progress": snap.get("progress"),
+                        "created_at": snap.get("created_at"),
+                    }
+                )
+            data = {
+                "status": self.status,
+                "message": self.message,
+                "enabled": bool(cfg["enabled"]),
+                "paused": bool(self.paused),
+                "server": cfg["server"],
+                "node_name": cfg["node_name"] or runtime_config.get("node_name"),
+                "token_set": bool(cfg["token"]),
+                "idle_only": cfg["idle_only"],
+                "max_concurrency": cfg["max_concurrency"],
+                "models": self.share_models(),
+                "registered_models": self.registered_models(),
+                "recommended_models": hardware.recommendations()["recommended_models"],
+                "online": self.status == "online" and self._registered,
+                "accepting": self.accepting_jobs(),
+                "registered_at": self.registered_at,
+                "last_heartbeat_at": self.last_heartbeat_at,
+                "last_claim_at": self.last_claim_at,
+                "last_progress_at": self.last_progress_at,
+                "next_retry_at": self.next_retry_at,
+                "backoff_s": self.backoff_s,
+                "last_error": self.last_error,
+                "stats": dict(self.stats),
+                "active": active,
+                "recent": list(self.recent[-20:]),
+                "supported": self.status not in ("unsupported", "unauthorized"),
+            }
+        try:
+            data["community_today"] = jm_mod.jobs.community_stats_today()
+        except Exception:  # noqa: BLE001
+            data["community_today"] = {"claimed": 0, "done": 0, "failed": 0}
+        return data
+
+    # ------------------------------------------------------------------ 控制
+    def set_paused(self, paused: bool) -> Dict[str, Any]:
+        with self._lock:
+            self.paused = bool(paused)
+        self._note("info", "已暂停接单（仅保留心跳）" if paused else "已恢复接单")
+        return self.snapshot()
+
+    def reconnect(self) -> Dict[str, Any]:
+        return self.reload()
+
+
+agent = ProviderAgent()
