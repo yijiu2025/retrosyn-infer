@@ -20,8 +20,8 @@ if not exist "%PY%" (
   goto check_env
 )
 
-rem 快速检测：只查核心模块，避免启动前 import torch 拖慢首次打开浏览器
-"%PY%" -c "import fastapi,uvicorn,rdkit" >nul 2>&1
+rem 快速检测：只查核心模块（含托盘依赖），避免启动前 import torch 拖慢首次打开浏览器
+"%PY%" -c "import fastapi,uvicorn,rdkit,pystray" >nul 2>&1
 if errorlevel 1 goto install_deps
 
 :app
