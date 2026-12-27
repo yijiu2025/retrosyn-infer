@@ -52,8 +52,7 @@ CREATE TABLE IF NOT EXISTS users (
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     last_used_at REAL,
-    rotate_count INTEGER NOT NULL DEFAULT 0,
-    external_uid TEXT
+    rotate_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS kv (
@@ -98,11 +97,6 @@ def init_db() -> None:
             # WAL 模式持久化在数据库文件中，只需初始化时设置一次，避免每次连接都加磁盘锁
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
-            # 存量库平滑升级：补齐后加的 external_uid 列（幂等）
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-            if "external_uid" not in cols:
-                conn.execute("ALTER TABLE users ADD COLUMN external_uid TEXT")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_external_uid ON users(external_uid) WHERE external_uid IS NOT NULL")
             conn.commit()
         finally:
             conn.close()
@@ -281,17 +275,22 @@ def usage_summary(period: str = "today") -> Dict[str, Any]:
     durations = [r["duration_ms"] for r in rows if r["duration_ms"] is not None]
     queues = [r["queue_ms"] for r in rows if r["queue_ms"] is not None]
 
-    # 每日趋势
-    daily: Dict[str, Dict[str, Any]] = {}
-    if period in ("7d", "30d"):
-        from datetime import date, timedelta
+    # 每日趋势：固定展示近 7 日（30d 周期展示近 30 日），避免短周期只有一根孤立的柱子
+    from datetime import date, timedelta
 
-        today = date.today()
-        days = 7 if period == "7d" else 30
-        for i in range(days - 1, -1, -1):
-            d = (today - timedelta(days=i)).isoformat()
-            daily[d] = {"day": d, "count": 0, "done": 0, "failed": 0, "duration_ms": 0.0}
-    for r in rows:
+    today = date.today()
+    trend_days = 30 if period == "30d" else 7
+    trend_since, _ = _range_seconds("30d" if period == "30d" else "7d")
+    daily: Dict[str, Dict[str, Any]] = {}
+    for i in range(trend_days - 1, -1, -1):
+        d = (today - timedelta(days=i)).isoformat()
+        daily[d] = {"day": d, "count": 0, "done": 0, "failed": 0, "duration_ms": 0.0}
+    conn = _connect()
+    try:
+        trend_rows = conn.execute("SELECT * FROM usage_events WHERE ts >= ? ORDER BY ts ASC", (trend_since,)).fetchall()
+    finally:
+        conn.close()
+    for r in trend_rows:
         entry = daily.setdefault(r["day"], {"day": r["day"], "count": 0, "done": 0, "failed": 0, "duration_ms": 0.0})
         entry["count"] += 1
         if r["status"] == "done":
@@ -390,6 +389,7 @@ def usage_summary(period: str = "today") -> Dict[str, Any]:
             "all_time": total_all,
         },
         "daily": daily_list,
+        "daily_days": trend_days,
         "by_model": _group("model"),
         "by_kind": _group("kind"),
         "by_source": _group("source"),
@@ -457,7 +457,6 @@ def _user_public(row: sqlite3.Row) -> Dict[str, Any]:
         "createdAt": data["created_at"],
         "lastUsedAt": data["last_used_at"],
         "rotateCount": data["rotate_count"],
-        "externalUid": data["external_uid"],
         "todayCount": stats["today"],
         "todayDone": stats["today_done"],
         "totalCount": stats["total"],
@@ -465,19 +464,17 @@ def _user_public(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def create_user(name: str, role: str = "user", quota_daily: int = 0,
-                external_uid: Optional[str] = None) -> Dict[str, Any]:
+def create_user(name: str, role: str = "user", quota_daily: int = 0) -> Dict[str, Any]:
     """创建 API Key 用户；返回含明文 key（仅此一次）。"""
     init_db()
     key = "sk-rs-" + secrets.token_hex(16)
     prefix, hint = _mask_key(key)
-    ext = str(external_uid or "").strip()[:64] or None
     with _WRITE_LOCK:
         conn = _connect()
         try:
             cur = conn.execute(
-                "INSERT INTO users(name, role, key_hash, key_prefix, key_hint, quota_daily, created_at, external_uid) VALUES(?,?,?,?,?,?,?,?)",
-                (name.strip()[:60] or "未命名", role if role in ("user", "admin") else "user", _hash_key(key), prefix, hint, max(0, int(quota_daily)), time.time(), ext),
+                "INSERT INTO users(name, role, key_hash, key_prefix, key_hint, quota_daily, created_at) VALUES(?,?,?,?,?,?,?)",
+                (name.strip()[:60] or "未命名", role if role in ("user", "admin") else "user", _hash_key(key), prefix, hint, max(0, int(quota_daily)), time.time()),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -486,20 +483,6 @@ def create_user(name: str, role: str = "user", quota_daily: int = 0,
             return out
         finally:
             conn.close()
-
-
-def find_user_by_external_uid(external_uid: str) -> Optional[Dict[str, Any]]:
-    """按主后端用户 uid 查找已绑定的 API Key 用户。"""
-    ext = str(external_uid or "").strip()[:64]
-    if not ext:
-        return None
-    init_db()
-    conn = _connect()
-    try:
-        row = conn.execute("SELECT * FROM users WHERE external_uid = ?", (ext,)).fetchone()
-        return _user_public(row) if row else None
-    finally:
-        conn.close()
 
 
 def list_users() -> List[Dict[str, Any]]:
@@ -640,14 +623,22 @@ def add_event(level: str, source: str, message: str) -> None:
             conn.close()
 
 
-def list_events(limit: int = 100, level: str = "") -> List[Dict[str, Any]]:
+def list_events(limit: int = 100, level: str = "", q: str = "") -> List[Dict[str, Any]]:
     init_db()
     conn = _connect()
     try:
+        clauses = []
+        args: List[Any] = []
         if level:
-            rows = conn.execute("SELECT * FROM events WHERE level = ? ORDER BY id DESC LIMIT ?", (level, limit)).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            clauses.append("level = ?")
+            args.append(level)
+        if q:
+            clauses.append("(message LIKE ? OR source LIKE ?)")
+            like = "%" + q.strip()[:100] + "%"
+            args.extend([like, like])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(limit)
+        rows = conn.execute(f"SELECT * FROM events{where} ORDER BY id DESC LIMIT ?", args).fetchall()
         return [{"id": r["id"], "ts": r["ts"], "level": r["level"], "source": r["source"], "message": r["message"]} for r in rows]
     finally:
         conn.close()

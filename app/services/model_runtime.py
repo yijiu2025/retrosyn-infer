@@ -48,7 +48,7 @@ if os.path.isdir(_CORE_DIR) and _CORE_DIR not in sys.path:
 #      ③ <仓库根>/models/<key>           （默认：web/ 的上一层）
 def models_root() -> str:
     """模型根目录。"""
-    return os.environ.get("RETROSIN_MODELS_DIR") or os.environ.get("RETRO_MODELS_DIR") or os.path.join(PARENT, "models")
+    return os.environ.get("RETROSIN_MODELS_DIR") or os.path.join(PARENT, "models")
 
 
 def model_path(env_key: str, dirname: str) -> str:
@@ -901,7 +901,7 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
     }
 
     # 可选落盘：默认关闭（模型服务只提供算力，不积累用户文件）。
-    # 仅当管理员显式开启 RETROSIN_KEEP_CLI_GRAPHS 时写 stats.json / graph.pkl，
+    # 仅当管理员在 Web「设置」开启「保留 CLI 图文件」时写 stats.json / graph.pkl，
     # 并由 retention.py 按 TTL 自动清理。
     if save_graph and cli_results_dir:
         try:

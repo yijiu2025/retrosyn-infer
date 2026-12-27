@@ -1,16 +1,18 @@
-"""鉴权依赖：对外 /v1 的 Bearer（服务令牌 / 用户 API Key）与 /admin/api 的管理校验。"""
+"""鉴权依赖：对外 /v1 的 Bearer 用户 API Key 与 /admin/api 的管理校验。"""
 from __future__ import annotations
 
+import hashlib
 import hmac
+import time
 from typing import Any, Dict, Optional
 
 from fastapi import Request
 
-from app import config
 from app.errors import AppError
 from app.services import auth, runtime_config, store
 
 ANONYMOUS_USER: Dict[str, Any] = {"id": None, "name": "local", "role": "local", "source": "anonymous"}
+DEVICE_USER: Dict[str, Any] = {"id": None, "name": "cloud-device", "role": "device", "source": "device"}
 
 
 def _bearer(request: Request) -> str:
@@ -21,19 +23,10 @@ def _bearer(request: Request) -> str:
     return (request.headers.get("x-api-key") or "").strip()
 
 
-def _is_service_token(token: str) -> bool:
-    expected = config.service_token()
-    if not expected or not token:
-        return False
-    return hmac.compare_digest(token, expected)
-
-
 def resolve_user(token: str) -> Optional[Dict[str, Any]]:
-    """把明文 key 解析为用户（服务令牌 → service；用户 Key → 库内用户；否则 None）。"""
+    """把明文 key 解析为库内用户（不存在返回 None）。"""
     if not token:
         return None
-    if _is_service_token(token):
-        return {"id": None, "name": "service", "role": "admin", "source": "service"}
     user = store.find_user_by_key(token)
     if user is None:
         return None
@@ -49,15 +42,54 @@ def resolve_user(token: str) -> Optional[Dict[str, Any]]:
     }
 
 
+DEVICE_TOKEN_TTL_S = 300  # 云端直连令牌 5 分钟有效
+
+
+def is_device_token(request: Request) -> bool:
+    """校验云端「直接使用」签发的短效设备令牌。
+
+    云端只保存节点令牌的 SHA-256（`token_hash`），以该哈希作为 HMAC 密钥签发
+    `RSA-<publicId>.<ts>.<nonce>.<sig>`；本机用自己保存的明文节点令牌派生同一
+    密钥验签，因此**绝不按前缀放行**，伪造或跨设备令牌一律 401。
+    设备令牌不是 API Key，也不是管理会话：只用于云端直连用户本人绑定的模型服务，
+    不写 API Key 用量、不计每日配额。
+    """
+    token = _bearer(request)
+    if not token.startswith("RSA-"):
+        return False
+    parts = token[4:].split(".")
+    if len(parts) != 4:
+        return False
+    public_id, ts_text, nonce, sig = parts
+    if not public_id or not nonce or not sig:
+        return False
+    try:
+        ts = int(ts_text)
+    except ValueError:
+        return False
+    now = time.time()
+    if ts < now - DEVICE_TOKEN_TTL_S or ts > now + 60:
+        return False
+    secret = str(runtime_config.get("provider_token") or "").strip()
+    if not secret:
+        return False
+    key = hashlib.sha256(secret.encode("utf-8")).digest()
+    expected = hmac.new(key, f"{public_id}|{ts_text}|{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig.lower())
+
+
 def require_api_user(request: Request) -> Dict[str, Any]:
     """FastAPI 依赖：/v1 业务接口鉴权。
 
-    默认 `api_key_required=True`：所有访问（含本机回环）都必须带有效 API Key
-    （Key 管理中心创建的 `sk-rs-...`，或环境变量 RETROSIN_INFER_TOKEN 服务令牌），
-    并把用量归属到对应 Key；缺少或无效一律 401。
-    仅当管理员在后台显式关闭「强制 API Key」时，才恢复本机回环匿名放行。
+    默认 `api_key_required=True`：所有访问（含本机回环）都必须带有效用户 API Key
+    （Key 管理中心创建；与云端通信的凭据通过主动登录获取），并把用量归属到对应 Key；
+    缺少或无效一律 401。仅当管理员在后台显式关闭「强制 API Key」时，才恢复本机回环匿名放行。
+    云端设备令牌（nsk_…）可走同一接口，但不计入本地 Key 用量。
     """
     token = _bearer(request)
+    if is_device_token(request):
+        request.state.user = DEVICE_USER
+        return DEVICE_USER
     if not token:
         if runtime_config.get("api_key_required") or not is_loopback(request):
             raise AppError(
@@ -68,24 +100,6 @@ def require_api_user(request: Request) -> Dict[str, Any]:
         # 仅当管理员显式关闭强制 Key 时，回环本机可匿名调用；公网/非回环永不匿名放行
         request.state.user = ANONYMOUS_USER
         return ANONYMOUS_USER
-    # 主后端以服务令牌代调时，可通过 X-External-Uid 声明已登录用户（服务令牌仅主后端持有，
-    # 普通用户 Key 携带该头会被忽略，无法伪造归属）。模型侧据此按用户记用量与配额。
-    ext_uid = (request.headers.get("x-external-uid") or "").strip()[:64]
-    if _is_service_token(token) and ext_uid:
-        bound = store.find_user_by_external_uid(ext_uid)
-        if bound is None:
-            bound = store.create_user("主后端用户:" + ext_uid[:16], "user", 0, external_uid=ext_uid)
-        user = {
-            "id": bound["id"],
-            "name": bound["name"],
-            "role": bound["role"],
-            "source": "service_bound",
-            "external_uid": ext_uid,
-            "quota_daily": int(bound.get("quotaDaily") or 0),
-            "today": int(bound.get("todayCount") or 0),
-        }
-        request.state.user = user
-        return user
 
     user = resolve_user(token)
     if user is None:

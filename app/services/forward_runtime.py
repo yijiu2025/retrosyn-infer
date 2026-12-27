@@ -16,6 +16,7 @@ import os
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from app import config
 from app.services import worker_client
 
 
@@ -24,10 +25,10 @@ def default_batch_size() -> int:
 
     正向模型每输入做 10 次根增强 × 20 beam，8 条一组即 1600 条 Beam 序列，
     在 12GB 显存 / 34GB 内存机器上峰值可达 14GB RSS，并挤爆 loky 规范化子进程。
-    默认 4 条（可通过 RETROSIN_FORWARD_FILTER_BATCH 调整）。
+    默认 4 条（可在管理后台「设置 · 模型与资源 · 正向过滤批大小」调整）。
     """
     try:
-        return max(1, int(os.environ.get("RETROSIN_FORWARD_FILTER_BATCH", "4") or 4))
+        return max(1, int(config.env_int("RETROSIN_FORWARD_FILTER_BATCH", 4)))
     except (TypeError, ValueError):
         return 4
 

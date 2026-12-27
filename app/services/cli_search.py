@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from app import config
 from app.errors import AppError
-from app.services import model_runtime
+from app.services import ascii_path, model_runtime
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "core"
@@ -76,18 +76,19 @@ def validate(params: Dict[str, Any], model_key: str) -> None:
 
 
 def _env(model_key: str, job_id: str) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["RETROSIN_MODELS_DIR"] = str(config.models_dir())
-    env["RETROSIN_DATA_DIR"] = str(config.data_dir())
-    env["RETROSIN_LOAD_MODEL"] = model_key
-    env["RETROSIN_LOAD_SESSION"] = f"cli-{job_id}"
-    env["RETROSIN_RULE_WORKERS"] = str(config.rule_workers())
-    py_path = env.get("PYTHONPATH", "")
-    parts = [str(ROOT), str(CORE)]
+    root_native = config.root_native()
+    py_path = os.environ.get("PYTHONPATH", "")
+    parts = [str(root_native), str(root_native / "core")]
     if py_path:
         parts.append(py_path)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
-    return env
+    return ascii_path.child_env({
+        "RETROSIN_MODELS_DIR": str(config.models_dir_native()),
+        "RETROSIN_LOAD_MODEL": model_key,
+        "RETROSIN_LOAD_SESSION": f"cli-{job_id}",
+        "RETROSIN_RULE_WORKERS": str(config.rule_workers()),
+        "PYTHONPATH": os.pathsep.join(parts),
+        "PYTHONUNBUFFERED": "1",
+    })
 
 
 def _terminate(proc: "subprocess.Popen[str]") -> None:
@@ -115,8 +116,8 @@ def run_cli_search(job: Any, params: Dict[str, Any], model_key: str) -> Dict[str
         "-m",
         "app.workers.cli_search_runner",
         "--smiles", str(params["smiles"]),
-        "--model-dir", str(model_runtime.MODELS[model_key]["path"]),
-        "--results-dir", str(results_dir),
+        "--model-dir", ascii_path.native_cli_path(model_runtime.MODELS[model_key]["path"]),
+        "--results-dir", ascii_path.native_cli_path(results_dir),
         "--model-class", "RetroChimera",
         "--max-routes", str(params.get("max_routes", 5)),
         "--max-calls", str(params.get("max_calls", 60)),
@@ -155,7 +156,7 @@ def run_cli_search(job: Any, params: Dict[str, Any], model_key: str) -> Dict[str
                 pass
 
     popen_kwargs: Dict[str, Any] = {
-        "cwd": str(ROOT),
+        "cwd": str(config.root_native()),
         "env": _env(model_key, job.job_id),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -194,7 +195,7 @@ def run_cli_search(job: Any, params: Dict[str, Any], model_key: str) -> Dict[str
 
     # 给输出线程一点时间收尾
     time.sleep(0.2)
-    result_file = results_dir / "result.json"
+    result_file = ascii_path.native_file(results_dir / "result.json")
     if proc.returncode != 0 or not result_file.is_file():
         tail = "\n".join((stderr_lines[-12:] or stdout_lines[-12:]))
         tail = tail.strip()[-600:] or f"退出码 {proc.returncode}"

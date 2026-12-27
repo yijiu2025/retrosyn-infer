@@ -21,6 +21,16 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+# 中文路径与中文日志兼容：所有 worker / 规则子进程统一 UTF-8 模式
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "core"
 for _p in (str(ROOT), str(CORE)):

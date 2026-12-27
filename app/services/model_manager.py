@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from app import config
 from app.errors import AppError
-from app.services import catalog, event_log, hardware, load_progress, runtime_config, runtime_info, worker_client
+from app.services import ascii_path, catalog, event_log, hardware, load_progress, runtime_config, runtime_info, worker_client
 
 ROOT = config.ROOT
 STATE_DIR = config.data_dir() / "state"
@@ -70,7 +70,7 @@ class _ModelSlot:
 
     @property
     def state_file(self) -> Path:
-        return STATE_DIR / f"worker-{self.spec.key}.json"
+        return ascii_path.native_file(STATE_DIR / f"worker-{self.spec.key}.json")
 
     @property
     def log_file(self) -> Path:
@@ -337,15 +337,18 @@ class ModelManager:
                     raise
 
                 slot.log_file.parent.mkdir(parents=True, exist_ok=True)
-                env = os.environ.copy()
-                paths = [str(ROOT), str(ROOT / "core")]
-                if env.get("PYTHONPATH"):
-                    paths.append(env["PYTHONPATH"])
-                env["PYTHONPATH"] = os.pathsep.join(paths)
-                env["RETROSIN_MODELS_DIR"] = str(config.models_dir())
-                env["RETROSIN_RULE_WORKERS"] = str(config.rule_workers())
-                env[worker_client.WORKER_TOKEN_ENV] = self._worker_token
-                env["PYTHONUNBUFFERED"] = "1"
+                root_native = config.root_native()
+                paths = [str(root_native), str(root_native / "core")]
+                current_py_path = os.environ.get("PYTHONPATH", "")
+                if current_py_path:
+                    paths.append(current_py_path)
+                env = ascii_path.child_env({
+                    "PYTHONPATH": os.pathsep.join(paths),
+                    "RETROSIN_MODELS_DIR": str(config.models_dir_native()),
+                    "RETROSIN_RULE_WORKERS": str(config.rule_workers()),
+                    worker_client.WORKER_TOKEN_ENV: self._worker_token,
+                    "PYTHONUNBUFFERED": "1",
+                })
                 # 减少 CUDA 显存碎片，避免长时搜索触发 OOM（已有显式配置时尊重用户设置）
                 env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
                 env["RETROSIN_FORWARD_PORT"] = str(self._slots[catalog.FORWARD_MODEL.key].port)
@@ -390,7 +393,7 @@ class ModelManager:
                 try:
                     proc = subprocess.Popen(
                         cmd,
-                        cwd=str(ROOT),
+                        cwd=str(root_native),
                         env=env,
                         stdout=log_fh,
                         stderr=subprocess.STDOUT,

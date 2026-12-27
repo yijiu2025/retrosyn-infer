@@ -36,6 +36,29 @@ from app.workers.model_worker import (  # noqa: E402
 )
 
 
+def _boot_config_value(short_name: str) -> str:
+    """读取 Web 设置（rs:<NAME>），兼容旧版 env:RETROSIN_<NAME>。"""
+    try:
+        import sqlite3
+
+        db = ROOT / "data" / "infer.sqlite3"
+        if db.is_file():
+            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                for key in ("rs:" + short_name, "env:RETROSIN_" + short_name):
+                    row = con.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+                    if row:
+                        import json
+
+                        val = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+                        return str(val or "").strip()
+            finally:
+                con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 class ForwardHost:
     def __init__(self, key: str, path: str) -> None:
         self.key = key
@@ -61,8 +84,9 @@ class ForwardHost:
         self.phase = f"加载正向模型权重：{os.path.basename(self.path)}"
         self.progress = 88.0
         # Windows 上 loky 默认 8 个规范化子进程与规则子进程并存时偶发被系统终止，
-        # 正向请求并发低，2 个进程足够且稳定（可用 RETROSIN_FORWARD_CANON_WORKERS 调整）。
-        canon_workers = max(1, int(os.environ.get("RETROSIN_FORWARD_CANON_WORKERS", "2") or 2))
+        # 正向请求并发低，2 个进程足够且稳定（Web「设置 · 正向规范化子进程」可调整）。
+        raw_canon = _boot_config_value("FORWARD_CANON_WORKERS")
+        canon_workers = max(1, int(raw_canon or 2))
         model = ForwardChimeraDeNovoModel(
             model_dir=self.path,
             canonicalization_processes=canon_workers,

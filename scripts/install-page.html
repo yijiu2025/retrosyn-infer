@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RetroSyn 节点 · 环境安装</title>
+<style>
+:root{color-scheme:light;--bg:#f6f7f9;--card:#fff;--line:#e4e7ec;--text:#1c2434;--muted:#6b7280;--brand:#2563eb;--ok:#16a34a;--err:#dc2626}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:36px 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px;box-shadow:0 1px 3px rgba(16,24,40,.04)}
+h1{margin:0 0 6px;font-size:22px;font-weight:600}.sub{color:var(--muted);margin:0 0 20px}
+h2{margin:0 0 12px;font-size:16px;font-weight:600}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:#eef2ff;color:#3730a3;margin-left:8px;vertical-align:middle}
+.badge.wait{background:#fef3c7;color:#92400e}.badge.done{background:#dcfce7;color:#166534}.badge.error{background:#fee2e2;color:#991b1b}
+.confirm{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:16px}
+.summary{color:var(--muted);font-size:13px;margin-bottom:10px}
+.plan{margin:0 0 4px;padding-left:20px;font-size:13px}.plan li{margin:4px 0}
+.hint{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:8px;padding:10px 12px;font-size:13px;margin-top:12px}
+.track{height:10px;background:#edf0f5;border-radius:999px;overflow:hidden;margin:8px 0 12px}
+.fill{height:100%;width:0;background:linear-gradient(90deg,#2563eb,#3b82f6);border-radius:999px;transition:width .35s ease}
+.fill.done{background:var(--ok)}.fill.err{background:var(--err)}
+.meta{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:18px}
+.pct{font-size:30px;font-weight:600;font-variant-numeric:tabular-nums}.step{font-weight:500}.detail{color:var(--muted);font-size:13px;margin-top:2px}
+.opts{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:18px 0;padding-top:18px;border-top:1px solid var(--line)}
+.opts label{color:var(--muted);font-size:13px}select,input[type=text]{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text)}
+input[type=text]{min-width:220px}
+button{font:inherit;padding:9px 18px;border:0;border-radius:8px;background:var(--brand);color:#fff;cursor:pointer;font-weight:500}
+button.secondary{background:#eef2f7;color:var(--text)}
+button.danger{background:#dc2626;color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:220px;overflow:auto;font:12px/1.6 Consolas,monospace;margin:16px 0 0;white-space:pre-wrap}
+.info{background:#f0f9ff;border:1px solid #bae6fd;color:#0369a1;border-radius:8px;padding:10px 12px;font-size:13px;margin-top:14px}
+.errbox{background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:8px;padding:10px 12px;font-size:13px;margin-top:14px}
+.okbox{background:#f0fdf4;border:1px solid #bbf7d0;color:#15803d;border-radius:8px;padding:12px 14px;font-size:14px;margin-top:14px}
+.models{margin-top:14px;padding-top:14px;border-top:1px dashed var(--line)}
+.models .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:6px}
+.dlbox{margin:10px 0 4px;padding:10px 12px;border:1px solid #dbeafe;background:#eff6ff;border-radius:8px}
+.dlrow{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:#1e3a8a}
+.dlname{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dlnums{font-variant-numeric:tabular-nums;white-space:nowrap;color:#1d4ed8;font-weight:600}
+.dltrack{height:6px;background:#dbeafe;border-radius:999px;overflow:hidden;margin:7px 0 5px}
+.dlfill{height:100%;width:0;background:#2563eb;border-radius:999px;transition:width .3s ease}
+.dlsmall{font-size:12px;color:#3b82f6;font-variant-numeric:tabular-nums}
+</style></head><body><div class="wrap"><div class="card">
+<h1>RetroSyn 节点 · 环境安装<span class="badge wait" id="badge">准备中</span></h1>
+<p class="sub">安装前会先检测本机环境与 GPU，并列出安装计划；只有点击「确定安装」后才会开始下载与安装。过程中可随时终止并清理残留。</p>
+<div id="confirmPanel" class="confirm" style="display:none">
+  <h2>安装前确认</h2>
+  <div class="summary" id="summary">正在检查环境…</div>
+  <ul class="plan" id="planList"></ul>
+  <div class="models">
+    <div class="summary" style="margin:0">模型权重目录（可选，装好后也可在 Web「设置」里更改）</div>
+    <div class="row">
+      <input type="text" id="modelsDir" placeholder="如 F:/retrochimera/models；留空 = 稍后再选">
+      <button type="button" class="secondary" id="pickDir">选择目录</button>
+    </div>
+    <div class="summary" id="modelsHint" style="margin:6px 0 0"></div>
+  </div>
+  <div class="hint">当前尚未下载或安装任何内容。默认只安装 <b>CPU 版</b>（装完即可直接运行）；GPU 版可在安装完成后按需在 Web 设置中安装或卸载。确认无误后，请点击下方「确定安装」。</div>
+</div>
+<div id="progressWrap" style="display:none">
+  <div class="meta"><div><div class="step" id="step">正在检查环境…</div><div class="detail" id="detail">请稍候</div></div><div class="pct" id="pct">0%</div></div>
+  <div class="track"><div class="fill" id="fill"></div></div>
+  <div id="dlbox" class="dlbox" style="display:none">
+    <div class="dlrow"><span class="dlname" id="dlfile"></span><span class="dlnums" id="dlnums"></span></div>
+    <div class="dltrack"><div class="dlfill" id="dlfill"></div></div>
+    <div class="dlsmall" id="dlsum"></div>
+  </div>
+  <div id="gpuinfo" class="info" style="display:none"></div>
+</div>
+<div id="errbox" class="errbox" style="display:none"></div>
+<div id="okbox" class="okbox" style="display:none"></div>
+<div class="opts">
+  <label>计算模式 <select id="mode"><option value="auto">CPU 优先（推荐，装完即可运行）</option><option value="gpu">同时安装 GPU 版（CUDA 12.1，约 2.3GB）</option></select></label>
+  <label>下载镜像 <select id="mirror"><option value="auto">自动测速选最快（推荐）</option><option value="tsinghua">清华镜像</option><option value="ustc">中科大镜像</option><option value="aliyun">阿里云镜像</option><option value="tencent">腾讯云镜像</option><option value="pypi">PyPI 官方</option></select></label>
+  <button id="start">确定安装</button>
+  <button id="cancel" class="danger" style="display:none">终止安装并清理残留</button>
+  <button id="cleanup" class="secondary" style="display:none">清理残留</button>
+</div>
+<pre id="logs" style="display:none"></pre>
+</div></div>
+<script>
+let lastLog = 0, redirected = false, lastStatus = '', lastPort = 8001;
+let queryApplied = false, autoStarted = false, pickingDir = false, adminWaiting = false, adminWaitStart = 0;
+let adminTimer = null;
+const $ = id => document.getElementById(id);
+// 链接直达安装参数：?models_dir=/固定路径&mode=auto&mirror=pypi&auto=1&fixed_dir=1
+const qs = new URLSearchParams(location.search);
+const QUERY = window.RS_BOOT_QUERY || {
+  models_dir: qs.get('models_dir') || '', mode: qs.get('mode') || '', mirror: qs.get('mirror') || '',
+  auto: qs.get('auto') || '', install: qs.get('install') || '', fixed_dir: qs.get('fixed_dir') || ''
+};
+function applyQuery(s){
+  if(queryApplied) return;
+  queryApplied = true;
+  const q = (s && s.query && Object.keys(s.query).length) ? s.query : QUERY;
+  if(q.models_dir) $('modelsDir').value = q.models_dir;
+  if(q.mode && [...$('mode').options].some(o => o.value === q.mode)) $('mode').value = q.mode;
+  if(q.mirror && [...$('mirror').options].some(o => o.value === q.mirror)) $('mirror').value = q.mirror;
+  const isLin = /linux/i.test(navigator.platform || '') || /linux/i.test(navigator.userAgent || '');
+  if(q.fixed_dir === '1' || (isLin && q.models_dir)){
+    // Linux 预先固定模型目录：只读展示，无需手动选择
+    $('modelsDir').readOnly = true;
+    $('pickDir').style.display = 'none';
+    $('modelsHint').textContent = 'Linux 已预先固定模型权重目录，安装后可直接通过链接放入权重；也可在 Web「设置」中更改。';
+  }
+}
+const BADGES = {checking:'检查中',confirm:'待确认',downloading:'下载中',extracting:'解压中',installing:'安装中',verifying:'校验中',done:'已完成',error:'安装失败',cancelled:'已终止'};
+function renderPlan(s){
+  const p = s.plan || {}, g = s.gpu || {};
+  $('summary').textContent = '系统 ' + (s.os || '') + ' · 便携 Python ' + (s.runtime_python ? '已就绪' : '未安装（需在线下载）') + ' · GPU ' + (g.name || '未检测到');
+  const items = [];
+  if(p.need_python) items.push('下载便携 Python 3.10（约 ' + (p.python_mb || 35) + ' MB）到 runtime/（多线程分片下载）');
+  items.push('安装 ' + (p.torch || 'CPU 版 PyTorch 2.2.2（默认，装完即可运行）'));
+  items.push('安装 ' + (p.packages || 23) + ' 项模型与化学依赖（多线程下载）');
+  const mirrorTxt = (p.mirror === 'auto' || !p.mirror)
+    ? ('自动测速选最快' + (p.mirror_resolved ? '（当前最快：' + p.mirror_resolved + '）' : ''))
+    : p.mirror;
+  items.push('预计下载约 ' + (p.estimated_mb >= 1024 ? (p.estimated_mb / 1024).toFixed(1) + ' GB' : (p.estimated_mb || 0) + ' MB') + ' · 镜像 ' + mirrorTxt);
+  if(g.reason) items.push('说明：' + g.reason);
+  $('planList').innerHTML = items.map(x => '<li>' + x.replace(/</g,'&lt;') + '</li>').join('');
+  if(s.models_dir && !$('modelsDir').value) $('modelsDir').value = s.models_dir;
+  if(s.rehearse) $('summary').textContent += ' · 演练模式（不修改真实环境）';
+}
+function fmtBytes(n){
+  n = Number(n) || 0;
+  if(n >= 1073741824) return (n/1073741824).toFixed(2) + ' GB';
+  if(n >= 1048576) return (n/1048576).toFixed(1) + ' MB';
+  if(n >= 1024) return (n/1024).toFixed(0) + ' KB';
+  return Math.round(n) + ' B';
+}
+function renderDownload(s){
+  const box = $('dlbox');
+  const d = s.download;
+  // 便携 Python 下载阶段由 status.detail 提供明细，不显示依赖下载框
+  if(!d || (d.total == null && d.done == null)){ box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  if(d.file) $('dlfile').textContent = d.file;
+  else $('dlfile').textContent = '正在下载依赖';
+  if(d.total) {
+    $('dlnums').textContent = fmtBytes(d.done) + ' / ' + fmtBytes(d.total) + '（' + (d.pct || 0).toFixed(1) + '%）';
+    $('dlfill').style.width = Math.min(100, d.pct || 0) + '%';
+  } else {
+    $('dlnums').textContent = '已下载 ' + fmtBytes(d.done);
+    $('dlfill').style.width = Math.min(100, (s.percent || 0)) + '%';
+  }
+  const bits = [];
+  if(d.done_total) bits.push('本次累计已下载 ' + fmtBytes(d.done_total));
+  if(d.total_seen) bits.push('已知待下载约 ' + fmtBytes(d.total_seen));
+  if(d.files) bits.push('共 ' + d.files + ' 个包');
+  $('dlsum').textContent = bits.join(' · ');
+}
+
+async function poll(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    const s = await r.json();
+    applyQuery(s);
+    if(s.port) lastPort = s.port;
+    const st = s.status || 'checking';
+    $('badge').textContent = BADGES[st] || st;
+    $('badge').className = 'badge' + (st === 'confirm' || st === 'cancelled' ? ' wait' : st === 'done' ? ' done' : st === 'error' ? ' error' : '');
+    const isConfirm = st === 'confirm' || st === 'checking' || st === 'cancelled';
+    $('confirmPanel').style.display = isConfirm ? 'block' : 'none';
+    $('progressWrap').style.display = isConfirm ? 'none' : 'block';
+    $('logs').style.display = isConfirm ? 'none' : 'block';
+    $('mode').disabled = !isConfirm && st !== 'error';
+    $('mirror').disabled = !isConfirm && st !== 'error';
+    $('modelsDir').disabled = !isConfirm;
+    $('pickDir').disabled = !isConfirm || pickingDir;
+    $('cancel').style.display = (st === 'installing' && s.can_cancel !== false) ? 'inline-block' : 'none';
+    $('cleanup').style.display = (st === 'error' || st === 'cancelled') ? 'inline-block' : 'none';
+    $('start').style.display = (st === 'done' && s.rehearse) ? 'none' : 'inline-block';
+    if(isConfirm){
+      if(adminTimer){ clearInterval(adminTimer); adminTimer = null; }
+      adminWaiting = false;
+      renderPlan(s);
+      $('start').textContent = '确定安装';
+      $('start').disabled = st === 'checking';
+      $('okbox').style.display = 'none'; $('errbox').style.display = 'none';
+      if(st === 'cancelled'){ $('summary').textContent = '已终止上次安装并清理残留，可重新确认安装。'; }
+      const q = (s.query && Object.keys(s.query).length) ? s.query : QUERY;
+      if(!autoStarted && (q.auto === '1' || q.install === '1') && st === 'confirm'){
+        autoStarted = true;
+        $('start').textContent = '链接已确认，正在开始安装…';
+        startInstall(false);
+      }
+    }else{
+      $('pct').textContent = Math.round(s.percent || 0) + '%';
+      $('fill').style.width = (s.percent || 0) + '%';
+      $('fill').className = 'fill' + (st === 'done' ? ' done' : st === 'error' ? ' err' : '');
+      $('step').textContent = s.step || '';
+      $('detail').textContent = s.detail || '';
+      renderDownload(s);
+      const g = s.gpu || {};
+      if(g.name){ $('gpuinfo').style.display='block'; $('gpuinfo').textContent = '检测到 GPU：' + g.name + ' · 显存 ' + g.vram_gb + ' GB · 驱动 ' + g.driver + ' · CUDA ' + (g.cuda||'未知') + ' · 方案 ' + (s.effective_mode||'').toUpperCase(); }
+      if(st === 'error'){ $('errbox').style.display='block'; $('errbox').textContent = s.error || '安装失败，请查看下方日志'; $('start').disabled=false; $('start').textContent='重新安装 / 修复'; }
+      else $('errbox').style.display='none';
+      if(st === 'done'){
+        $('okbox').style.display='block';
+        if(s.rehearse){
+          $('okbox').textContent = '演练完成：全程未下载、未修改真实 runtime 与依赖。可以关闭此页面。';
+        } else {
+          $('okbox').textContent = '环境安装完成，正在启动并连接管理界面…（管理界面就绪后会自动跳转）';
+          startAdminWait(s.port || lastPort);
+        }
+        $('start').disabled=true; $('start').textContent='已完成';
+      }else if(st === 'installing'){ $('start').disabled=true; $('start').textContent='安装中…'; }
+      else if(st === 'error'){ adminWaiting = false; }
+    }
+    const logs = s.logs || [];
+    if(logs.length < lastLog) lastLog = 0;
+    if(logs.length > lastLog){ $('logs').textContent += logs.slice(lastLog).join('\n') + '\n'; lastLog = logs.length; $('logs').scrollTop = $('logs').scrollHeight; }
+    lastStatus = st;
+  }catch(e){ if(!redirected){ $('detail').textContent = '安装器已退出，正在连接管理界面…'; startAdminWait(lastPort); } }
+  setTimeout(poll, 700);
+}
+function startAdminWait(port){
+  lastPort = port || lastPort || 8001;
+  if(adminWaiting || redirected) return;
+  adminWaiting = true;
+  adminWaitStart = Date.now();
+  tryOpenAdmin(lastPort);
+  if(adminTimer) clearInterval(adminTimer);
+  adminTimer = setInterval(() => {
+    if(redirected){ clearInterval(adminTimer); adminTimer = null; return; }
+    const waited = Math.round((Date.now() - adminWaitStart) / 1000);
+    $('okbox').textContent = waited < 8
+      ? '环境安装完成，正在启动并连接管理界面…'
+      : '环境安装完成，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请确认 start.bat 窗口仍在运行；' +
+        '也可手动访问 http://127.0.0.1:' + lastPort + '/admin 。';
+    tryOpenAdmin(lastPort);
+  }, 1500);
+}
+async function tryOpenAdmin(port){
+  if(redirected) return;
+  if(!port) port = lastPort || 8001;
+  try{
+    // 安装器与正式服务共用端口：先探测正式管理后台是否已就绪，再跳转
+    const r = await fetch(location.protocol + '//127.0.0.1:' + port + '/admin/api/whoami', {cache:'no-store'});
+    if(r.ok){
+      redirected = true;
+      if(adminTimer){ clearInterval(adminTimer); adminTimer = null; }
+      location.href = location.protocol + '//127.0.0.1:' + port + '/admin';
+    }
+  }catch(e){}
+}
+$('pickDir').onclick = async () => {
+  if (pickingDir) return;
+  const btn = $('pickDir');
+  const isWin = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '');
+  if (!isWin) {
+    const v = prompt('输入模型权重目录路径（绝对路径或应用目录内相对路径；留空 = 稍后再选）：', $('modelsDir').value || '');
+    if(v !== null) $('modelsDir').value = v.trim();
+    return;
+  }
+  pickingDir = true;
+  btn.disabled = true;
+  $('modelsHint').textContent = '正在打开 Windows 目录选择框…（如未弹出，请查看任务栏闪烁窗口）';
+  try {
+    const r = await fetch('/api/pick-folder', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({initial:$('modelsDir').value.trim(), title:'选择模型权重目录'})});
+    let d = await r.json();
+    if (d.pending && d.token) {
+      // 原生对话框在独立 STA 进程中运行，轮询结果文件，不阻塞状态刷新
+      let res = null;
+      for (let i = 0; i < 300; i++) {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        const pr = await fetch('/api/pick-result?token=' + encodeURIComponent(d.token), {cache:'no-store'});
+        res = await pr.json();
+        if (!res.pending) break;
+      }
+      if (res && (res.path || res.ok === false || res.cancelled)) d = res;
+    }
+    if(d.path) {
+      $('modelsDir').value = d.path;
+      $('modelsHint').textContent = '已选择：' + d.path;
+    } else if(d.ok === false) {
+      $('modelsHint').textContent = '目录选择失败（' + (d.reason || '未知错误') + '），请直接输入路径或稍后在 Web 设置中修改。';
+    } else if(d.cancelled) {
+      $('modelsHint').textContent = '已取消选择；可重新点击「选择目录」，或留空稍后再选。';
+    } else {
+      $('modelsHint').textContent = '等待目录选择结果…如未弹出选择框，请重新点击「选择目录」。';
+    }
+  } catch(e) {
+    $('modelsHint').textContent = '目录选择请求失败：' + (e && e.message ? e.message : '网络异常') + '，请重新点击「选择目录」或稍后在 Web 设置中修改。';
+  } finally { pickingDir = false; btn.disabled = false; }
+};
+async function startInstall(force){
+  $('start').disabled = true;
+  try {
+    const r = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mode:$('mode').value, mirror:$('mirror').value, force:force, models_dir:$('modelsDir').value.trim()})});
+    if(!r.ok){ $('start').disabled = false; }
+  } catch(e){ $('start').disabled = false; }
+}
+$('start').onclick = () => startInstall(lastStatus === 'error');
+$('cancel').onclick = async () => {
+  $('cancel').disabled = true;
+  await fetch('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  $('cancel').disabled = false;
+};
+$('cleanup').onclick = async () => {
+  $('cleanup').disabled = true;
+  await fetch('/api/cleanup', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  $('cleanup').disabled = false;
+};
+poll();
+</script></body></html>

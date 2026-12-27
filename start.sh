@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -u
+cd "$(dirname "$0")"
+export RETROSIN_LAUNCHER=1
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
+mkdir -p models data
+
+# 链接直达安装参数（可选）：
+#   ./start.sh --models-dir=/data/models --auto
+#   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
+# Linux 固定模型目录：默认应用目录内 models/，也可由 --models-dir 或链接指定。
+QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --models-dir=*) MODELS_DIR="${1#--models-dir=}"; shift ;;
+    --models-dir) MODELS_DIR="${2:-}"; shift 2 ;;
+    --mode=*) MODE="${1#--mode=}"; shift ;;
+    --mirror=*) MIRROR="${1#--mirror=}"; shift ;;
+    --auto) AUTO=1; shift ;;
+    --query=*) QUERY="${1#--query=}"; shift ;;
+    \?*) QUERY="${1#\?}"; shift ;;
+    http://127.0.0.1:*|http://localhost:*)
+      QUERY="${1#*\?}"; [ "$QUERY" = "$1" ] && QUERY=""; shift ;;
+    *) shift ;;
+  esac
+done
+
+PY=""
+if [ -x "$PWD/runtime/bin/python" ]; then
+  PY="$PWD/runtime/bin/python"
+elif [ -x "$PWD/runtime/python" ]; then
+  PY="$PWD/runtime/python"
+fi
+
+port_of() {
+  local candidate="$1"
+  "$candidate" -c "import sys;sys.path.insert(0,'scripts');import bootstrap;print(bootstrap.gateway_port())" 2>/dev/null || echo 8001
+}
+
+# 优先读取 Web「设置」中的端口（rs:PORT）；尚未安装 Python 时回退默认 8001
+PORT=8001
+if [ -n "$PY" ]; then
+  PORT="$(port_of "$PY")"
+else
+  SYS_INIT="$(command -v python3 || command -v python || true)"
+  if [ -n "$SYS_INIT" ]; then
+    PORT="$(port_of "$SYS_INIT")"
+  fi
+fi
+
+open_url() {
+  local url="$1"
+  # Linux 服务器 / SSH / 容器通常没有桌面会话：只打印地址，不尝试拉起浏览器
+  case "$(uname -s)" in
+    Linux)
+      if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${XDG_CURRENT_DESKTOP:-}" ]; then
+        (command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1 &) || true
+      fi
+      echo "[RetroSyn] 请在浏览器打开：$url"
+      ;;
+    Darwin)
+      (command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1 &) || true
+      echo "[RetroSyn] 请在浏览器打开：$url"
+      ;;
+    *)
+      echo "[RetroSyn] 请在浏览器打开：$url"
+      ;;
+  esac
+}
+
+url_encode() {
+  local pybin
+  pybin="$(command -v python3 || command -v python || true)"
+  if [ -n "$pybin" ]; then
+    # Git Bash 会把 /开头参数自动转成 Windows 路径，禁用该转换以保留 Linux 路径
+    MSYS_NO_PATHCONV=1 "$pybin" -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1" 2>/dev/null || printf '%s' "$1"
+  else
+    printf '%s' "$1" | sed 's/%/%25/g; s/ /%20/g; s/&/%26/g; s/+/%2B/g; s/?/%3F/g; s/#/%23/g'
+  fi
+}
+
+# 安装确认页链接：Linux 预先固定模型目录（默认应用目录内 models/），
+# 支持 --models-dir / --mode / --mirror / --auto 与 URL 查询参数直达安装。
+install_url() {
+  local parts=() item key joined='' p has_models=0
+  if [ -n "$MODELS_DIR" ]; then
+    parts+=("models_dir=$(url_encode "$MODELS_DIR")" "fixed_dir=1")
+  fi
+  [ -n "$MODE" ] && parts+=("mode=$(url_encode "$MODE")")
+  [ -n "$MIRROR" ] && parts+=("mirror=$(url_encode "$MIRROR")")
+  [ -n "$AUTO" ] && parts+=("auto=1")
+  if [ -n "$QUERY" ]; then
+    local IFS='&'
+    for item in $QUERY; do
+      [ -n "$item" ] || continue
+      key="${item%%=*}"
+      case "$key" in
+        models_dir|fixed_dir) [ -n "$MODELS_DIR" ] && continue ;;
+        mode) [ -n "$MODE" ] && continue ;;
+        mirror) [ -n "$MIRROR" ] && continue ;;
+        auto|install) [ -n "$AUTO" ] && continue ;;
+      esac
+      parts+=("$item")
+    done
+  fi
+  for item in "${parts[@]}"; do
+    [ "${item%%=*}" = "models_dir" ] && has_models=1
+  done
+  if [ "$has_models" -eq 0 ]; then
+    parts=("models_dir=$(url_encode "$PWD/models")" "fixed_dir=1" "${parts[@]}")
+  fi
+  for p in "${parts[@]}"; do
+    if [ -n "$joined" ]; then joined="$joined&$p"; else joined="$p"; fi
+  done
+  printf 'http://127.0.0.1:%s/?%s' "$PORT" "$joined"
+}
+
+wait_port() {
+  local i
+  for i in $(seq 1 60); do
+    if (echo > /dev/tcp/127.0.0.1/"$PORT") >/dev/null 2>&1; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+
+run_bootstrap() {
+  local rc
+  mkdir -p data/bootstrap
+  echo "[$(date '+%H:%M:%S')]  start.sh: 调用 bootstrap.py $*" >> data/bootstrap/install.log
+  "$PY" scripts/bootstrap.py "$@"
+  rc=$?
+  if [ "$rc" -eq 42 ]; then
+    exec ./start.sh "$@"
+  fi
+  echo "[RetroSyn] 安装器退出（代码 $rc），日志见 data/bootstrap/install.log 与 data/bootstrap/bootstrap-py.log" >&2
+  if [ -s data/bootstrap/bootstrap-py.error ]; then
+    echo "[RetroSyn] bootstrap.py 错误摘要：" >&2
+    tail -n 20 data/bootstrap/bootstrap-py.error >&2
+  fi
+  exit "$rc"
+}
+
+# 没有便携 Python：优先用系统 Python 启动在线安装器（先展示确认页，点击「确定安装」后才下载）
+# 系统也没有 Python 时：尝试从 GitHub 下载便携 Python 到 runtime/ 自举，实现零前置依赖安装
+if [ -z "$PY" ]; then
+  SYS="$(command -v python3 || command -v python || true)"
+  if [ -z "$SYS" ]; then
+    echo "[RetroSyn] 未检测到系统 Python，正在自举便携 Python 3.10..."
+    mkdir -p data/bootstrap
+    ASSET="cpython-3.10.15+20241016-x86_64-unknown-linux-gnu-install_only.tar.gz"
+    if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+      ASSET="cpython-3.10.15+20241016-aarch64-unknown-linux-gnu-install_only.tar.gz"
+    fi
+    URL="https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$ASSET"
+    ARCHIVE="data/bootstrap/$ASSET"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fL --retry 2 -o "$ARCHIVE" "$URL" || { echo "[RetroSyn] 便携 Python 下载失败，请检查网络"; exit 1; }
+    elif command -v wget >/dev/null 2>&1; then
+      wget -O "$ARCHIVE" "$URL" || { echo "[RetroSyn] 便携 Python 下载失败，请检查网络"; exit 1; }
+    else
+      echo "[RetroSyn] 缺少 curl / wget 且无系统 Python，无法自动下载便携 Python"
+      exit 1
+    fi
+    mkdir -p "data/bootstrap/extract"
+    tar -xzf "$ARCHIVE" -C "data/bootstrap/extract" || { echo "[RetroSyn] 便携 Python 解压失败"; exit 1; }
+    if [ -d "data/bootstrap/extract/python" ]; then
+      mv "data/bootstrap/extract/python" runtime
+    else
+      mv "data/bootstrap/extract" runtime
+    fi
+    rm -f "$ARCHIVE"
+    rm -rf "data/bootstrap/extract"
+    if [ -x "$PWD/runtime/bin/python" ]; then
+      PY="$PWD/runtime/bin/python"
+      PORT="$(port_of "$PY")"
+    elif [ -x "$PWD/runtime/python" ]; then
+      PY="$PWD/runtime/python"
+      PORT="$(port_of "$PY")"
+    else
+      echo "[RetroSyn] 自举后未找到便携 Python 可执行文件"
+      exit 1
+    fi
+    echo "[RetroSyn] 便携 Python 已就绪：$PY"
+  else
+    PY="$SYS"
+  fi
+  echo "[RetroSyn] 正在启动安装确认页：$PORT（Linux 模型目录已预固定，点击「确定安装」或使用直达链接开始）"
+  run_bootstrap "$@"
+fi
+
+# 便携 Python 存在但依赖不全：打开 Web 安装确认页，点击「确定安装」后补装
+if ! "$PY" scripts/bootstrap.py --check >/dev/null 2>&1; then
+  echo "[RetroSyn] 环境依赖不完整，正在启动安装确认页：$PORT"
+  run_bootstrap "$@"
+fi
+
+echo "[RetroSyn] 环境就绪 · 管理界面地址：http://127.0.0.1:$PORT/admin"
+echo "[RetroSyn] 所有配置均在 Web「设置」页修改，无需编辑 .env 或任何环境变量"
+open_url "http://127.0.0.1:$PORT/admin"
+
+while true; do
+  "$PY" -m app.launcher
+  rc=$?
+  if [ "$rc" -eq 42 ]; then
+    echo "[RetroSyn] 正在重启以应用新的启动配置..."
+    continue
+  fi
+  echo "[RetroSyn] 服务已退出（代码 $rc）"
+  exit "$rc"
+done

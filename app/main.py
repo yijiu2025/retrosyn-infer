@@ -10,15 +10,24 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -32,7 +41,7 @@ ADMIN_UI_DIR = Path(__file__).resolve().parent / "admin_ui"
 def _auto_configure_first_boot() -> None:
     """首次启动按硬件推荐自动设置默认模型与预加载，只执行一次。
 
-    尊重已存在的手工配置（kv 覆盖或环境变量显式指定）；后续重启不会覆盖用户选择。
+    尊重已存在的手工配置（Web 设置或 `cfg:` 覆盖）；后续重启不会覆盖用户选择。
     """
     try:
         if store.kv_get("boot:auto_default_done") is not None:
@@ -40,7 +49,8 @@ def _auto_configure_first_boot() -> None:
         if store.kv_get("cfg:default_model") is not None:
             store.kv_set("boot:auto_default_done", True)
             return
-        if (os.environ.get("RETROSIN_DEFAULT_MODEL") or "").strip() or (os.environ.get("RETROSIN_PRELOAD_MODELS") or "").strip():
+        # 旧版 env: 键兜底，无环境变量读取
+        if store.kv_get("env:RETROSIN_DEFAULT_MODEL") is not None or store.kv_get("env:RETROSIN_PRELOAD_MODELS") is not None:
             store.kv_set("boot:auto_default_done", True)
             return
         from app.services import hardware, runtime_config
@@ -85,31 +95,37 @@ def _bootstrap() -> None:
         event_log.log_event("error", "gateway", f"共享算力代理启动异常：{type(exc).__name__}: {exc}")
     retention.start()
     cloud_sync.start()
+    try:
+        from app.services import diagnostics, endpoint_discovery
+
+        endpoint_discovery.fetch()
+        diagnostics.report_presence()
+        diagnostics.flush_pending()
+    except Exception as exc:  # noqa: BLE001
+        event_log.log_event("error", "gateway", f"诊断上报初始化异常：{type(exc).__name__}: {exc}")
 
 
 def create_app() -> FastAPI:
-    docs_url = "/docs" if config.public_docs() else None
     app = FastAPI(
         title="RetroSyn Infer",
         version=config.VERSION,
         description="RetroSyn 模型服务（RSIP v1）：逆合成单步预测 / 多步搜索 / 正向可行性 / 化学工具；本地 API 为主，共享算力为辅。",
-        docs_url=docs_url,
-        redoc_url=docs_url,
-        openapi_url="/openapi.json" if config.public_docs() else None,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+
+    @app.middleware("http")
+    async def _docs_toggle(request: Request, call_next):
+        """按 Web「设置 · 公开 OpenAPI 文档」动态放行 /docs 与 /openapi.json。"""
+        path = request.url.path
+        if path in ("/docs", "/redoc", "/openapi.json") and not config.public_docs():
+            return JSONResponse(status_code=404, content={"ok": False, "error": "接口文档未公开", "code": "NOT_FOUND"})
+        return await call_next(request)
 
     # 按 Key 频率/并发限制（纯 ASGI，兼容 SSE）
     app.add_middleware(rate_limit.RateLimitMiddleware)
-    # CORS 仅在配置白名单时启用；默认不注册 = 拒绝浏览器跨域直连
-    origins = config.cors_origins()
-    if origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_credentials=False,
-            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Admin-Token", "Last-Event-ID"],
-        )
+    # 不注册 CORS：本地管理页与登录页同源（127.0.0.1:<PORT>），无需跨域白名单
 
     # ---- 统一错误处理 ----
     @app.exception_handler(AppError)
@@ -139,6 +155,21 @@ def create_app() -> FastAPI:
             event_log.log_event("error", "gateway", f"未处理异常：{type(exc).__name__}: {exc}")
         except Exception:  # noqa: BLE001
             pass
+        try:
+            import threading
+            import traceback
+            from app.services import cloud_sync, diagnostics
+
+            # 未主动登录云端账号时绝不向服务器上报任何内容
+            if cloud_sync._has_credential():
+                tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                threading.Thread(
+                    target=diagnostics.report,
+                    args=("crash", f"{type(exc).__name__}: {exc}", tb, {"path": _request.url.path, "method": _request.method}),
+                    daemon=True,
+                ).start()
+        except Exception:  # noqa: BLE001
+            pass
         msg = f"服务内部错误：{type(exc).__name__}: {exc}"
         return JSONResponse(status_code=500, content={"ok": False, "error": msg, "message": msg, "detail": msg, "code": "INTERNAL_ERROR"})
 
@@ -148,16 +179,25 @@ def create_app() -> FastAPI:
     from app.api.routes.health import router as health_router
     from app.api.routes.jobs import router as jobs_router
     from app.api.routes.models import router as models_router
+    from app.api.routes.unified import router as unified_router
 
-    app.include_router(health_router)
-    app.include_router(models_router)
-    app.include_router(jobs_router)
-    app.include_router(chem_router)
-    app.include_router(admin_router)
+    # 唯一对外接口 POST /；/v1/* 与 /admin/api/* 仅保留兼容与后台内部调用，不进入公开 OpenAPI
+    app.include_router(unified_router)
+    app.include_router(health_router, include_in_schema=False)
+    app.include_router(models_router, include_in_schema=False)
+    app.include_router(jobs_router, include_in_schema=False)
+    app.include_router(chem_router, include_in_schema=False)
+    app.include_router(admin_router, include_in_schema=False)
 
     # ---- 管理后台静态页面 ----
     if ADMIN_UI_DIR.is_dir():
-        app.mount("/admin/assets", StaticFiles(directory=str(ADMIN_UI_DIR)), name="admin-assets")
+        class _NoStoreStaticFiles(StaticFiles):
+            async def get_response(self, path, scope):
+                resp = await super().get_response(path, scope)
+                resp.headers["Cache-Control"] = "no-store"
+                return resp
+
+        app.mount("/admin/assets", _NoStoreStaticFiles(directory=str(ADMIN_UI_DIR)), name="admin-assets")
 
     @app.get("/admin", include_in_schema=False)
     @app.get("/admin/", include_in_schema=False)
@@ -188,6 +228,9 @@ def create_app() -> FastAPI:
     # 只转发到 cloud_sync.server()（由固定公开地址发现控制），不接受任意目标 URL。
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False)
     async def cloud_api_proxy(rest: str, request: Request):
+        # 登录前端埋点上报：云端无对应端点，本地直接吞掉，避免控制台无意义 404
+        if rest.strip("/") == "v1/client-error":
+            return Response(status_code=204)
         base = cloud_sync.server()
         target = base + "/api/" + rest
         if request.url.query:

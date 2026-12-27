@@ -187,7 +187,6 @@ def me(request: Request) -> dict:
             "role": detail["role"],
             "key_prefix": detail["keyPrefix"],
             "key_hint": detail["keyHint"],
-            "external_uid": detail.get("externalUid"),
             "disabled": detail["disabled"],
             "created_at": detail["createdAt"],
             "last_used_at": detail["lastUsedAt"],

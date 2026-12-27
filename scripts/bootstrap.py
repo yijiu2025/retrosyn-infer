@@ -1,0 +1,1848 @@
+"""RetroSyn 节点 · 在线环境安装器（纯标准库，零前置依赖）。
+
+首次在新设备打开 start.bat / start.sh 时自动运行：
+  1. 检查同文件夹 runtime/ 中的 Python 与全部依赖是否齐全，并检测 NVIDIA GPU；
+  2. 展示「安装前确认」Web 页面（显示检测结果与安装计划），**必须点击「确定安装」才开始安装**；
+  3. 在线下载便携 Python 3.10（python-build-standalone，约 35MB；支持多线程分片下载 + 断点续传）并解压到 runtime/；
+  4. 通过 Web 进度页面实时显示下载 / 安装进度与日志；
+  5. 安装 torch（GPU 版或 CPU 版）与全部模型/化学依赖；
+  6. 校验通过后以退出码 42 退出，由 start.bat / start.sh 自动启动管理后台。
+
+Usage:
+    python scripts/bootstrap.py            # 仅检测并打开确认页，点击「确定安装」后才安装
+    python scripts/bootstrap.py --check    # 仅检查并打印状态
+    python scripts/bootstrap.py --force    # 强制重新校验/补装依赖（跳过确认）
+    python scripts/bootstrap.py --confirmed # 已在前一步确认，直接进入安装（供 start.bat 衔接）
+    python scripts/bootstrap.py --rehearse [--port 18081]  # 手动演练模式：模拟安装/终止/清理，不修改真实环境
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+BOOT_DIR = DATA_DIR / "bootstrap"
+RUNTIME_DIR = ROOT / "runtime"
+LOG_FILE = BOOT_DIR / "install.log"
+PY_LOG_FILE = BOOT_DIR / "bootstrap-py.log"
+CONFIRM_FILE = BOOT_DIR / "confirmed"
+PY_ERR_FILE = BOOT_DIR / "bootstrap-py.error"
+VERSION = "0.4.0"
+PY_TAG = "cpython-3.10.15+20241016"
+PY_RELEASE = "20241016"
+
+PY_ASSETS = {
+    ("win32", "AMD64"): "cpython-3.10.15+20241016-x86_64-pc-windows-msvc-install_only.tar.gz",
+    ("linux", "x86_64"): "cpython-3.10.15+20241016-x86_64-unknown-linux-gnu-install_only.tar.gz",
+    ("linux", "aarch64"): "cpython-3.10.15+20241016-aarch64-unknown-linux-gnu-install_only.tar.gz",
+    ("darwin", "arm64"): "cpython-3.10.15+20241016-aarch64-apple-darwin-install_only.tar.gz",
+    ("darwin", "x86_64"): "cpython-3.10.15+20241016-x86_64-apple-darwin-install_only.tar.gz",
+}
+PY_BASE_URL = (
+    "https://github.com/astral-sh/python-build-standalone/releases/download/" + PY_RELEASE + "/"
+)
+
+MIRRORS = {
+    "pypi": "https://pypi.org/simple",
+    "tsinghua": "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "aliyun": "https://mirrors.aliyun.com/pypi/simple",
+    "ustc": "https://pypi.mirrors.ustc.edu.cn/simple",
+    "tencent": "https://mirrors.cloud.tencent.com/pypi/simple",
+}
+
+# 镜像测速配置：按「索引页 + 包文件」加权测速，自动选最快的一个。
+# 注意：pip 镜像与 PyTorch wheel 索引是两套地址，PyTorch CUDA 版轮子只存在于官方/交大镜像。
+MIRROR_CANDIDATES: List[Tuple[str, str]] = [
+    ("aliyun", MIRRORS["aliyun"]),
+    ("tsinghua", MIRRORS["tsinghua"]),
+    ("ustc", MIRRORS["ustc"]),
+    ("tencent", MIRRORS["tencent"]),
+    ("pypi", MIRRORS["pypi"]),
+]
+TORCH_INDEX = {
+    "cpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cpu", "https://download.pytorch.org/whl/cpu"],
+    "gpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cu121", "https://download.pytorch.org/whl/cu121"],
+}
+# PyG 预编译扩展（torch-scatter/torch-sparse/torch-cluster）的 wheel 索引：
+# 这些包在 PyPI 上只有源码包，且 setup.py 在隔离构建环境里 `import torch` 会直接失败，
+# 必须从与所装 torch 版本匹配的 PyG 索引按 find-links 取预编译 wheel。
+PYG_WHEEL = {
+    "cpu": "https://data.pyg.org/whl/torch-2.2.0+cpu.html",
+    "gpu": "https://data.pyg.org/whl/torch-2.2.0+cu121.html",
+}
+# 镜像测速用的探测包（体积足够大、各镜像都有，用于给出稳定的吞吐量）
+SPEED_PROBE_PACKAGES = ["numpy", "scipy"]
+SPEED_TIMEOUT = 6.0          # 单次探测超时（秒）
+SPEED_MAX_BYTES = 256 * 1024  # 单次探测最多读多少字节（避免浪费流量）
+AUTO_MIRROR_CACHE_SECONDS = 6 * 3600  # 自动测速结果在进程内复用的时长
+
+# 下载线程数：GitHub 直连单连接较慢，多线程分片下载显著提速
+DL_THREADS = 6
+DL_MIN_CHUNK = 1024 * 1024
+# pip 依赖下载并发数（每个文件内部还可分片）
+PKG_THREADS = 8
+PKG_PARALLEL_FILES = 4
+PKG_MIN_CHUNK = 512 * 1024
+
+# 必需依赖：(pip 包名, import 模块名)
+# 注意：retrochimera（源码在 core/）在 import 阶段就会 import pytorch_lightning
+# 与 torchmetrics，缺失会导致「CPU 版装完也跑不起来」，因此必须列入必需依赖。
+REQUIRED_PACKAGES: List[Tuple[str, str]] = [
+    ("fastapi", "fastapi"),
+    ("uvicorn", "uvicorn"),
+    ("pydantic", "pydantic"),
+    ("python-multipart", "multipart"),
+    ("httpx", "httpx"),
+    ("psutil", "psutil"),
+    ("numpy==1.26.4", "numpy"),
+    ("rdkit==2023.9.6", "rdkit"),
+    ("rdchiral==1.1.0", "rdchiral"),
+    ("syntheseus==0.8.0", "syntheseus"),
+    ("omegaconf", "omegaconf"),
+    ("h5py", "h5py"),
+    ("joblib", "joblib"),
+    ("loky", "loky"),
+    ("more_itertools", "more_itertools"),
+    ("pebble~=5.2.0", "pebble"),
+    ("scipy", "scipy"),
+    ("tqdm", "tqdm"),
+    ("networkx", "networkx"),
+    ("pandas", "pandas"),
+    ("scikit-learn", "sklearn"),
+    ("PyYAML", "yaml"),
+    ("requests", "requests"),
+    # retrochimera 推理链（CPU 版也必须装，否则模型无法加载）
+    ("pytorch-lightning==2.2.2", "pytorch_lightning"),
+    ("torchmetrics<0.11.0", "torchmetrics"),
+    # GNN 编码器链：retrochimera_uspto50k 的 ckpt 用 GPS_PNA（graphium）作为 encoder，
+    # 缺 graphium / torch_geometric / PyG 扩展都会在加载模型时报 ModuleNotFoundError。
+    ("torch_geometric==2.5.2", "torch_geometric"),
+    ("torch_scatter", "torch_scatter"),
+    ("torch_sparse", "torch_sparse"),
+    ("torch_cluster", "torch_cluster"),
+    ("syntheseus-graphium==0.1.0", "graphium"),
+    ("lightning==2.2.2", "lightning"),
+    ("fastparquet", "fastparquet"),
+    ("mup", "mup"),
+    ("loguru", "loguru"),
+    ("platformdirs", "platformdirs"),
+    ("datamol", "datamol"),
+    ("matplotlib", "matplotlib"),
+]
+
+BASE_REQUIREMENTS = [
+    spec for spec, _ in REQUIRED_PACKAGES
+    if not spec.startswith(("torch==", "torchvision=="))
+]
+
+STATE: Dict[str, Any] = {
+    "status": "checking",
+    "percent": 0.0,
+    "step": "正在检查运行环境",
+    "detail": "",
+    "mode": "auto",
+    "effective_mode": "",
+    "mirror": "auto",
+    "gpu": {},
+    "plan": {},
+    "runtime_python": "",
+    "models_dir": "",
+    "missing": [],
+    "logs": [],
+    "error": "",
+    "started_at": time.time(),
+    "confirmed": False,
+    "can_cancel": False,
+    "cancelled": False,
+    "rehearse": False,
+    "done": False,
+    "admin_ready": False,
+}
+_LOCK = threading.Lock()
+_INSTALL_STARTED = False
+CANCEL = threading.Event()
+ACTIVE_PROCS: List[subprocess.Popen] = []
+RUNTIME_CREATED_BY_INSTALL = False
+REHEARSE = False
+REHEARSE_PORT = 18081
+
+
+class InstallCancelled(Exception):
+    """用户主动终止安装。"""
+
+
+def _check_cancel() -> None:
+    if CANCEL.is_set():
+        raise InstallCancelled("用户已终止安装")
+
+
+def _kill_proc(proc: subprocess.Popen) -> None:
+    """连同子进程一起结束 pip，避免残留后台进程。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=5)
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _kill_all_procs() -> None:
+    for p in list(ACTIVE_PROCS):
+        if p is not None and p.poll() is None:
+            _kill_proc(p)
+
+
+def set_confirmed(mode: str = "auto", mirror: str = "auto", models_dir: str = "") -> None:
+    """记录用户已点击「确定安装」，用于 start.bat 衔接时避免重复确认。"""
+    try:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIRM_FILE.write_text(
+            json.dumps({"at": time.time(), "mode": mode, "mirror": mirror,
+                        "models_dir": models_dir}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def load_confirmed() -> Optional[Dict[str, Any]]:
+    try:
+        if not CONFIRM_FILE.is_file():
+            return None
+        data = json.loads(CONFIRM_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or time.time() - float(data.get("at", 0)) > 12 * 3600:
+            return None
+        return data
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clear_confirmed() -> None:
+    try:
+        CONFIRM_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def save_models_dir(models_dir: str) -> None:
+    """把安装阶段选择的模型权重目录写入 Web 启动配置（DB 优先，之后仍可在 Web 设置更改）。"""
+    if REHEARSE:
+        return
+    text = str(models_dir or "").strip()
+    if not text:
+        return
+    if "\x00" in text or any(ch in text for ch in '<>"|?*'):
+        raise ValueError("模型权重目录包含非法字符")
+
+    BOOT_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(DATA_DIR / "infer.sqlite3"), timeout=3.0)
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute(
+            "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("rs:MODELS_DIR", json.dumps(text, ensure_ascii=False)),
+        )
+        con.commit()
+    finally:
+        con.close()
+    set_state(models_dir=text)
+
+
+def cleanup_residuals(remove_incomplete_runtime: bool = True) -> List[str]:
+    """删除安装中断残留：.part、临时压缩包、解压临时目录、取消标记。
+
+    注意：不能删除 confirmed —— 用户点击「确定安装」后 start.bat 会重新进入
+    bootstrap.py，若在这里删掉确认文件，流程会退回确认页、丢失已选模型目录。
+    confirmed 只在安装成功或被用户终止时由 clear_confirmed() 显式清理。
+    """
+    removed: List[str] = []
+    if not BOOT_DIR.is_dir():
+        return removed
+    for pattern in ("*.part", "*.part.*", "*.tar.gz", "start.flag", "cancel.flag"):
+        for p in sorted(BOOT_DIR.glob(pattern)):
+            try:
+                p.unlink()
+                removed.append(p.name)
+            except OSError:
+                pass
+    for p in sorted(ROOT.glob("runtime-extract-*")):
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+            removed.append(p.name)
+    for p in sorted(BOOT_DIR.glob("dl-*")):
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+            removed.append(p.name)
+    if remove_incomplete_runtime and not REHEARSE and RUNTIME_DIR.exists() and runtime_python() is None:
+        shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
+        removed.append("runtime/")
+    return removed
+
+
+def request_cancel() -> Dict[str, Any]:
+    """终止正在进行的安装，并清理所有未完成产物。"""
+    global _INSTALL_STARTED, RUNTIME_CREATED_BY_INSTALL
+    CANCEL.set()
+    _kill_all_procs()
+    if RUNTIME_CREATED_BY_INSTALL and not REHEARSE and RUNTIME_DIR.exists():
+        shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
+    removed = cleanup_residuals(remove_incomplete_runtime=True)
+    clear_confirmed()
+    _INSTALL_STARTED = False
+    set_state(status="cancelled", percent=0.0, step="已终止安装",
+              detail="残留文件已清理，可重新点击「确定安装」",
+              can_cancel=False, cancelled=True, confirmed=False, error="")
+    log("用户终止安装，已清理残留：" + (", ".join(removed) or "无"))
+    return {"ok": True, "removed": removed, "status": "cancelled"}
+
+
+def build_plan(py: Optional[Path], deps: Dict[str, Any], gpu: Dict[str, Any],
+               mode: str, mirror: str, force: bool) -> Dict[str, Any]:
+    """构建安装计划。默认 CPU 版；只有用户显式选择 gpu 且硬件可用才标 GPU 版。"""
+    effective = "gpu" if (mode == "gpu" and gpu.get("can_gpu", gpu.get("available"))) else "cpu"
+    need_python = py is None or force
+    torch_label = (
+        "GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，可选加速）" if effective == "gpu"
+        else "CPU 版 PyTorch 2.2.2（默认，装完即可运行）"
+    )
+    return {
+        "need_python": need_python,
+        "python_mb": 35 if need_python else 0,
+        "torch": torch_label,
+        "packages": len(BASE_REQUIREMENTS),
+        "mode": mode,
+        "effective_mode": effective,
+        "mirror": mirror or "auto",
+        "mirror_resolved": _MIRROR_CACHE.get("data", [{}])[0].get("name") if _MIRROR_CACHE.get("data") else "",
+        "estimated_mb": (35 if need_python else 0) + (2100 if effective == "gpu" else 260),
+        "gpu_name": gpu.get("name") or "未检测到",
+        "gpu_optional": True,
+    }
+
+
+# --------------------------------------------------------------------------- 基础工具
+def log(msg: str) -> None:
+    line = time.strftime("%H:%M:%S") + "  " + msg
+    with _LOCK:
+        STATE["logs"].append(line)
+        if len(STATE["logs"]) > 120:
+            del STATE["logs"][:-100]
+    try:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+    try:
+        print(line, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def set_state(**kwargs: Any) -> None:
+    with _LOCK:
+        STATE.update(kwargs)
+
+
+def _kv_setting(con: Any, name: str) -> str:
+    """读取 Web 设置（rs:<NAME>），兼容旧版 env:RETROSIN_<NAME>。"""
+    for key in ("rs:" + name, "env:RETROSIN_" + name):
+        row = con.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        if row:
+            val = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            return str(val or "").strip()
+    return ""
+
+
+def gateway_port() -> int:
+    if REHEARSE:
+        return REHEARSE_PORT
+    try:
+        db = DATA_DIR / "infer.sqlite3"
+        if db.is_file():
+            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True, timeout=1.0)
+            try:
+                val = _kv_setting(con, "PORT")
+                if val:
+                    return int(val)
+            finally:
+                con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return 8001
+
+
+def runtime_python() -> Optional[Path]:
+    if os.name == "nt":
+        cand = RUNTIME_DIR / "python.exe"
+        return cand if cand.is_file() else None
+    for rel in ("bin/python", "bin/python3", "python"):
+        cand = RUNTIME_DIR / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def detect_gpu() -> Dict[str, Any]:
+    """检测 GPU。**默认策略为 CPU 优先**：recommended 固定 cpu，gpu 仅作可选加速。"""
+    info: Dict[str, Any] = {"available": False, "name": "", "vram_gb": 0.0, "driver": "",
+                            "cuda": "", "recommended": "cpu", "can_gpu": False, "reason": ""}
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        info["reason"] = "未检测到 nvidia-smi，默认安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
+        return info
+    try:
+        r = subprocess.run([smi], capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace")
+        text = (r.stdout or "") + (r.stderr or "")
+        if r.returncode != 0:
+            info["reason"] = "nvidia-smi 不可用，默认安装 CPU 版"
+            return info
+        cuda_match = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", text)
+        if cuda_match:
+            info["cuda"] = cuda_match.group(1)
+        q = subprocess.run(
+            [smi, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace",
+        )
+        first = (q.stdout or "").strip().splitlines()[0] if q.stdout.strip() else ""
+        parts = [x.strip() for x in first.split(",")]
+        if len(parts) >= 1:
+            info["name"] = parts[0]
+        if len(parts) >= 2:
+            try:
+                info["vram_gb"] = round(float(parts[1]) / 1024.0, 1)
+            except ValueError:
+                pass
+        if len(parts) >= 3:
+            info["driver"] = parts[2]
+        info["available"] = bool(info["name"])
+        cuda_ok = True
+        if info["available"] and info["cuda"]:
+            try:
+                cuda_ok = tuple(int(x) for x in info["cuda"].split(".")) >= (12, 1)
+            except ValueError:
+                cuda_ok = True
+        info["can_gpu"] = bool(info["available"] and cuda_ok)
+        if info["available"] and not cuda_ok:
+            info["reason"] = "驱动 CUDA 版本低于 12.1，GPU 版不可用（仍可用 CPU 版）"
+        elif info["available"]:
+            info["reason"] = "检测到 GPU，但默认仍安装 CPU 版；可在 Web 设置中换装 GPU 版加速"
+        else:
+            info["reason"] = "未识别到可用 GPU，将安装 CPU 版"
+        return info
+    except Exception as exc:  # noqa: BLE001
+        info["reason"] = "GPU 检测失败：" + str(exc)[:120]
+        return info
+
+
+def _probe_cuda(py: Path) -> Optional[bool]:
+    """单独探测 torch + CUDA 状态。返回 None 表示 torch 未安装。"""
+    code = (
+        "import json\n"
+        "try:\n"
+        "    import torch\n"
+        "    print(json.dumps({'installed': True, 'cuda': bool(torch.cuda.is_available()), 'version': getattr(torch, '__version__', '')}))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'installed': False, 'cuda': False, 'error': str(exc)[:160]}))\n"
+    )
+    try:
+        r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=120,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            return None
+        data = json.loads((r.stdout or "").strip().splitlines()[-1])
+        if not data.get("installed"):
+            return None
+        return bool(data.get("cuda"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def check_deps(py: Path) -> Dict[str, Any]:
+    """在目标 Python 中检查所有依赖是否可 import，并探测 torch/CUDA。"""
+    code = (
+        "import importlib.util, json, sys\n"
+        "mods = " + json.dumps([m for _, m in REQUIRED_PACKAGES]) + "\n"
+        "missing = []\n"
+        "for m in mods:\n"
+        "    try:\n"
+        "        if importlib.util.find_spec(m) is None: missing.append(m)\n"
+        "    except Exception: missing.append(m)\n"
+        "torch_installed = False\n"
+        "cuda = False\n"
+        "torch_version = ''\n"
+        "try:\n"
+        "    import torch\n"
+        "    torch_installed = True\n"
+        "    torch_version = str(getattr(torch, '__version__', ''))\n"
+        "    cuda = bool(torch.cuda.is_available())\n"
+        "except Exception: pass\n"
+        "print(json.dumps({'missing': missing, 'cuda': cuda, 'torch': torch_installed, 'torch_version': torch_version, 'python': sys.version.split()[0]}))\n"
+    )
+    try:
+        r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=180,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            return {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES], "cuda": False,
+                    "torch": False, "torch_version": "", "python": "", "error": r.stderr[-300:]}
+        data = json.loads(r.stdout.strip().splitlines()[-1])
+        data["ok"] = not data["missing"]
+        return data
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES], "cuda": False,
+                "torch": False, "torch_version": "", "python": "", "error": str(exc)[:200]}
+
+
+# --------------------------------------------------------------------------- 镜像测速（自动选最快）
+_MIRROR_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_TORCH_INDEX_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _http_get(url: str, timeout: float, limit: int = 0, method: str = "GET"):
+    """带 UA 的简单 GET（limit>0 时最多读取 limit 字节）；返回 (bytes, headers)。"""
+    req = urllib.request.Request(
+        url, method=method,
+        headers={"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION, "Accept": "*/*"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(limit) if limit > 0 else resp.read()
+        return data, resp.headers
+
+
+def _speed_probe(url: str, timeout: float, max_bytes: int) -> Tuple[float, "int"]:
+    """实测单个 URL 的下载速度（字节/秒）+ 读取字节数；失败返回 (0.0, 0)。"""
+    t0 = time.time()
+    try:
+        data, _headers = _http_get(url, timeout, limit=max_bytes)
+        got = len(data)
+        used = max(0.05, time.time() - t0)
+        if got <= 0:
+            return 0.0, 0
+        return got / used, got
+    except Exception:  # noqa: BLE001
+        return 0.0, 0
+
+
+def _pick_probe_link(text: str, simple: str) -> str:
+    """从索引页 HTML 里挑一个可测速的包文件链接（优先 .whl，其次 .tar.gz）。"""
+    hrefs = [h.split("#")[0].split("?")[0] for h in re.findall(r'href="([^"]+)"', text)]
+    whl = [h for h in hrefs if h.split("?")[0].lower().endswith(".whl")]
+    tar = [h for h in hrefs if h.split("?")[0].lower().endswith((".tar.gz", ".tgz", ".zip"))]
+    picked = (whl or tar or [None])[0]
+    if not picked:
+        return ""
+    if picked.startswith("//"):
+        return urllib.parse.urlparse(simple).scheme + ":" + picked
+    if picked.startswith("/"):
+        parsed = urllib.parse.urlparse(simple)
+        return parsed.scheme + "://" + parsed.netloc + picked
+    if not picked.startswith("http"):
+        return urllib.parse.urljoin(simple, picked)
+    return picked
+
+
+def _probe_index_speed(base: str, timeout: float, max_bytes: int) -> Tuple[float, int]:
+    """直接测「索引页 + 包文件」的综合速度，避免只测索引导致预估失真。"""
+    simple = base.rstrip("/") + "/"
+    try:
+        html, _ = _http_get(simple + SPEED_PROBE_PACKAGES[0] + "/", timeout, limit=max_bytes * 8)
+        if not html:
+            return 0.0, 0
+        link = _pick_probe_link(html.decode("utf-8", "replace"), simple)
+        if not link:
+            # 索引页没解析到包文件就无法测真实吞吐（如返回 HTML 错误页/跳转页），
+            # 不能拿索引页大小当成下载速度，否则会误选慢源。
+            return 0.0, 0
+        pkg_speed, got = _speed_probe(link, timeout, max_bytes)
+        if got <= 0:
+            return 0.0, 0
+        return pkg_speed, got
+    except Exception:  # noqa: BLE001
+        return 0.0, 0
+
+
+def _probe_one(base: str, timeout: float, max_bytes: int, tries: int = 3) -> Tuple[float, int]:
+    """同一镜像重试几次取最快值：镜像偶发慢响应/超时会低估真实速度。"""
+    best_speed, best_bytes = 0.0, 0
+    for i in range(max(1, tries)):
+        speed, got = _probe_index_speed(base, timeout, max_bytes)
+        if speed > best_speed:
+            best_speed, best_bytes = speed, got
+        if speed > 0:
+            break
+    return best_speed, best_bytes
+
+
+def speed_test_mirrors(candidates: Optional[List[Tuple[str, str]]] = None,
+                       timeout: float = 0, max_bytes: int = 0) -> List[Dict[str, Any]]:
+    """并行测速所有候选镜像，返回按速度降序排列的结果（带 6 小时进程内缓存）。"""
+    global _MIRROR_CACHE
+    now = time.time()
+    if candidates is None and _MIRROR_CACHE["data"] and now - float(_MIRROR_CACHE["at"]) < AUTO_MIRROR_CACHE_SECONDS:
+        return list(_MIRROR_CACHE["data"])
+    pool = candidates if candidates is not None else MIRROR_CANDIDATES
+    timeout = timeout or SPEED_TIMEOUT
+    max_bytes = max_bytes or SPEED_MAX_BYTES
+    results: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, max(1, len(pool)))) as ex:
+        futs = {ex.submit(_probe_one, url, timeout, max_bytes): (name, url) for name, url in pool}
+        for fut in concurrent.futures.as_completed(futs):
+            name, url = futs[fut]
+            try:
+                speed, got = fut.result()
+            except Exception:  # noqa: BLE001
+                speed, got = 0.0, 0
+            results.append({"name": name, "url": url, "speed": round(speed / 1024 / 1024, 2),
+                            "bytes": got})
+    results.sort(key=lambda x: (-x["speed"], x["name"]))
+    if candidates is None:
+        _MIRROR_CACHE = {"at": now, "data": list(results)}
+    return results
+
+
+def pick_mirror(prefer: str = "auto", log_result: bool = True) -> str:
+    """返回镜像名：prefer 为具体名时直接用，auto 时实测选最快（失败回退 pypi）。"""
+    if prefer and prefer != "auto":
+        return prefer if prefer in MIRRORS else "pypi"
+    try:
+        rows = speed_test_mirrors()
+    except Exception:  # noqa: BLE001
+        rows = []
+    if log_result:
+        detail = " · ".join(f"{r['name']}={r['speed']:.2f}MB/s" for r in rows[:5])
+        log("镜像测速完成：" + (detail or "全部失败，回退官方源"))
+    for r in rows:
+        if r["speed"] > 0 and r["name"] in MIRRORS:
+            return r["name"]
+    return "pypi"
+
+
+def pick_torch_index(kind: str, log_result: bool = True) -> str:
+    """为 PyTorch 轮子选最快索引（SJTU 镜像 vs 官方源），带 6 小时缓存。"""
+    key = "gpu" if kind == "gpu" else "cpu"
+    now = time.time()
+    cached = _TORCH_INDEX_CACHE.get(key)
+    if cached and now - float(cached.get("at", 0)) < AUTO_MIRROR_CACHE_SECONDS:
+        return str(cached.get("url"))
+    url = TORCH_INDEX[key][0]
+    try:
+        rows = []
+        for cand in TORCH_INDEX[key]:
+            speed, got = _probe_index_speed(cand, SPEED_TIMEOUT, SPEED_MAX_BYTES)
+            rows.append({"name": cand, "speed": speed, "bytes": got})
+        rows.sort(key=lambda x: (-x["speed"], x["name"]))
+        if rows and rows[0]["speed"] > 0:
+            url = rows[0]["name"]
+        if log_result:
+            log("PyTorch 索引测速：" + " · ".join(f"{r['name']}={r['speed'] / 1024 / 1024:.2f}MB/s" for r in rows)
+                + " → 选用 " + url)
+    except Exception:  # noqa: BLE001
+        pass
+    _TORCH_INDEX_CACHE[key] = {"at": now, "url": url}
+    return url
+
+
+# --------------------------------------------------------------------------- 下载（多线程分片 + 断点续传 + 单连接回退）
+def _parse_total_from_content_range(value: str) -> int:
+    m = re.match(r"bytes\s+\d+-\d+/(\d+)", value or "")
+    return int(m.group(1)) if m else 0
+
+
+def _probe_download(url: str, timeout: float = 25.0) -> Tuple[int, bool]:
+    """返回 (总字节数, 是否支持 Range)。"""
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(url, method=method,
+                                         headers={"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION,
+                                                  "Range": "bytes=0-0" if method == "GET" else "bytes=0-"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if method == "GET":
+                    total = _parse_total_from_content_range(resp.headers.get("Content-Range", ""))
+                    return total, (resp.status == 206 and total > 0)
+                length = int(resp.headers.get("Content-Length") or 0)
+                accept = (resp.headers.get("Accept-Ranges") or "").lower()
+                return length, (accept == "bytes" and length > 0)
+        except Exception:  # noqa: BLE001
+            continue
+    return 0, False
+
+
+def _download_single(url: str, target: Path, on_progress: Any) -> None:
+    """回退用单连接下载（支持基于已有 .part 的断点续传）。"""
+    req_headers = {"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION}
+    exist = target.stat().st_size if target.is_file() else 0
+    if exist > 0:
+        req_headers["Range"] = f"bytes={exist}-"
+    req = urllib.request.Request(url, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            total = 0
+            if resp.status == 206:
+                total = _parse_total_from_content_range(resp.headers.get("Content-Range", ""))
+                mode = "ab"
+            else:
+                exist = 0
+                total = int(resp.headers.get("Content-Length") or 0)
+                mode = "wb"
+            done = exist
+            t0 = time.time()
+            last_report = 0.0
+            with target.open(mode) as fh:
+                while True:
+                    _check_cancel()
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    now = time.time()
+                    if now - last_report >= 0.35:
+                        speed = done / max(0.1, now - t0) / 1024 / 1024
+                        size_txt = (f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB"
+                                    if total else f"已下载 {done / 1024 / 1024:.1f} MB")
+                        on_progress(size_txt, speed)
+                        last_report = now
+    except Exception:
+        raise
+
+
+def _download_part(url: str, part: Path, start: int, end: int, total: int,
+                    on_progress: Any, idx: int) -> None:
+    """下载单个分片 [start, end]；失败抛异常，上层回退单连接。"""
+    have = part.stat().st_size if part.is_file() else 0
+    expected = end - start + 1
+    if have >= expected:
+        on_progress(0, 0.0)
+        return
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION,
+                 "Range": f"bytes={start + have}-{end}"},
+    )
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        if resp.status != 206:
+            raise RuntimeError("服务器不支持分片下载")
+        mode = "ab" if have > 0 else "wb"
+        with part.open(mode) as fh:
+            while True:
+                _check_cancel()
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                on_progress(len(chunk), 0.0)
+    if part.stat().st_size < expected:
+        raise RuntimeError(f"分片 {idx} 不完整：{part.stat().st_size}/{expected}")
+
+
+def download_python(on_progress: Any) -> Path:
+    """在线下载便携 Python。优先多线程分片下载（支持断点续传），失败自动回退单连接。"""
+    key = (sys.platform, platform.machine())
+    asset = PY_ASSETS.get(key)
+    if not asset:
+        raise RuntimeError("暂不支持当前系统/架构：" + str(key) + "（" + platform.platform() + "）")
+    url = PY_BASE_URL + asset
+    BOOT_DIR.mkdir(parents=True, exist_ok=True)
+    target = BOOT_DIR / asset
+    if target.is_file() and target.stat().st_size > 0:
+        log("复用已下载的 Portable Python 包")
+        return target
+    tmp_dir = BOOT_DIR / ("dl-" + str(os.getpid()))
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True)
+    single_tmp = target.with_suffix(".part")
+    log("下载便携 Python：" + asset)
+
+    total, can_range = _probe_download(url)
+    # 单连接回退时若已有 .part，沿用断点
+    use_multi = bool(total and can_range and total >= DL_MIN_CHUNK * 2)
+    progress_lock = threading.Lock()
+    state = {"done": 0, "t0": time.time(), "last": 0.0}
+
+    def report(inc: int, _ignored: float = 0.0) -> None:
+        with progress_lock:
+            state["done"] += inc
+            now = time.time()
+            if now - state["last"] < 0.35 and state["done"] < total:
+                return
+            state["last"] = now
+            done = state["done"]
+            speed = done / max(0.1, now - state["t0"]) / 1024 / 1024
+            if total:
+                on_progress(done / total * 100.0,
+                            f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
+            else:
+                on_progress(0.0, f"已下载 {done / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
+
+    try:
+        if use_multi:
+            threads = max(2, min(DL_THREADS, total // DL_MIN_CHUNK or 2))
+            chunk = (total + threads - 1) // threads
+            jobs: List[Tuple[int, Path, int, int]] = []
+            for i in range(threads):
+                start = i * chunk
+                end = min(total - 1, start + chunk - 1)
+                if start > end:
+                    break
+                jobs.append((i, tmp_dir / f"part-{i:02d}", start, end))
+            log(f"启用多线程分片下载：{len(jobs)} 线程 · 每片约 {chunk / 1024 / 1024:.1f} MB")
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                    futs = []
+                    for i, part, start, end in jobs:
+                        futs.append(pool.submit(_download_part, url, part, start, end, total, report, i))
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+                # 校验大小并合并
+                got = sum(p.stat().st_size for _, p, _, _ in jobs)
+                if got != total:
+                    raise RuntimeError(f"分片合并前大小不一致：{got}/{total}")
+                with target.open("wb") as out:
+                    for _, part, _, _ in jobs:
+                        with part.open("rb") as fh:
+                            shutil.copyfileobj(fh, out, 1024 * 1024)
+                if target.stat().st_size != total:
+                    raise RuntimeError("合并后文件大小不一致")
+                log(f"多线程下载完成：{total / 1024 / 1024:.1f} MB")
+            except InstallCancelled:
+                target.unlink(missing_ok=True)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log("多线程下载失败，回退单连接重试：" + str(exc)[:160])
+                target.unlink(missing_ok=True)
+                # 清理分片并重置进度
+                for p in tmp_dir.glob("part-*"):
+                    p.unlink(missing_ok=True)
+                with progress_lock:
+                    state["done"] = 0
+                    state["t0"] = time.time()
+                _download_single(url, single_tmp, lambda detail, speed: on_progress(
+                    (single_tmp.stat().st_size / total * 100.0) if total else 0.0, detail))
+                os.replace(single_tmp, target)
+        else:
+            log("单连接下载（服务器不支持分片或大小未知）")
+            _download_single(url, single_tmp, lambda detail, speed: on_progress(
+                (single_tmp.stat().st_size / total * 100.0) if total else 0.0, detail))
+            os.replace(single_tmp, target)
+
+        if not target.is_file() or target.stat().st_size <= 0:
+            raise RuntimeError("下载结果为空")
+        log("Python 下载完成：" + str(round(target.stat().st_size / 1024 / 1024, 1)) + " MB")
+        return target
+    except Exception:
+        # 清理临时产物，保证零残留（单连接 .part 可保留用于重试断点，但统一清掉更干净）
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def extract_python(archive: Path) -> Path:
+    log("解压便携 Python 到 runtime/")
+    tmp_dir = ROOT / ("runtime-extract-" + str(os.getpid()))
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True)
+    global RUNTIME_CREATED_BY_INSTALL
+    try:
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf.getmembers():
+                _check_cancel()
+                parts = Path(member.name).parts
+                if not parts or ".." in parts:
+                    continue
+                tf.extract(member, tmp_dir)
+        _check_cancel()
+        inner = tmp_dir / "python"
+        if not inner.is_dir():
+            inner = tmp_dir
+        RUNTIME_CREATED_BY_INSTALL = not RUNTIME_DIR.exists()
+        if RUNTIME_DIR.exists():
+            shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
+        shutil.move(str(inner), str(RUNTIME_DIR))
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        py = runtime_python()
+        if py is None:
+            raise RuntimeError("解压后未找到 runtime/python 可执行文件")
+        log("便携 Python 就绪：" + str(py))
+        return py
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- pip 安装
+def _fmt_size(n: float) -> str:
+    n = float(n or 0)
+    if n >= 1024 * 1024 * 1024:
+        return f"{n / 1024 / 1024 / 1024:.2f} GB"
+    if n >= 1024 * 1024:
+        return f"{n / 1024 / 1024:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{int(n)} B"
+
+
+def _parse_size_text(text: str) -> float:
+    """把 '2454.8 MB' / '1.2 GB' / '61040' 解析成字节数。
+
+    pip 的下载提示使用十进制单位（1 MB = 1000×1000 字节），而 ``Progress <n> of <total>``
+    里给的是精确字节数；这里必须按十进制换算，否则「已知待下载总量」会比实际多 7%。
+    """
+    s = (text or "").strip().replace(",", "")
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMG]i?B|[KMG]B?|B)?", s, re.I)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "B").upper().replace("I", "")
+    mult = {"B": 1.0, "KB": 1000.0, "MB": 1000.0 ** 2, "GB": 1000.0 ** 3}.get(unit, 1.0)
+    return val * mult
+
+
+def pip_install(py: Path, args: List[str], step_start: float, step_end: float, label: str) -> None:
+    """安装一组 pip 依赖：优先「多线程分片下载 + 本地离线安装」，失败自动回退 pip 直连。
+
+    多线程路径：pip --dry-run --report 拿 URL 清单 → PKG_THREADS 分片并发下载 →
+    pip install --no-index --find-links <dir>；下载进度复用页面 #dlbox。
+    """
+    wheel_dir = BOOT_DIR / ("wheels-" + str(os.getpid()))
+    if not args:
+        return
+    try:
+        log(label + "（多线程下载）：" + " ".join(args[:6]) + (" ..." if len(args) > 6 else ""))
+        files = pkg_thread_download(py, args, step_start, min(step_end, step_start + (step_end - step_start) * 0.62),
+                                    label, wheel_dir=wheel_dir)
+        if files:
+            _pip_install_stream(py, ["--no-index", "--find-links", str(wheel_dir)] + args,
+                                step_start + (step_end - step_start) * 0.62, step_end, label + "（本地安装）")
+            return
+    except InstallCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log(label + " 多线程下载不可用，回退 pip 直连：" + str(exc)[:200])
+    finally:
+        # 本地 wheel 目录只服务本次安装，装完即清理，避免旧版本残留下次被复用
+        try:
+            shutil.rmtree(wheel_dir, ignore_errors=True)
+        except OSError:
+            pass
+    _pip_install_stream(py, args, step_start, step_end, label)
+
+
+def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: float, label: str) -> None:
+    """（回退路径）直接跑 pip install，解析 raw 进度条。
+
+    pip 在非 TTY 管道下默认不输出进度条；这里用 ``--progress-bar raw`` 让 pip 周期性输出
+    ``Progress <downloaded> of <total>``，再按当前文件估算整体进度。
+    """
+    cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--progress-bar", "raw",
+           "--disable-pip-version-check"] + args
+    log(label + "：" + " ".join(args[:6]) + (" ..." if len(args) > 6 else ""))
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+    )
+    ACTIVE_PROCS.append(proc)
+    t0 = time.time()
+    last = step_start
+    tail: List[str] = []
+    # 解析 pip raw 进度：当前文件已下载/总量 + 累计已下载体积
+    cur_file = ""          # 当前下载的包名
+    cur_total = 0.0        # 当前文件总字节
+    cur_done = 0.0         # 当前文件已下载字节
+    bytes_done_total = 0.0  # 本次 pip_install 累计已下载字节（跨文件）
+    bytes_total_seen = 0.0  # 已“看到”的总大小（估算用，只增不减）
+    file_bytes: Dict[str, float] = {}   # 每个文件记录最大已下载字节，避免 raw 进度回退重复累加
+    files_seen = 0
+    last_report = 0.0
+    last_step_log = t0
+    assert proc.stdout is not None
+
+    def _pct() -> float:
+        # 用 step 区间做平滑：下载/安装阶段占 70%，收尾占 30%
+        if bytes_total_seen > 0:
+            return min(0.92, bytes_done_total / max(1.0, bytes_total_seen))
+        return 0.0
+
+    try:
+        for raw in proc.stdout:
+            _check_cancel()
+            line = raw.rstrip("\r\n")
+            if not line.strip():
+                continue
+            tail.append(line[:300])
+            if len(tail) > 40:
+                del tail[:-40]
+
+            # 1) "Downloading xxx.whl (2454.8 MB)" / "Using cached ... (1.2 GB)"
+            m = re.search(r"(?:Downloading|Using cached)\s+(\S+)\s+\(([0-9.,]+\s*[KMGT]?i?B)\)", line, re.I)
+            if m:
+                raw_name, size_txt = m.group(1), m.group(2)
+                # URL 形式的下载地址（例如 PyTorch 官方索引）只保留文件名并解码 %2B
+                cur_file = urllib.parse.unquote(raw_name.split("?")[0].rstrip("/").split("/")[-1]) or raw_name
+                cur_total = _parse_size_text(size_txt)
+                if cur_file not in file_bytes:
+                    # 只统计真正的包文件（.whl / .tar.gz / .zip），忽略 PEP 658 的 *.whl.metadata
+                    # 探测文件（几十 KB），否则「已知待下载总量」会虚高、百分比失真。
+                    if not cur_file.endswith(".metadata") and cur_file.endswith((".whl", ".tar.gz", ".zip", ".tgz")):
+                        files_seen += 1
+                        bytes_total_seen += cur_total
+                    file_bytes[cur_file] = 0.0
+                cur_done = file_bytes.get(cur_file, 0.0)
+                log("  「" + label + "」下载 " + cur_file.split("/")[-1] + "（" + _fmt_size(cur_total) + "）")
+
+            # 2) "Progress 10240 of 61040"
+            pm = re.match(r"^\s*Progress\s+(\d+)\s+of\s+(\d+)", line)
+            if pm:
+                cur_done = float(pm.group(1))
+                if pm.group(2) and float(pm.group(2)) > 0:
+                    cur_total = float(pm.group(2))
+                if cur_file:
+                    prev = file_bytes.get(cur_file, 0.0)
+                    if cur_done > prev:
+                        bytes_done_total += (cur_done - prev)
+                        file_bytes[cur_file] = cur_done
+            elif re.match(r"^\s*[-|]\s*[0-9.]+/[0-9.]+\s*[KMG]?B", line):
+                # 非 raw 模式的 tqdm 进度条兜底解析
+                pass
+
+            if any(k in line for k in ("Collecting ", "Installing collected", "Successfully installed",
+                                       "ERROR:", "WARNING:", "Saved ", "Found existing installation")):
+                if "ERROR:" in line or "WARNING:" in line:
+                    log(line[:220])
+                elif line.strip().startswith("Installing collected"):
+                    log("正在安装已下载的包…")
+                elif line.strip().startswith("Successfully installed"):
+                    log("安装完成：" + line[len("Successfully installed"):].strip()[:200])
+                elif line.strip().startswith("Collecting "):
+                    log(line.strip()[:200])
+
+            # 3) 更新页面状态：按进度比例映射到 [step_start, step_end]
+            now = time.time()
+            if now - last_report >= 0.35:
+                last_report = now
+                frac = _pct()
+                pct = step_start + (step_end - step_start) * frac
+                if pct > last:
+                    last = pct
+                    if cur_total > 0 and cur_file:
+                        detail = (f"{cur_file.split('/')[-1]}：已下载 {_fmt_size(cur_done)} / 共 {_fmt_size(cur_total)}"
+                                  f"（{cur_done / cur_total * 100:.1f}%）")
+                    else:
+                        detail = f"已下载 {_fmt_size(bytes_done_total)}"
+                    dl = {
+                        "file": cur_file.split("/")[-1] if cur_file else "",
+                        "done": cur_done,
+                        "total": cur_total,
+                        "pct": round(cur_done / cur_total * 100, 1) if cur_total else 0,
+                        "done_total": bytes_done_total,
+                        "total_seen": bytes_total_seen,
+                        "files": files_seen,
+                    }
+                    set_state(percent=round(min(step_end - 0.5, last), 1), detail=detail, download=dl)
+                # 每 8 秒把明细写进日志，避免页面日志区看不到下载进展
+                if now - last_step_log >= 8.0 and cur_total > 0:
+                    last_step_log = now
+                    log("  " + label + "进度：" + _fmt_size(cur_done) + " / " + _fmt_size(cur_total) +
+                        f"（{cur_done / cur_total * 100:.1f}%）")
+        rc = proc.wait(timeout=10)
+        _check_cancel()
+        if rc != 0:
+            detail = " | ".join(tail[-4:])
+            log(label + " 输出末尾：" + detail[:400])
+            log(label + " 诊断：rc=" + str(rc) + " cmd=" + " ".join(cmd) + " cwd=" + os.getcwd())
+            raise RuntimeError(label + "失败（pip 退出码 " + str(rc) + "）：" + detail[:200])
+        # 阶段完成：把进度顶到当前 step 上限，并清掉下载明细避免页面残留上一包的 100%
+        set_state(percent=round(step_end - 0.5, 1), detail=label + " 完成", download=None)
+    finally:
+        if proc.poll() is None and CANCEL.is_set():
+            _kill_proc(proc)
+        try:
+            ACTIVE_PROCS.remove(proc)
+        except ValueError:
+            pass
+
+
+# --------------------------------------------------------------------------- 依赖多线程下载
+def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0) -> List[Dict[str, Any]]:
+    """用 pip --dry-run --report 只解析元数据，拿到「本次真正需要安装」的包与精确下载地址。
+
+    注意：不要加 `--ignore-installed`。那会把已安装的包（例如 numpy==1.26.4）
+    也当成待安装，从而在下一次安装时把版本顶掉。不加该参数时，pip 只解析缺失/待升级
+    的包，`install[].download_info.url` 里只包含真正需要下载的文件。
+    """
+    cmd = [str(py), "-m", "pip", "install", "--dry-run", "--quiet",
+           "--disable-pip-version-check", "--report", str(report)] + args
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+    )
+    ACTIVE_PROCS.append(proc)
+    tail: List[str] = []
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            _check_cancel()
+            line = raw.rstrip("\r\n")
+            if line.strip():
+                tail.append(line[:300])
+                if len(tail) > 20:
+                    del tail[:-20]
+        rc = proc.wait(timeout=timeout)
+        _check_cancel()
+        if rc != 0:
+            raise RuntimeError("解析依赖清单失败（pip 退出码 " + str(rc) + "）：" + " | ".join(tail[-3:])[:200])
+    finally:
+        if proc.poll() is None and CANCEL.is_set():
+            _kill_proc(proc)
+        try:
+            ACTIVE_PROCS.remove(proc)
+        except ValueError:
+            pass
+    data = json.loads(report.read_text(encoding="utf-8"))
+    out: List[Dict[str, Any]] = []
+    for item in data.get("install", []):
+        meta = item.get("metadata") or {}
+        di = item.get("download_info") or {}
+        url = str(di.get("url") or "")
+        archive = di.get("archive_info") or {}
+        hashes = archive.get("hashes") or {}
+        sha = str(hashes.get("sha256") or "").lower()
+        if not sha:
+            raw_hash = str(archive.get("hash") or "")
+            if raw_hash.startswith("sha256="):
+                sha = raw_hash[len("sha256="):].lower()
+        name = str(meta.get("name") or "package")
+        version = str(meta.get("version") or "")
+        filename = (urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+                    if url else f"{name}-{version}")
+        out.append({"name": name, "version": version, "url": url, "filename": filename, "sha256": sha})
+    return out
+
+
+def _pkg_download_one(item: Dict[str, Any], dest_dir: Path) -> Path:
+    """下载单个依赖包到 dest_dir（多线程分片；不支持分片时单连接）。"""
+    url = str(item.get("url") or "")
+    filename = str(item.get("filename") or "")
+    if not url or not filename:
+        raise RuntimeError("依赖清单缺少下载地址：" + str(item.get("name")))
+    target = dest_dir / filename
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    _check_cancel()
+    total, can_range = _probe_download(url, timeout=20.0)
+    part_tmp = target.with_name(target.name + ".part")
+    if total and can_range and total >= PKG_MIN_CHUNK * 2:
+        threads = max(2, min(PKG_THREADS, total // PKG_MIN_CHUNK or 2))
+        chunk = (total + threads - 1) // threads
+        jobs: List[Tuple[int, Path, int, int]] = []
+        for i in range(threads):
+            start = i * chunk
+            end = min(total - 1, start + chunk - 1)
+            if start > end:
+                break
+            jobs.append((i, dest_dir / f".{filename}.part{i:02d}", start, end))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futs = [pool.submit(_download_part, url, part, start, end, total, lambda *_a: None, i)
+                        for i, part, start, end in jobs]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+            got = sum(p.stat().st_size for _, p, _, _ in jobs)
+            if got != total:
+                raise RuntimeError("分片不完整")
+            with target.open("wb") as out:
+                for _, part, _, _ in jobs:
+                    with part.open("rb") as fh:
+                        shutil.copyfileobj(fh, out, 1024 * 1024)
+            if target.stat().st_size != total:
+                raise RuntimeError("合并后大小不一致")
+            return target
+        finally:
+            for _i, part, _s, _e in jobs:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    _download_single(url, part_tmp, lambda *_a: None)
+    os.replace(part_tmp, target)
+    return target
+
+
+def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: float,
+                        label: str, wheel_dir: Optional[Path] = None) -> List[Path]:
+    """多线程下载全部待安装依赖到本地目录，返回下载好的文件列表。
+
+    流程：pip --dry-run --report 取清单 → 并发分片下载 → 校验大小/哈希。
+    失败时抛异常，由上层回退到 pip 直连安装。
+    """
+    BOOT_DIR.mkdir(parents=True, exist_ok=True)
+    work = wheel_dir or (BOOT_DIR / "wheels")
+    work.mkdir(parents=True, exist_ok=True)
+    report = BOOT_DIR / ("report-" + str(os.getpid()) + ".json")
+    try:
+        items = _pkg_report(py, args, report)
+    finally:
+        try:
+            report.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not items:
+        return []
+    files: List[Path] = []
+    done_jobs = 0
+    lock = threading.Lock()
+    total_files = len(items)
+    log(label + "：共 " + str(total_files) + " 个包，使用多线程下载（每包 " + str(PKG_THREADS) +
+        " 线程，同时 " + str(PKG_PARALLEL_FILES) + " 个包）")
+    errors: List[str] = []
+
+    def _worker(item: Dict[str, Any]) -> None:
+        nonlocal done_jobs
+        try:
+            target = _pkg_download_one(item, work)
+            with lock:
+                files.append(target)
+                done_jobs += 1
+            if done_jobs % 5 == 0 or done_jobs == total_files:
+                frac = done_jobs / max(1, total_files)
+                pct = step_start + (step_end - step_start) * frac
+                set_state(percent=round(min(step_end - 0.5, pct), 1),
+                          detail=f"{label}：已下载 {done_jobs}/{total_files} 个包（{item['name']}）",
+                          download={"file": target.name, "done": done_jobs, "total": total_files,
+                                    "pct": round(frac * 100, 1), "files": total_files})
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(item.get("name")) + "：" + str(exc)[:160])
+            raise
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=PKG_PARALLEL_FILES) as pool:
+            futs = [pool.submit(_worker, it) for it in items]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+    except InstallCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("多线程下载依赖失败：" + (errors[0] if errors else str(exc))[:200]) from exc
+    set_state(percent=round(step_end - 0.5, 1), detail=label + " 下载完成（多线程）", download=None)
+    return files
+
+
+def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
+    """安装依赖：自动选最快镜像；默认只装 CPU 版 PyTorch（GPU 版由用户显式选择）。"""
+    mirror = pick_mirror(mirror)
+    index = MIRRORS.get(mirror, MIRRORS["pypi"])
+    common = ["-i", index]
+    set_state(mirror=mirror)
+
+    def _install_torch(kind: str) -> None:
+        label = "安装 GPU 版 PyTorch" if kind == "gpu" else "安装 CPU 版 PyTorch"
+        src = pick_torch_index(kind)
+        if kind == "gpu":
+            args = ["torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
+                    "--index-url", src, "--extra-index-url", index]
+        else:
+            args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "--index-url", src]
+        pip_install(py, args, 46.0, 74.0, label)
+
+    # CPU 优先：只有用户显式选 gpu 且检测到 GPU 才装 CUDA 版
+    want_gpu = bool(mode == "gpu" and gpu.get("available"))
+    installed_kind = "cpu"
+    if want_gpu:
+        log("计划安装 GPU 版 PyTorch（CUDA 12.1），检测到：" + str(gpu.get("name")))
+        try:
+            _install_torch("gpu")
+            installed_kind = "gpu"
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log("GPU 版 PyTorch 安装失败，改用 CPU 版兜底：" + str(exc)[:200])
+            _install_torch("cpu")
+            installed_kind = "cpu"
+    else:
+        log("计划安装 CPU 版 PyTorch（默认；可随时在 Web 设置中换装 GPU 版）")
+        _install_torch("cpu")
+    # PyG 扩展（torch-scatter/sparse/cluster）在 PyPI 只有源码包，隔离构建会因缺 torch 失败；
+    # 用与「实际装上的 torch 变体」匹配的 PyG 预编译 wheel 索引作为 find-links，让 pip 直接取现成轮子。
+    pyg_links = ["-f", PYG_WHEEL[installed_kind]]
+    pip_install(py, common + pyg_links + BASE_REQUIREMENTS, 74.0, 95.0, "安装模型与化学依赖")
+
+
+def _ensure_cuda_torch(py: Path, mode: str, gpu: Dict[str, Any], mirror: str) -> None:
+    """仅在用户显式选 GPU 时校验 CUDA 可用性；CPU 方案不触发任何补装。
+
+    CPU 方案下绝不重复下载 2.4GB 的 CUDA 版 torch（此前 81% 卡住的根因之一）。
+    """
+    if mode != "gpu" or not gpu.get("available"):
+        return
+    if _probe_cuda(py) is True:
+        return
+    log("CUDA 校验未通过，尝试重新安装 GPU 版 PyTorch（CUDA 12.1）…")
+    src = pick_torch_index("gpu")
+    pip_install(py, [
+        "torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
+        "--index-url", src, "--extra-index-url", MIRRORS.get(pick_mirror(mirror), MIRRORS["pypi"]),
+    ], 80.0, 95.0, "重装 GPU 版 PyTorch")
+    try:
+        if _probe_cuda(py) is True:
+            log("GPU 版 PyTorch 校验通过：CUDA 可用")
+            return
+        log("警告：GPU 版 PyTorch 已安装但 torch.cuda.is_available() 仍为 False（请检查 NVIDIA 驱动）")
+    except Exception as exc:  # noqa: BLE001
+        log("探测 CUDA 状态失败：" + str(exc)[:160])
+
+
+# --------------------------------------------------------------------------- 安装主流程
+def _rehearse_install() -> None:
+    """手动演练：完整走状态机与进度，但零下载、零写入真实 runtime/依赖。"""
+    stages = [
+        (8.0, "下载便携 Python", "已下载 2.8 MB / 35.0 MB · 28.0 MB/s（演练模拟）"),
+        (22.0, "下载便携 Python", "已下载 7.7 MB / 35.0 MB · 28.0 MB/s（演练模拟）"),
+        (35.0, "下载便携 Python", "已下载 35.0 MB / 35.0 MB · 28.0 MB/s（演练模拟）"),
+        (40.0, "解压运行环境", "解压到 runtime/（演练模拟）"),
+        (52.0, "安装 PyTorch", "Collecting torch==2.2.2+cu121（演练模拟）"),
+        (68.0, "安装依赖", "Downloading torch-2.2.2+cu121（演练模拟）"),
+        (84.0, "安装依赖", "Installing collected packages（演练模拟）"),
+        (96.0, "校验安装结果", "导入核心模块（演练模拟）"),
+    ]
+    for pct, step, detail in stages:
+        _check_cancel()
+        set_state(percent=pct, step=step, detail=detail)
+        log(f"[演练] {step} {pct:.0f}% · {detail}")
+        time.sleep(1.1)
+    _check_cancel()
+    log("[演练] 安装完成并校验通过；未修改真实 runtime 与依赖，可直接进入管理后台测试。")
+    set_state(percent=100.0, step="演练完成", detail="未修改真实环境，可点击「完成」关闭页面",
+              status="done", done=True, can_cancel=False)
+
+
+def do_install(mode: str = "auto", mirror: str = "auto", force: bool = False,
+               models_dir: str = "") -> None:
+    """安装主流程。
+
+    **默认 CPU 优先**：mode=auto 时一律装 CPU 版 torch（装完即可直接运行）；
+    只有用户显式选 mode=gpu 且本机具备可用 GPU 时才装 CUDA 版。
+    """
+    try:
+        _check_cancel()
+        gpu = detect_gpu()
+        effective = "gpu" if (mode == "gpu" and gpu.get("can_gpu", gpu.get("available"))) else "cpu"
+        set_state(status="installing", mode=mode, effective_mode=effective, mirror=mirror,
+                  gpu=gpu, error="", done=False, confirmed=True, can_cancel=True, cancelled=False, download=None,
+                  models_dir=models_dir or STATE.get("models_dir", ""))
+        log("GPU 检测：" + json.dumps(gpu, ensure_ascii=False))
+        log("安装方案：" + effective.upper() + " · 镜像：" + str(mirror))
+        if REHEARSE:
+            _rehearse_install()
+            return
+
+        py = runtime_python()
+        deps = check_deps(py) if py else {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES],
+                                          "torch": False, "cuda": False}
+        want_cuda = effective == "gpu"
+        need_torch_fix = bool(deps.get("ok") and want_cuda and not deps.get("cuda"))
+        ready = bool(py and deps.get("ok") and not need_torch_fix and not force)
+
+        _check_cancel()
+        if ready:
+            log("环境已就绪，无需安装：" + str(deps.get("python")) +
+                (" · CUDA 可用" if deps.get("cuda") else " · CPU 模式"))
+            clear_confirmed()
+            set_state(percent=100.0, step="环境已就绪", detail="正在启动管理界面…", status="done",
+                      runtime_python=str(py), missing=[], done=True, can_cancel=False)
+            return
+
+        if py is None:
+            def on_dl_percent(pct: float, detail: str) -> None:
+                # 下载阶段占总进度 2%~36%
+                set_state(percent=round(2.0 + pct * 0.34, 1), step="下载便携 Python", detail=detail)
+
+            archive = download_python(on_dl_percent)
+            set_state(percent=37.0, step="解压运行环境", detail="")
+            py = extract_python(archive)
+        else:
+            log("已存在便携 Python，跳过下载：" + str(py))
+
+        _check_cancel()
+        set_state(percent=45.0, step="安装依赖", detail="正在测速并选择最快镜像", runtime_python=str(py))
+        install_deps(py, effective, mirror, gpu)
+
+        _check_cancel()
+        set_state(percent=96.0, step="校验安装结果", detail="导入核心模块并检查 CUDA", download=None)
+        _ensure_cuda_torch(py, effective, gpu, mirror)
+        final = check_deps(py)
+        if not final.get("ok"):
+            raise RuntimeError("依赖校验未通过，缺失模块：" + ", ".join(final.get("missing") or []))
+        if want_cuda and not final.get("cuda"):
+            log("提示：GPU 已检测到，但 torch.cuda.is_available() 为 False；将按 CPU 模式运行可在设置中调整。")
+        log("安装完成并校验通过：" + str(final.get("python")) +
+            " · torch=" + str(final.get("torch_version") or "?") +
+            " · CUDA=" + str(final.get("cuda")))
+        clear_confirmed()
+        set_state(percent=100.0, step="安装完成", detail="即将打开管理界面", status="done",
+                  runtime_python=str(py), missing=[], done=True, can_cancel=False, download=None,
+                  effective_mode=("gpu" if (want_cuda and final.get("cuda")) else "cpu"))
+    except InstallCancelled:
+        request_cancel()
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:500] or type(exc).__name__
+        log("安装失败：" + msg)
+        log(traceback.format_exc(limit=6))
+        try:
+            BOOT_DIR.mkdir(parents=True, exist_ok=True)
+            PY_ERR_FILE.write_text(msg + "\n" + traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        set_state(status="error", error=msg, step="安装失败", detail=msg, can_cancel=False)
+
+
+# --------------------------------------------------------------------------- GPU 版按需安装 / 卸载
+def torch_status(py: Optional[Path] = None) -> Dict[str, Any]:
+    """读取当前 torch 变体：cpu / gpu / none。"""
+    py = py or runtime_python()
+    if py is None:
+        return {"installed": False, "variant": "none", "version": "", "cuda": False}
+    code = (
+        "import json, importlib.util\n"
+        "torch_installed = importlib.util.find_spec('torch') is not None\n"
+        "version, cuda = '', False\n"
+        "if torch_installed:\n"
+        "    try:\n"
+        "        import torch\n"
+        "        version = str(getattr(torch, '__version__', ''))\n"
+        "        cuda = bool(torch.cuda.is_available())\n"
+        "    except Exception: pass\n"
+        "variant = ('gpu' if ('cu' in version or cuda) else ('cpu' if torch_installed else 'none'))\n"
+        "print(json.dumps({'installed': torch_installed, 'variant': variant, 'version': version, 'cuda': cuda}))\n"
+    )
+    try:
+        r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=180,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            return {"installed": False, "variant": "none", "version": "", "cuda": False}
+        return json.loads((r.stdout or "").strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return {"installed": False, "variant": "none", "version": "", "cuda": False}
+
+
+def switch_torch(variant: str) -> int:
+    """按需切换 torch 变体：gpu=安装 CUDA 版；cpu=卸载 GPU 版并装回 CPU 版。
+
+    CPU → GPU 只是可选加速；GPU → CPU 用于「撤掉已安装的 GPU 版」。
+    PyG 扩展（torch-scatter/sparse/cluster）是按 torch 变体分别编译的（pt22cpu / pt22cu121），
+    因此切换时必须先卸载再按目标变体重装，否则会加载到不匹配的二进制。
+    返回 0 表示成功。
+    """
+    py = runtime_python()
+    if py is None:
+        log("切换 torch 变体失败：尚未安装便携 Python，请先完成首次环境安装")
+        return 1
+    variant = "gpu" if variant == "gpu" else "cpu"
+    log("切换 PyTorch 变体 → " + variant.upper())
+    pyg_names = ["torch-scatter", "torch-sparse", "torch-cluster"]
+    try:
+        if variant == "gpu":
+            gpu = detect_gpu()
+            if not gpu.get("can_gpu", gpu.get("available")):
+                raise RuntimeError("本机未检测到可用 NVIDIA GPU（或驱动 CUDA < 12.1），无法安装 GPU 版")
+            _pip_run(py, ["uninstall", "-y"] + ["torch", "torchvision"] + pyg_names,
+                     8.0, 20.0, "卸载 CPU 版 PyTorch 与 PyG 扩展")
+            src = pick_torch_index("gpu")
+            pip_install(py, ["torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
+                             "--index-url", src, "--extra-index-url", pick_mirror_index()],
+                        20.0, 72.0, "安装 GPU 版 PyTorch")
+            pip_install(py, [p for p in pyg_names] + ["-f", PYG_WHEEL["gpu"]],
+                        72.0, 90.0, "安装 GPU 版 PyG 扩展")
+            st = torch_status(py)
+            log("GPU 版安装完成：" + json.dumps(st, ensure_ascii=False))
+            return 0 if st.get("variant") == "gpu" else 2
+        # 回退 CPU：先卸载 CUDA 版与对应扩展，再装 CPU 版
+        _pip_run(py, ["uninstall", "-y"] + ["torch", "torchvision"] + pyg_names,
+                 8.0, 20.0, "卸载 GPU 版 PyTorch 与 PyG 扩展")
+        src = pick_torch_index("cpu")
+        pip_install(py, ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "--index-url", src],
+                    20.0, 72.0, "安装 CPU 版 PyTorch")
+        pip_install(py, [p for p in pyg_names] + ["-f", PYG_WHEEL["cpu"]],
+                    72.0, 90.0, "安装 CPU 版 PyG 扩展")
+        st = torch_status(py)
+        log("已回到 CPU 版：" + json.dumps(st, ensure_ascii=False))
+        return 0 if st.get("variant") == "cpu" else 2
+    except InstallCancelled:
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        log("切换 torch 变体失败：" + str(exc)[:300])
+        return 1
+
+
+def pick_mirror_index() -> str:
+    return MIRRORS.get(pick_mirror("auto", log_result=False), MIRRORS["pypi"])
+
+
+def _pip_run(py: Path, sub_args: List[str], step_start: float, step_end: float, label: str) -> None:
+    """执行 pip 子命令（uninstall 等非安装操作），带日志透传。"""
+    cmd = [str(py), "-m", "pip"] + sub_args + ["--disable-pip-version-check"]
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", bufsize=1, env=env)
+    ACTIVE_PROCS.append(proc)
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            _check_cancel()
+            line = raw.rstrip("\r\n")
+            if line.strip():
+                log("  " + line[:220])
+        rc = proc.wait(timeout=600)
+        if rc != 0:
+            raise RuntimeError(label + "失败（pip 退出码 " + str(rc) + "）")
+        set_state(percent=round(step_end - 0.5, 1), detail=label + " 完成", download=None)
+    finally:
+        try:
+            ACTIVE_PROCS.remove(proc)
+        except ValueError:
+            pass
+
+
+# --------------------------------------------------------------------------- Web 进度界面
+PAGE_FILE = Path(__file__).resolve().parent / "install-page.html"
+PAGE_HTML = PAGE_FILE.read_text(encoding="utf-8") if PAGE_FILE.is_file() else "<html><body>安装页面缺失：" + str(PAGE_FILE) + "</body></html>"
+
+
+class Handler(BaseHTTPRequestHandler):
+    last_query: Dict[str, str] = {}
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            Handler.last_query = {
+                k: (v[0] if v else "")
+                for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()
+            }
+            injected = "<script>window.RS_BOOT_QUERY=" + json.dumps(
+                Handler.last_query, ensure_ascii=False
+            ).replace("</", "<\\/") + ";</script>"
+            page = PAGE_HTML.replace("</head>", injected + "</head>", 1)
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/pick-result":
+            self._send(200, json.dumps({"pending": True}).encode("utf-8"), "application/json")
+        elif path == "/api/status":
+            with _LOCK:
+                data = dict(STATE)
+                data["logs"] = list(STATE["logs"])
+                torch_cached = STATE.get("torch") or {}
+            data["torch"] = torch_cached
+            data["port"] = gateway_port()
+            data["query"] = Handler.last_query
+            self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json")
+        else:
+            msg = ("<html><body style='font:15px/1.7 sans-serif;padding:40px'>"
+                   "<h2>RetroSyn 环境尚未安装完成</h2><p>请先 <a href='/'>打开安装进度页</a> 等待依赖安装完毕，"
+                   "管理界面将在安装后自动打开。</p></body></html>").encode("utf-8")
+            self._send(503, msg, "text/html; charset=utf-8")
+
+    def do_POST(self) -> None:
+        global _INSTALL_STARTED
+        path = self.path.split("?", 1)[0]
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            body = {}
+        if path == "/api/pick-folder":
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from app.services import folder_picker
+
+            out = folder_picker.pick_folder(
+                initial=str(body.get("initial") or ""),
+                title=str(body.get("title") or "选择模型权重目录"),
+            )
+            self._send(200, json.dumps({"ok": True, **out}, ensure_ascii=False).encode("utf-8"), "application/json")
+            return
+        if path == "/api/cancel":
+            self._send(200, json.dumps(request_cancel(), ensure_ascii=False).encode("utf-8"), "application/json")
+            return
+        if path == "/api/cleanup":
+            removed = cleanup_residuals(remove_incomplete_runtime=True)
+            clear_confirmed()
+            log("已清理残留文件：" + (", ".join(removed) or "无"))
+            self._send(200, json.dumps({"ok": True, "removed": removed}, ensure_ascii=False).encode("utf-8"), "application/json")
+            return
+        if path != "/api/start":
+            self._send(404, b"not found")
+            return
+        if _INSTALL_STARTED and STATE.get("status") in ("installing", "verifying"):
+            self._send(409, b'{"ok":false,"error":"installation already in progress"}', "application/json")
+            return
+        mode = str(body.get("mode") or "auto")
+        mirror = str(body.get("mirror") or "auto")
+        force = bool(body.get("force"))
+        models_dir = str(body.get("models_dir") or "").strip()
+        try:
+            save_models_dir(models_dir)
+        except ValueError as exc:
+            self._send(400, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json")
+            return
+        CANCEL.clear()
+        _INSTALL_STARTED = True
+        set_confirmed(mode, mirror, models_dir)
+        set_state(status="installing", percent=1.0, step="正在启动安装", detail="",
+                  error="", confirmed=True, cancelled=False, can_cancel=True,
+                  mode=mode, mirror=mirror)
+        log("用户已点击「确定安装」，开始安装（模式=" + mode + "，镜像=" + mirror +
+            ("，模型目录=" + models_dir if models_dir else "") + "）")
+        threading.Thread(target=do_install, args=(mode, mirror, force, models_dir), daemon=True).start()
+        self._send(200, b'{"ok": true}', "application/json")
+
+
+def _wait_and_open(port: int, path: str = "/", timeout: float = 45.0) -> int:
+    """等待本机端口就绪后打开浏览器，避免打开过早显示「无法访问」。"""
+    import socket
+    import webbrowser
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        return 1
+    try:
+        webbrowser.open("http://127.0.0.1:" + str(port) + path)
+        return 0
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def _make_server(port: int) -> ThreadingHTTPServer:
+    """绑定 127.0.0.1:port；Windows 上缩小 SO_REUSEADDR 冲突面，失败重试数次。"""
+    last_err: Optional[Exception] = None
+    for _ in range(25):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            srv.allow_reuse_address = True
+            return srv
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.2)
+    assert last_err is not None
+    raise last_err
+
+
+def serve(open_browser: bool = True) -> None:
+    port = gateway_port()
+    try:
+        server = _make_server(port)
+    except OSError as exc:
+        print("[RetroSyn] 端口 " + str(port) + " 已被占用：" + str(exc), flush=True)
+        if runtime_python() and check_deps(runtime_python()).get("ok"):
+            raise SystemExit(42)
+        raise
+    log("安装进度页已打开：http://127.0.0.1:" + str(port))
+    # Windows 双击 start.bat 时自动打开安装确认页；Linux 无桌面只打印 URL
+    if sys.platform == "win32" and not REHEARSE and open_browser:
+        threading.Thread(target=_wait_and_open, args=(port, "/"), daemon=True).start()
+
+    def _watch_done() -> None:
+        """安装完成后先让页面看到 done 状态，再关闭安装器释放端口。
+
+        不在这里假定 /admin 已就绪：前端会拨打 /admin/api/whoami，
+        只有正式管理后台（由 start.bat/start.sh 随后启动）真正起来后才跳转。
+        """
+        while True:
+            time.sleep(0.5)
+            if STATE.get("status") == "done" and not REHEARSE:
+                time.sleep(1.6)
+                log("安装器退出，正在启动管理界面…")
+                # 强制结束整个进程：ThreadingHTTPServer 的 handler 线程可能仍在阻塞 poll，
+                # 延迟退出会拖慢 start.bat 拉起正式管理界面。
+                os._exit(42)
+
+    threading.Thread(target=_watch_done, daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.3)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def _write_error_file(text: str) -> None:
+    try:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        PY_ERR_FILE.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def main() -> int:
+    global BOOT_DIR, LOG_FILE, CONFIRM_FILE, REHEARSE, REHEARSE_PORT, _INSTALL_STARTED
+    ap = argparse.ArgumentParser(description="RetroSyn 在线环境安装器")
+    ap.add_argument("--check", action="store_true", help="仅检查环境，不启动 Web 服务")
+    ap.add_argument("--force", action="store_true", help="强制重新校验/补装依赖（跳过确认）")
+    ap.add_argument("--confirmed", action="store_true", help="已在前一步确认，直接进入安装")
+    ap.add_argument("--no-open", action="store_true", help="不要自动打开浏览器（由 bootstrap.ps1 交接时使用）")
+    ap.add_argument("--rehearse", action="store_true", help="手动演练模式：模拟安装/终止/清理，不修改真实环境")
+    ap.add_argument("--port", type=int, default=18081, help="演练模式使用的端口（默认 18081）")
+    ap.add_argument("--switch-torch", choices=["cpu", "gpu"], help="按需切换 PyTorch 变体后退出（gpu=装 CUDA 版；cpu=卸载 GPU 版回到 CPU）")
+    args = ap.parse_args()
+    if args.switch_torch:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        return switch_torch(args.switch_torch)
+    REHEARSE = args.rehearse
+    REHEARSE_PORT = args.port
+    if REHEARSE:
+        BOOT_DIR = DATA_DIR / "bootstrap-rehearse"
+        LOG_FILE = BOOT_DIR / "install.log"
+        CONFIRM_FILE = BOOT_DIR / "confirmed"
+    BOOT_DIR.mkdir(parents=True, exist_ok=True)
+    # 启动即写自有日志，避免 bootstrap.py 静默退出时无从排查。
+    try:
+        with PY_LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write("\n==== " + time.strftime("%Y-%m-%d %H:%M:%S") +
+                     " bootstrap.py 启动 args=" + json.dumps(sys.argv[1:], ensure_ascii=False) +
+                     " cwd=" + os.getcwd() + " py=" + sys.executable + "\n")
+    except OSError:
+        pass
+    # 启动时清理上次中断留下的临时下载/解压文件，保证零残留（但保留 confirmed）
+    stale = cleanup_residuals(remove_incomplete_runtime=False)
+    if stale:
+        log("已清理上次中断残留：" + ", ".join(stale))
+    if not args.check:
+        log("bootstrap.py 运行中：python=" + str(sys.version.split()[0]) + " · 可执行文件=" + sys.executable)
+    gpu = detect_gpu()
+    py = runtime_python()
+    deps = {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES]} if REHEARSE else (
+        check_deps(py) if py else {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES]})
+    preview = gpu.get("recommended", "cpu")
+    need_torch_fix = bool(deps.get("ok") and preview == "gpu" and gpu.get("available") and not deps.get("cuda"))
+    ready = (not REHEARSE) and bool(py and deps.get("ok") and not need_torch_fix and not args.force)
+    plan = build_plan(py, deps, gpu, "auto", "auto", args.force)
+    models_dir = ""
+    if not REHEARSE:
+        try:
+            db = DATA_DIR / "infer.sqlite3"
+            if db.is_file():
+                con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True, timeout=1.0)
+                try:
+                    models_dir = _kv_setting(con, "MODELS_DIR")
+                finally:
+                    con.close()
+        except Exception:  # noqa: BLE001
+            pass
+    set_state(gpu=gpu, runtime_python=str(py or ""), missing=deps.get("missing") or [],
+              plan=plan, os=platform.platform(), effective_mode=plan["effective_mode"],
+              models_dir=models_dir, rehearse=REHEARSE)
+    log("检查环境：Python=" + str(deps.get("python") or "未安装") + " 依赖齐全=" + str(deps.get("ok")) +
+        " GPU=" + gpu.get("recommended", "cpu") + " 就绪=" + str(ready) + (" 演练模式" if REHEARSE else ""))
+    if args.check:
+        print(json.dumps({"python": py and str(py), "deps": deps, "gpu": gpu, "ready": ready}, ensure_ascii=False, indent=2))
+        return 0 if ready else 1
+
+    if ready:
+        set_state(status="done", percent=100.0, step="环境已就绪", detail="正在启动管理界面…",
+                  confirmed=True, done=True, can_cancel=False)
+    else:
+        conf = None if (args.force or REHEARSE) else load_confirmed()
+        if args.confirmed or conf:
+            _INSTALL_STARTED = True
+            mode = str((conf or {}).get("mode") or "auto")
+            mirror = str((conf or {}).get("mirror") or "auto")
+            models_dir = str((conf or {}).get("models_dir") or "") or models_dir
+            save_models_dir(models_dir)
+            set_confirmed(mode, mirror, models_dir)
+            set_state(status="installing", percent=1.0, step="已确认，正在启动安装", detail="",
+                      confirmed=True, can_cancel=True, models_dir=models_dir or STATE.get("models_dir", ""))
+            log("检测到已确认标记，继续安装（模式=" + mode + "，镜像=" + mirror +
+                ("，模型目录=" + models_dir if models_dir else "") + "）")
+            threading.Thread(target=do_install, args=(mode, mirror, args.force, models_dir), daemon=True).start()
+        else:
+            set_state(status="confirm", percent=0.0, step="等待确认安装",
+                      detail="检查完成，点击「确定安装」后才会开始下载与安装", confirmed=False, can_cancel=False)
+            log("等待用户在 Web 页面点击「确定安装」")
+    serve(open_browser=not args.no_open)
+    # 仅当环境真正就绪（启动时 ready，或本次安装成功 done）才返回 42 交给启动器拉起管理界面；
+    # 用户终止/安装失败时返回非 0，避免 start.bat 无限重进安装页。
+    env_ready = bool(ready) or (STATE.get("status") == "done" and not REHEARSE)
+    if REHEARSE:
+        return 0
+    return 42 if env_ready else 1
+
+
+def _run() -> int:
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except BaseException:  # noqa: BLE001
+        tb = traceback.format_exc()
+        _write_error_file(tb)
+        try:
+            BOOT_DIR.mkdir(parents=True, exist_ok=True)
+            with PY_LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write("启动失败：\n" + tb)
+        except OSError:
+            pass
+        print("[RetroSyn] 安装器启动失败：" + tb, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run())

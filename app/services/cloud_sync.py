@@ -1,18 +1,23 @@
 """本地模型节点 ↔ RetroSyn 云端账号绑定与共享数据同步。
 
 设计要点：
-- 登录走服务端 OAuth 2.1 设备授权（RFC 8628，client_id=retrosyn）：
-  本地节点展示 user_code，用户在服务器网页登录并确认授权，节点轮询拿到短期
-  access_token + refresh_token；**不做任何会话换签**，也不碰管理后台会话。
-- 令牌与云端快照只保存在本机 SQLite `kv`（与 provider_token / 管理密码同级），
+- 登录复用通用 OAuth 2.1 登录界面（oauth-web/oauth21，本地同源 iframe），
+  登录成功后由页面 postMessage 下发凭据：
+  · JWT 模式：access_token + refresh_token → 直接 Bearer 调用云端业务接口；
+  · Session 模式（生产默认）：session_token → 本地网关按框架正规链路调用
+    `/api/auth/v1/bind-session` 换取 sid/sid_r/device_id Cookie，之后以 Cookie
+    调用云端业务接口。两种模式都**不做会话换签**，也不碰管理后台会话。
+- 凭据与云端快照只保存在本机 SQLite `kv`（与 provider_token / 管理密码同级），
   不写入浏览器，不打印日志；仅允许 http/https 服务器地址。
 - 登录后自动同步：用户资料、积分账户、算力贡献总览；开启共享算力时自动签发
   并绑定归属该账号的节点令牌（nsk_…），使贡献与积分可被服务端真实记账。
-- 未登录时：所有本地 /v1 推理照常可用，但不向云端上报贡献、不产生积分记录。
+- 未登录时：本地 /v1 推理照常可用；允许只上报「有这样一个节点存在」（匿名存在计数），
+  也允许匿名提供算力（自动申请匿名节点令牌），但绝不产生用户归属、积分或具体用户记录。
 """
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -25,7 +30,6 @@ from app.services import endpoint_discovery, event_log, runtime_config, store
 DEFAULT_SERVER = "http://103.236.82.211:5005"
 CLIENT_ID = "retrosyn"
 SYNC_INTERVAL_S = 60.0
-DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 _K = {
     "server": "cloud:server",
@@ -33,38 +37,60 @@ _K = {
     "access": "cloud:access_token",
     "refresh": "cloud:refresh_token",
     "expires": "cloud:expires_at",
+    "cookie": "cloud:session_cookie",
+    "device_id": "cloud:device_id",
+    "ua": "cloud:user_agent",
     "user": "cloud:user",
     "sync": "cloud:sync",
     "error": "cloud:last_error",
     "auto": "cloud:auto_sync",
     "node_id": "cloud:node_public_id",
     "node_token": "cloud:node_token",
+    "provider_follow": "cloud:provider_server_follow",
+    "anon_token": "cloud:anonymous_node_token",
+    "device_owner": "cloud:device_owner",
+    "my_devices": "cloud:my_devices",
 }
 
+_log = logging.getLogger(__name__)
 _lock = threading.RLock()
-_pending_devices: Dict[str, Dict[str, Any]] = {}
 _started = False
 
 
 def _kv(key: str, default: Any = None) -> Any:
     try:
         return store.kv_get(_K[key], default)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("读取云端配置失败 %s: %s", key, exc)
         return default
 
 
 def _set(key: str, value: Any) -> None:
     try:
         store.kv_set(_K[key], value)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("写入云端配置失败 %s: %s", key, exc)
 
 
 def _del(key: str) -> None:
     try:
         store.kv_delete(_K[key])
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("删除云端配置失败 %s: %s", key, exc)
+
+
+def _sync_provider_server(base: str) -> None:
+    """跟随云端地址时，让出站代理的后台地址与云端地址保持单一来源。"""
+    if not _kv("provider_follow", True):
+        return
+    try:
+        if str(runtime_config.get("provider_server") or "").rstrip("/") != base:
+            runtime_config.set("provider_server", base)
+            from app.services import provider_agent
+
+            provider_agent.agent.reload()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("同步共享算力后台地址失败: %s", exc)
 
 
 def normalize_server(url: str) -> str:
@@ -99,23 +125,23 @@ def discover_endpoint(force: bool = False) -> Dict[str, Any]:
         return res
     old_base = server()
     if new_base != old_base:
+        if runtime_config.get("provider_enabled"):
+            try:
+                disable_node_sharing(base=old_base)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("切换服务器时关闭旧节点共享失败: %s", exc)
         _clear_session("云端服务器地址已自动更新，请重新登录")
         _set("server", new_base)
-        cfg = runtime_config.all_values()
-        if (cfg.get("provider_server") or "").rstrip("/") == old_base:
-            managed = str(_kv("node_token") or "")
-            if managed and str(cfg.get("provider_token") or "") == managed:
-                runtime_config.set("provider_token", "")
-                _del("node_token")
-                _del("node_id")
-            runtime_config.set("provider_server", new_base)
-            from app.services import provider_agent
-
-            provider_agent.agent.reload()
+        _sync_provider_server(new_base)
         event_log.log_event("info", "cloud", f"云端服务器地址已自动更新：{old_base} → {new_base}")
     elif not _kv("server"):
         _set("server", new_base)
+        _sync_provider_server(new_base)
     return res
+
+
+def _has_credential() -> bool:
+    return bool(_kv("access") or _kv("cookie"))
 
 
 def _request(
@@ -126,16 +152,37 @@ def _request(
     token: str = "",
     base: str = "",
     timeout: float = 10.0,
+    cookie: str = "",
+    device_id: str = "",
+    origin: str = "",
+    ua: str = "",
+    headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    url = (base or server()) + path
-    headers: Dict[str, str] = {"Accept": "application/json"}
+    url = normalize_server(base or server()) + path
+    req_headers: Dict[str, str] = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    try:
+        from app.services import diagnostics
+        req_headers.setdefault("X-RetroSyn-Device-Code", diagnostics.device_code())
+    except Exception:  # noqa: BLE001
+        pass
     data = None
     if method.upper() != "GET":
         data = json.dumps(payload or {}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        req_headers["Content-Type"] = "application/json"
     if token:
-        headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        req_headers["Authorization"] = "Bearer " + token
+    if cookie:
+        req_headers["Cookie"] = cookie
+    if device_id:
+        req_headers["x-device-id"] = device_id
+    if origin:
+        req_headers["Origin"] = origin
+        req_headers["Referer"] = origin + "/auth/"
+    if ua:
+        req_headers["User-Agent"] = ua
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -191,19 +238,104 @@ def _save_tokens(data: Dict[str, Any], base: str) -> None:
     _set("error", "")
 
 
+def _bind_session(session_token: str, base: str, ua: str = "", device_id: str = "") -> Dict[str, Any]:
+    """Prod Session 模式：用 oauth21 下发的临时 session_token 换正式会话 Cookie。
+
+    与父应用（retroweb / firewall / scaffold）完全一致：调用框架
+    `/api/auth/v1/bind-session`，由 origin-guard 的同源规则放行（本请求由本地
+    网关以云端自身 Origin 发出），拿到 sid/sid_r/device_id Cookie 后保存在本机。
+    """
+    token = str(session_token or "").strip()
+    if not token:
+        raise RuntimeError("登录响应缺少 session_token")
+    url = base + "/api/auth/v1/bind-session"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": base,
+        "Referer": base + "/auth/",
+    }
+    if ua:
+        headers["User-Agent"] = ua
+    if device_id:
+        headers["x-device-id"] = device_id
+    try:
+        from app.services import diagnostics
+        headers.update(diagnostics.device_headers())
+    except Exception:  # noqa: BLE001
+        pass
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"session_token": token}).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
+            status_code = resp.status
+            raw = resp.read().decode("utf-8", errors="replace")
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw else {}
+        except Exception:  # noqa: BLE001
+            body = {}
+        raise RuntimeError(_msg(body) or f"绑定云端会话失败 HTTP {exc.code}") from exc
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"无法连接云端服务器：{reason}") from exc
+    try:
+        body = json.loads(raw) if raw else {}
+    except Exception:  # noqa: BLE001
+        body = {}
+    if status_code != 200 or body.get("code") not in (None, 0, 200):
+        raise RuntimeError(_msg(body) or f"绑定云端会话失败 HTTP {status_code}")
+    pairs: Dict[str, str] = {}
+    for line in set_cookies:
+        first = str(line).split(";", 1)[0].strip()
+        if "=" in first:
+            k, v = first.split("=", 1)
+            k = k.strip()
+            if k in ("sid", "sid_r", "device_id") or k.startswith("sid_"):
+                pairs[k] = v.strip()
+    cookie = "; ".join(f"{k}={v}" for k, v in pairs.items())
+    if not any(k == "sid" or k.startswith("sid_") for k in pairs):
+        raise RuntimeError("云端未下发会话 Cookie，请确认服务器登录配置")
+    _set("server", base)
+    _set("access", "")
+    _set("refresh", "")
+    _set("expires", 0)
+    _set("cookie", cookie)
+    _set("ua", ua)
+    _set("device_id", pairs.get("device_id") or device_id)
+    _set("error", "")
+    return _unwrap(body)
+
+
 def _clear_session(reason: str = "") -> None:
     _del("access")
     _del("refresh")
     _del("expires")
+    _del("cookie")
+    _del("device_id")
+    _del("ua")
     _del("user")
     _del("sync")
     _del("node_id")
+    _del("node_token")
+    _del("anon_token")
+    _del("device_owner")
+    _del("my_devices")
     if reason:
         _set_error(reason)
 
 
 def _refresh_if_needed() -> bool:
     token = _kv("access") or ""
+    cookie = _kv("cookie") or ""
+    if cookie and not token:
+        return True  # Session Cookie 由云端维持有效期；失效时由业务接口 401 触发重新登录
     expires = float(_kv("expires") or 0)
     if token and (not expires or time.time() < expires):
         return True
@@ -227,15 +359,31 @@ def _refresh_if_needed() -> bool:
     return False
 
 
-def _api(path: str, payload: Optional[Dict[str, Any]] = None, method: str = "GET") -> Tuple[int, Dict[str, Any]]:
-    if not _refresh_if_needed():
+def _api(
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    method: str = "GET",
+    *,
+    base: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    if not _has_credential() or not _refresh_if_needed():
         return 401, {"message": "未登录或登录已失效"}
-    return _request(method, path, payload, token=str(_kv("access") or ""), timeout=10.0)
+    return _request(
+        method,
+        path,
+        payload,
+        token=str(_kv("access") or ""),
+        cookie=str(_kv("cookie") or ""),
+        device_id=str(_kv("device_id") or ""),
+        ua=str(_kv("ua") or ""),
+        base=base,
+        timeout=10.0,
+    )
 
 
 def sync_now() -> Dict[str, Any]:
     """拉取用户资料、积分账户与算力贡献快照；网络异常不强制登出，401/403 才失效。"""
-    if not (_kv("access") or ""):
+    if not _has_credential():
         return status(sync=False)
     with _lock:
         code, me = _api("/api/retrosyn/v1/me")
@@ -250,6 +398,7 @@ def sync_now() -> Dict[str, Any]:
 
         credits: Dict[str, Any] = {}
         contribution: Dict[str, Any] = {}
+        my_devices: Any = []
         c_code, c_body = _api("/api/retrosyn/v1/credits")
         if c_code == 200:
             credits = _unwrap(c_body)
@@ -268,9 +417,19 @@ def sync_now() -> Dict[str, Any]:
         else:
             _set_error("算力贡献同步失败：" + (_msg(t_body) or f"HTTP {t_code}"))
 
+        d_code, d_body = _api("/api/retrosyn/v1/my-devices")
+        if d_code == 200:
+            my_devices = _unwrap(d_body).get("items") or []
+        elif d_code in (401, 403):
+            _clear_session("云端登录已失效，请重新登录")
+            return status(sync=False)
+        else:
+            _set_error("模型设备同步失败：" + (_msg(d_body) or f"HTTP {d_code}"))
+
         snap = {
             "synced_at": time.time(),
             "credits": credits,
+            "my_devices": [],
             "contribution": {
                 "credits": contribution.get("credits", 0),
                 "done_jobs": contribution.get("doneJobs", 0),
@@ -295,19 +454,75 @@ def sync_now() -> Dict[str, Any]:
         }
         _set("sync", snap)
         _set("error", "")
+        _set("my_devices", snap["my_devices"])
+        try:
+            from app.services import diagnostics
+            my_code = diagnostics.device_code()
+        except Exception:  # noqa: BLE001
+            my_code = ""
+        for item in snap["my_devices"]:
+            if not isinstance(item, dict):
+                continue
+            if my_code and (item.get("deviceCode") == my_code or item.get("device_code") == my_code):
+                _set("device_owner", {
+                    "public_id": str(item.get("publicId") or ""),
+                    "name": str(item.get("name") or ""),
+                    "registered": True,
+                    "direct_enabled": bool(item.get("directEnabled")),
+                    "base_url": str(item.get("baseUrl") or ""),
+                })
+                break
         return status(sync=False)
+
+
+def ensure_anonymous_node_token() -> Dict[str, Any]:
+    """未登录时申请匿名算力令牌：只提供算力，不归属任何用户、不计积分。"""
+    from app.services import diagnostics
+
+    if _has_credential():
+        return {"ok": False, "reason": "logged_in"}
+    if str(runtime_config.get("provider_token") or "").strip():
+        return {"ok": True, "mode": "manual"}
+    base = server()
+    payload = {
+        "device_code": diagnostics.device_code(),
+        "node_id": diagnostics.node_id(),
+        "node_name": str(runtime_config.get("node_name") or "匿名算力节点")[:100],
+    }
+    code, body = _request(
+        "POST", "/api/retrosyn/v1/node/anonymous-token", payload,
+        base=base, timeout=10.0, headers=diagnostics.device_headers(),
+    )
+    if code != 200:
+        return {"ok": False, "reason": "create_failed", "message": _msg(body) or f"HTTP {code}"}
+    data = _unwrap(body)
+    plain = str(data.get("nodeToken") or "")
+    if not plain:
+        return {"ok": False, "reason": "empty_token", "message": "服务器未返回匿名算力令牌"}
+    runtime_config.set("provider_token", plain)
+    runtime_config.set("provider_server", base)
+    _set("anon_token", plain)
+    from app.services import provider_agent
+
+    provider_agent.agent.reload()
+    event_log.log_event("info", "cloud", "已启用匿名算力节点（不登录、不归属用户、不计积分）")
+    return {"ok": True, "mode": "anonymous", "public_id": str(data.get("public_id") or "")}
 
 
 def ensure_node_token(force: bool = False) -> Dict[str, Any]:
     """已登录且开启共享算力时，自动签发并绑定归属当前账号的节点令牌。"""
-    if not (_kv("access") or ""):
+    if not _has_credential():
         return {"ok": False, "reason": "not_logged_in"}
     cfg = runtime_config.all_values()
     if not force and not cfg.get("provider_enabled"):
         return {"ok": False, "reason": "provider_disabled"}
     base = server()
     if (cfg.get("provider_server") or "").rstrip("/") != base:
-        return {"ok": False, "reason": "server_mismatch"}
+        return {
+            "ok": False,
+            "reason": "server_mismatch",
+            "message": "共享算力后台地址与云端账号地址不一致，请在「算力共享」页恢复「跟随云端地址」后重试",
+        }
     current_token = str(cfg.get("provider_token") or "")
     managed = str(_kv("node_token") or "")
     node_id = str(_kv("node_id") or "")
@@ -347,18 +562,99 @@ def ensure_node_token(force: bool = False) -> Dict[str, Any]:
     return {"ok": True, "mode": "managed", "node_public_id": str(data.get("publicId") or "")}
 
 
+def register_local_device() -> Dict[str, Any]:
+    """本地登录云端账号后，凭已登录会话自动把本机设备登记到该账号名下。
+
+    同一个账号两边都登录，归属直接由登录态确定，不需要绑定码或认领。
+    以永久设备码为幂等键，重复登录只更新归属元数据，不产生重复设备。
+    """
+    from app.services import diagnostics
+
+    if not _has_credential():
+        return {"ok": False, "reason": "not_logged_in", "message": "请先在「云端账号」通过通用 oauth21 登录"}
+    cfg = runtime_config.all_values()
+    payload = {
+        "device_code": diagnostics.device_code(),
+        "name": str(cfg.get("node_name") or socket.gethostname())[:100],
+    }
+    code, body = _api("/api/retrosyn/v1/my-devices/register", payload, method="POST")
+    if code != 200:
+        msg = _msg(body) or f"登记本机设备失败 HTTP {code}"
+        _set_error(msg)
+        return {"ok": False, "reason": "register_failed", "message": msg}
+    data = _unwrap(body)
+    device = data.get("device") or {}
+    _set("device_owner", {
+        "public_id": str(device.get("publicId") or ""),
+        "name": str(device.get("name") or payload["name"]),
+        "registered": True,
+        "direct_enabled": bool(device.get("directEnabled")),
+        "base_url": str(device.get("baseUrl") or ""),
+    })
+    token = str(data.get("nodeToken") or "")
+    if token:
+        # 首次登记签发的节点令牌与现有共享算力令牌保持一致，不覆盖用户手动填写的令牌
+        current = str(cfg.get("provider_token") or "")
+        if not current or current == str(_kv("anon_token") or ""):
+            runtime_config.set("provider_token", token)
+            runtime_config.set("provider_server", server())
+            _set("node_token", token)
+            _set("node_id", str(device.get("publicId") or ""))
+            from app.services import provider_agent
+            provider_agent.agent.reload()
+    event_log.log_event("info", "cloud", f"本机模型设备已自动归属当前云端账号：{payload['name']}")
+    return {"ok": True, "device": device, "public_id": str(device.get("publicId") or "")}
+
+
+def refresh_my_devices() -> Dict[str, Any]:
+    """刷新当前账号下的模型设备列表与本机设备归属状态。"""
+    if not _has_credential():
+        return status(sync=False)
+    code, body = _api("/api/retrosyn/v1/my-devices")
+    if code != 200:
+        return status(sync=False)
+    data = _unwrap(body)
+    devices = data.get("items") or data.get("devices") or []
+    if isinstance(devices, list):
+        _set("my_devices", devices)
+        try:
+            from app.services import diagnostics
+            my_code = diagnostics.device_code()
+        except Exception:  # noqa: BLE001
+            my_code = ""
+        for item in devices:
+            if not isinstance(item, dict):
+                continue
+            if my_code and (item.get("deviceCode") == my_code or item.get("device_code") == my_code):
+                _set("device_owner", {
+                    "public_id": str(item.get("publicId") or ""),
+                    "name": str(item.get("name") or ""),
+                    "registered": True,
+                    "direct_enabled": bool(item.get("directEnabled")),
+                    "base_url": str(item.get("baseUrl") or ""),
+                })
+                break
+    return status(sync=False)
+
+
 def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
     cfg = runtime_config.all_values()
-    token = str(_kv("access") or "")
-    logged_in = bool(token)
+    logged_in = _has_credential()
     if logged_in and sync:
         return sync_now()
     snap = _kv("sync") or {}
     node_id = str(_kv("node_id") or "")
     managed = str(_kv("node_token") or "")
+    anon = str(_kv("anon_token") or "")
     current_token = str(cfg.get("provider_token") or "")
     provider_bound = bool(current_token) and (current_token != managed or bool(node_id))
+    provider_anonymous = bool(anon) and current_token == anon
     ep = endpoint_discovery.last_result()
+    try:
+        from app.services import diagnostics
+        local_device_code = diagnostics.device_code()
+    except Exception:  # noqa: BLE001
+        local_device_code = ""
     return {
         "ok": True,
         "logged_in": logged_in,
@@ -373,18 +669,25 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
             "notice": (ep.get("config") or {}).get("notice") or "",
         },
         "client_id": CLIENT_ID,
+        "auth_mode": ("session" if _kv("cookie") else ("jwt" if _kv("access") else "")),
         "user": _kv("user") or {},
         "credits": snap.get("credits") or {},
         "contribution": snap.get("contribution") or {},
+        "my_devices": _kv("my_devices") or [],
+        "device_owner": _kv("device_owner") or {},
+        "device_code": local_device_code,
         "synced_at": snap.get("synced_at") or 0,
         "last_error": _kv("error") or "",
         "auto_sync": bool(_kv("auto", True)),
         "node_public_id": node_id,
         "provider_bound": provider_bound,
-        "provider_bound_mode": ("managed" if managed and current_token == managed else ("manual" if current_token else "none")),
+        "provider_anonymous": provider_anonymous,
+        "provider_bound_mode": ("anonymous" if provider_anonymous else ("managed" if managed and current_token == managed else ("manual" if current_token else "none"))),
         "provider_enabled": bool(cfg.get("provider_enabled")),
+        "provider_server_follow": bool(_kv("provider_follow", True)),
+        "provider_server": cfg.get("provider_server") or "",
         "node_name": cfg.get("node_name") or "",
-        "local_only_notice": "未登录云端账号：本地推理可正常使用，但算力贡献、积分与节点数据无法记录到云端",
+        "local_only_notice": "未登录云端账号：本地推理可正常使用；允许匿名存在上报与匿名提供算力，但不记录具体用户与积分",
     }
 
 
@@ -392,137 +695,150 @@ def set_server(url: str) -> Dict[str, Any]:
     base = normalize_server(url)
     _set("server_manual", True)
     if base != server():
-        # 换服务器等于换身份源：清掉旧令牌与节点绑定，避免误把令牌发错地址
+        # 换服务器等于换身份源：先关闭旧节点共享，再清掉旧令牌与节点绑定
+        if runtime_config.get("provider_enabled"):
+            disable_node_sharing()
         _clear_session("服务器地址已变更，请重新登录")
         _set("server", base)
+    _sync_provider_server(base)
     return status(sync=False)
 
 
 def use_auto_server() -> Dict[str, Any]:
     _del("server_manual")
     discover_endpoint(force=True)
+    _sync_provider_server(server())
     return status(sync=False)
 
 
-def start_device_auth(url: str = "") -> Dict[str, Any]:
-    base = normalize_server(url or server())
-    code, body = _request("POST", "/api/oauth2.1/device_authorization", {"client_id": CLIENT_ID}, base=base, timeout=10.0)
-    if code != 200 or not body.get("device_code"):
-        raise RuntimeError(_msg(body) or f"发起设备授权失败 HTTP {code}")
-    device_code = str(body["device_code"])
-    user_code = str(body["user_code"])
-    interval = max(2.0, float(body.get("interval") or 5))
-    expires_in = float(body.get("expires_in") or 600)
-    with _lock:
-        now = time.time()
-        for k, v in list(_pending_devices.items()):
-            if v["expires_at"] < now:
-                _pending_devices.pop(k, None)
-        _pending_devices[device_code] = {
-            "server": base,
-            "user_code": user_code,
-            "interval": interval,
-            "expires_at": now + expires_in,
-        }
-    # 服务端 ISSUER 默认可能是 localhost，这里按用户配置的真实服务器地址生成可访问链接
-    verify = base + "/api/oauth2.1/device?user_code=" + urllib.parse.quote(user_code)
-    return {
-        "ok": True,
-        "device_code": device_code,
-        "user_code": user_code,
-        "verification_uri": verify,
-        "verification_uri_complete": verify,
-        "expires_in": int(expires_in),
-        "interval": int(interval),
-        "server": base,
-    }
+def set_provider_server_follow(enabled: bool) -> Dict[str, Any]:
+    """设置共享算力后台地址是否跟随云端账号地址（单一来源，消除地址冲突）。"""
+    follow = bool(enabled)
+    _set("provider_follow", follow)
+    if follow:
+        _sync_provider_server(server())
+    return status(sync=False)
 
 
-def poll_device_auth(device_code: str) -> Dict[str, Any]:
-    with _lock:
-        entry = _pending_devices.get(str(device_code or ""))
-    if not entry:
-        return {"ok": False, "status": "expired", "message": "授权已过期，请重新发起登录"}
-    if entry["expires_at"] < time.time():
-        with _lock:
-            _pending_devices.pop(device_code, None)
-        return {"ok": False, "status": "expired", "message": "授权已过期，请重新发起登录"}
-    code, body = _request(
-        "POST",
-        "/api/oauth2.1/device/token",
-        {"grant_type": DEVICE_GRANT, "device_code": device_code, "client_id": CLIENT_ID},
-        base=entry["server"],
-        timeout=10.0,
-    )
-    err = str(body.get("error") or "")
-    if err == "authorization_pending":
-        return {"ok": True, "status": "pending"}
-    if err == "slow_down":
-        return {"ok": True, "status": "slow_down", "interval": int(entry["interval"] + 5)}
-    if err:
-        with _lock:
-            _pending_devices.pop(device_code, None)
-        return {"ok": False, "status": err, "message": _msg(body) or "授权失败，请重新登录"}
-    if code != 200 or not body.get("access_token"):
-        return {"ok": False, "status": "error", "message": _msg(body) or f"获取令牌失败 HTTP {code}"}
+def disable_node_sharing(base: str = "") -> Dict[str, Any]:
+    """关闭共享算力的服务端对称动作：释放任务 → 关闭 sharedEnabled → 撤销托管令牌。
 
-    _save_tokens(body, entry["server"])
-    with _lock:
-        _pending_devices.pop(device_code, None)
-    status(sync=True)
-    node = ensure_node_token()
-    event_log.log_event("info", "cloud", "已登录云端账号并同步共享数据")
-    out = status(sync=False)
-    out["node_binding"] = node
-    return {"ok": True, "status": "authorized", **out}
+    无论服务端是否可达，本地状态都会被清理，确保「关一次就彻底关掉」。
+    """
+    from app.services import provider_agent
+
+    target = normalize_server(base or server())
+    managed = str(_kv("node_token") or "")
+    node_id = str(_kv("node_id") or "")
+    current = str(runtime_config.get("provider_token") or "")
+    is_managed = bool(managed) and current == managed
+
+    # 1) 在令牌仍有效时释放全部在途社区任务（回队，不丢任务）
+    provider_agent.agent.release_active("共享算力已关闭")
+    # 2) 通知服务端关闭该节点的共享开关
+    pid = node_id or str(_kv("node_id") or "")
+    if pid and is_managed and _has_credential():
+        code, body = _api(
+            "/api/retrosyn/v1/provider-nodes/" + urllib.parse.quote(pid, safe=""),
+            {"sharedEnabled": False},
+            method="PATCH",
+            base=target,
+        )
+        if code not in (200, 204):
+            msg = _msg(body) or f"HTTP {code}"
+            _set_error("关闭服务端节点共享失败：" + msg)
+            event_log.log_event("warn", "cloud", f"关闭服务端节点共享失败：{msg}")
+    # 3) 撤销托管令牌与匿名令牌，停止本地代理
+    if is_managed:
+        runtime_config.set("provider_token", "")
+    if str(_kv("anon_token") or "") and str(runtime_config.get("provider_token") or "") == str(_kv("anon_token") or ""):
+        runtime_config.set("provider_token", "")
+    _del("node_token")
+    _del("anon_token")
+    _del("node_id")
+    provider_agent.agent.reload()
+    event_log.log_event("info", "cloud", "共享算力已关闭，服务端节点共享与托管令牌已同步撤销")
+    return {"ok": True, "shared_enabled_cleared": bool(pid and is_managed)}
 
 
-def adopt_tokens(access_token: str, refresh_token: str = "", expires_in: Any = 0, url: str = "") -> Dict[str, Any]:
-    """接收通用 oauth21 登录界面下发的 OAuth 2.1 令牌，验证后同步共享数据。
+def adopt_tokens(
+    access_token: str,
+    refresh_token: str = "",
+    expires_in: Any = 0,
+    url: str = "",
+    session_token: str = "",
+    user_agent: str = "",
+    device_id: str = "",
+) -> Dict[str, Any]:
+    """接收通用 oauth21 登录界面下发的凭据，验证后同步共享数据。
 
     登录 UI 完全复用 oauth-web/oauth21（本地同源 iframe），这里只负责在服务端
-    校验令牌有效性、持久化并绑定算力节点，不自行实现任何登录表单或密码校验。
+    校验凭据有效性、持久化并绑定算力节点，不自行实现任何登录表单或密码校验。
+    JWT 模式收 access_token；生产 Session 模式收 session_token 并走 bind-session。
     """
     access = str(access_token or "").strip()
-    if not access:
-        raise RuntimeError("登录响应缺少 accessToken")
+    s_token = str(session_token or "").strip()
+    if not access and not s_token:
+        raise RuntimeError("登录响应缺少 accessToken / session_token")
     base = normalize_server(url or server())
-    # 先向目标服务器验证令牌，避免把无效/错服务器令牌写入本机
-    code, body = _request("GET", "/api/retrosyn/v1/me", token=access, base=base, timeout=12.0)
+    ua = str(user_agent or "")[:300]
+    dev = str(device_id or "")[:120]
+    if s_token and not access:
+        _bind_session(s_token, base, ua=ua, device_id=dev)
+        mode = "session"
+    else:
+        try:
+            expires = float(expires_in or 0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        _save_tokens(
+            {
+                "access_token": access,
+                "refresh_token": refresh_token,
+                "expires_in": expires or 3600,
+            },
+            base,
+        )
+        mode = "jwt"
+    # 向目标服务器验证凭据，避免把无效/错服务器登录态写入本机
+    code, body = _api("/api/retrosyn/v1/me")
     if code != 200:
-        raise RuntimeError(_msg(body) or f"云端令牌校验失败 HTTP {code}")
-    try:
-        expires = float(expires_in or 0)
-    except (TypeError, ValueError):
-        expires = 0.0
-    _save_tokens(
-        {
-            "access_token": access,
-            "refresh_token": refresh_token,
-            "expires_in": expires or 3600,
-        },
-        base,
-    )
+        _clear_session("")
+        raise RuntimeError(_msg(body) or f"云端登录校验失败 HTTP {code}")
+    _set("user", (_unwrap(body).get("user") or {}))
+    _sync_provider_server(base)
     status(sync=True)
+    reg = register_local_device()
     node = ensure_node_token()
-    event_log.log_event("info", "cloud", "已通过通用 oauth21 登录界面接入云端并同步共享数据")
+    event_log.log_event("info", "cloud", f"已通过通用 oauth21 登录界面接入云端（{mode}），本机设备已自动归属当前账号")
     out = status(sync=False)
     out["node_binding"] = node
-    return {"ok": True, "status": "authorized", **out}
+    out["device_registration"] = reg
+    return {"ok": True, "status": "authorized", "auth_mode": mode, **out}
 
 
 def logout(revoke: bool = True) -> Dict[str, Any]:
     access = str(_kv("access") or "")
     refresh = str(_kv("refresh") or "")
     base = server()
-    if revoke and access:
+    # 先对称关闭服务端共享开关并撤销托管节点令牌，再撤销登录令牌
+    if runtime_config.get("provider_enabled") or _kv("node_token"):
+        disable_node_sharing(base=base)
+    if revoke and _kv("cookie"):
+        _request(
+            "POST",
+            "/api/auth/v1/logout",
+            {"app": CLIENT_ID},
+            cookie=str(_kv("cookie") or ""),
+            device_id=str(_kv("device_id") or ""),
+            ua=str(_kv("ua") or ""),
+            base=base,
+            timeout=6.0,
+        )
+    elif revoke and access:
         _request("POST", "/api/oauth2.1/revoke", {"token": refresh or access, "client_id": CLIENT_ID}, base=base, timeout=6.0)
-    managed = str(_kv("node_token") or "")
-    current = str(runtime_config.get("provider_token") or "")
     _clear_session("")
-    if managed and current == managed and runtime_config.get("provider_enabled"):
-        # 登出后不再让节点以该账号身份接单计费/记贡献
-        runtime_config.set("provider_token", "")
+    if runtime_config.get("provider_enabled"):
         runtime_config.set("provider_enabled", False)
         from app.services import provider_agent
 
@@ -545,12 +861,15 @@ def start() -> None:
         _started = True
 
     def _once() -> None:
-        if not (_kv("access") or "") or not _kv("auto", True):
+        if not _has_credential() or not _kv("auto", True):
             return
         try:
             sync_now()
             if runtime_config.get("provider_enabled"):
-                ensure_node_token()
+                if _has_credential():
+                    ensure_node_token()
+                elif not str(runtime_config.get("provider_token") or "").strip():
+                    ensure_anonymous_node_token()
         except Exception as exc:  # noqa: BLE001
             _set_error(f"自动同步异常：{type(exc).__name__}: {exc}")
 
@@ -559,8 +878,9 @@ def start() -> None:
             time.sleep(SYNC_INTERVAL_S)
             try:
                 _once()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _set_error(f"自动同步异常：{type(exc).__name__}: {exc}")
+                _log.warning("自动同步异常: %s", exc)
 
     threading.Thread(target=_loop, name="gateway-cloud-sync", daemon=True).start()
 
@@ -570,7 +890,7 @@ def start() -> None:
             time.sleep(300.0)
             try:
                 discover_endpoint(force=False)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("云端地址自动发现异常: %s", exc)
 
     threading.Thread(target=_endpoint_loop, name="gateway-endpoint-discovery", daemon=True).start()

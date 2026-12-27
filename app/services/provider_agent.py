@@ -58,7 +58,6 @@ class ProviderAgent:
         self._started = False
         self._registered = False
         self._stopped = False
-        self.paused = False  # 后台「暂停接单」：不断连，只是不 claim / 心跳上报 accepting=false
 
         self.status = "disabled"  # disabled | unconfigured | connecting | online | unsupported | unauthorized | offline | error
         self.message = "未启用共享算力"
@@ -131,6 +130,29 @@ class ProviderAgent:
             self.message = "服务已停止"
         self._stop_event = True
 
+    def release_active(self, reason: str = "共享算力已关闭") -> None:
+        """关闭共享时释放全部在途社区任务，并用当前节点令牌通知服务端回队。"""
+        with self._lock:
+            items = list(self.active.items())
+        if not items:
+            return
+        for pjob_id, job in items:
+            lease_id = getattr(job, "lease_id", "") or ""
+            fingerprint = self._fingerprints.get(pjob_id, "")
+            self._note("info", f"关闭共享，释放社区任务 {pjob_id[:8]}：{reason}")
+            try:
+                self._request(
+                    "POST",
+                    f"/provider/jobs/{pjob_id}/release",
+                    {"lease_id": lease_id, "reason": reason, "retriable": True, "task_fingerprint": fingerprint},
+                    timeout=6.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._note("warn", f"释放社区任务 {pjob_id[:8]} 失败：{type(exc).__name__}: {exc}")
+            self._drop_active(pjob_id)
+        with self._lock:
+            self.stats["released"] += len(items)
+
     def reload(self) -> Dict[str, Any]:
         """按当前配置（重新）建立连接；后台保存配置后调用。"""
         cfg = self._cfg()
@@ -160,6 +182,9 @@ class ProviderAgent:
             else:
                 self.status = "connecting"
                 self.message = "正在连接后台共享算力服务…"
+        if not cfg["enabled"]:
+            # 先停线程（generation 已递增），再用仍有效的令牌释放已领取任务
+            self.release_active()
         if self.status in ("connecting",):
             threading.Thread(target=self._heartbeat_loop, args=(gen,), name=f"provider-hb-{gen}", daemon=True).start()
             threading.Thread(target=self._claim_loop, args=(gen,), name=f"provider-claim-{gen}", daemon=True).start()
@@ -195,6 +220,11 @@ class ProviderAgent:
             return "offline", 0, {}, "未配置后台地址"
         url = server + "/api/retrosyn/v1" + path
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            from app.services import diagnostics
+            headers.update(diagnostics.device_headers())
+        except Exception:  # noqa: BLE001
+            pass
         data = None
         if method.upper() != "GET":
             data = json.dumps(payload or {}).encode("utf-8")
@@ -321,8 +351,14 @@ class ProviderAgent:
             for k in keys
         ]
         dev = rec["device"]
+        try:
+            from app.services import diagnostics
+            device_code = diagnostics.device_code()
+        except Exception:  # noqa: BLE001
+            device_code = ""
         return {
             "node_name": cfg["node_name"],
+            "device_code": device_code,
             "protocol_version": PROTOCOL_VERSION,
             "models": models,
             "registered_models": keys,
@@ -353,7 +389,7 @@ class ProviderAgent:
 
     def accepting_jobs(self) -> bool:
         with self._lock:
-            if self.status != "online" or self.paused:
+            if self.status != "online":
                 return False
             active = len(self.active)
         cfg = self._cfg()
@@ -377,7 +413,6 @@ class ProviderAgent:
         payload.update(
             {
                 "accepting_jobs": self.accepting_jobs() and self._alive(self._generation),
-                "paused": bool(self.paused),
                 "idle_only": cfg["idle_only"],
                 "load": {"running": len([j for j in self._active_jobs() if j.status == "running"]), "queued": len([j for j in self._active_jobs() if j.status == "queued"])},
                 "current_job": self._current_job_payload(),
@@ -696,7 +731,6 @@ class ProviderAgent:
                 "status": self.status,
                 "message": self.message,
                 "enabled": bool(cfg["enabled"]),
-                "paused": bool(self.paused),
                 "server": cfg["server"],
                 "node_name": cfg["node_name"] or runtime_config.get("node_name"),
                 "token_set": bool(cfg["token"]),
@@ -726,12 +760,6 @@ class ProviderAgent:
         return data
 
     # ------------------------------------------------------------------ 控制
-    def set_paused(self, paused: bool) -> Dict[str, Any]:
-        with self._lock:
-            self.paused = bool(paused)
-        self._note("info", "已暂停接单（仅保留心跳）" if paused else "已恢复接单")
-        return self.snapshot()
-
     def reconnect(self) -> Dict[str, Any]:
         return self.reload()
 

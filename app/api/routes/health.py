@@ -23,6 +23,7 @@ async def health(request: Request) -> dict:
     privileged = (
         config.public_health_detail()
         or bool(token and deps.resolve_user(token))
+        or bool(token and deps.is_device_token(request))
         or bool(token and auth.verify_credential(token))
     )
     base = {

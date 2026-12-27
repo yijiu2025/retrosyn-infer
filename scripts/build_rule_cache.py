@@ -24,7 +24,6 @@ from app.services import catalog, rule_cache  # noqa: E402
 
 def main() -> None:
     os.environ.setdefault("RETROSIN_MODELS_DIR", str(config.models_dir()))
-    os.environ.setdefault("RETROSIN_DATA_DIR", str(config.data_dir()))
     keys = sys.argv[1:] or catalog.reverse_keys()
     for key in keys:
         spec = catalog.get_spec(key)

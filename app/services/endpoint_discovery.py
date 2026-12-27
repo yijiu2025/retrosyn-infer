@@ -72,6 +72,7 @@ def fetch(force: bool = False) -> Dict[str, Any]:
                     body = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if not isinstance(body, dict):
                     raise ValueError("配置不是 JSON 对象")
+                release = body.get("release")
                 cfg = {
                     "api_base": normalize_origin(body.get("api_base")),
                     "oauth_base": str(body.get("oauth_base") or "").strip(),
@@ -79,6 +80,7 @@ def fetch(force: bool = False) -> Dict[str, Any]:
                     "notice": str(body.get("notice") or "").strip(),
                     "updated_at": str(body.get("updated_at") or "").strip(),
                     "version": body.get("version", 1),
+                    "release": release if isinstance(release, dict) else {},
                 }
                 result = {
                     "ok": True,
@@ -87,6 +89,7 @@ def fetch(force: bool = False) -> Dict[str, Any]:
                     "fetched_at": now,
                     "updated_at": cfg["updated_at"],
                     "notice": cfg["notice"],
+                    "release": cfg["release"],
                     "errors": errors,
                 }
                 _last_fetch_at = now
@@ -106,6 +109,7 @@ def fetch(force: bool = False) -> Dict[str, Any]:
             "fetched_at": _last_fetch_at,
             "updated_at": cfg.get("updated_at", ""),
             "notice": cfg.get("notice", ""),
+            "release": cfg.get("release", {}) if isinstance(cfg.get("release"), dict) else {},
             "errors": errors,
         }
         _last_result = result

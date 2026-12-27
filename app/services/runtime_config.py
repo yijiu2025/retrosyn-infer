@@ -1,6 +1,6 @@
-"""运行时配置：环境变量默认值 + SQLite `kv` 覆盖（后台可视化修改，重启不丢）。
+"""运行时配置：内置默认值 + SQLite `kv` 覆盖（后台可视化修改，重启不丢）。
 
-不依赖 FastAPI，可被网关/worker 安全导入。
+不依赖 FastAPI，可被网关/worker 安全导入；不读取用户环境变量或 .env。
 """
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ import threading
 import time
 from typing import Any, Dict, List
 
-from app import config
 from app.services import store
 
-# key -> (env 名, 默认值, 类型)
+# key -> (兼容名, 默认值, 类型)；兼容名仅用于子进程透传，不要求用户设置
 SCHEMA: Dict[str, tuple] = {
     "default_model": ("RETROSIN_DEFAULT_MODEL", "uspto50k", "str"),
     "preload_models": ("RETROSIN_PRELOAD_MODELS", "uspto50k", "list"),
@@ -54,17 +53,14 @@ EDITABLE = {
 
 
 def _env_default(key: str) -> Any:
-    env_name, default, kind = SCHEMA[key]
-    raw = config.os.environ.get(env_name)
+    _compat_name, default, kind = SCHEMA[key]
     if kind == "bool":
-        return config.env_bool(env_name, bool(default))
+        return bool(default)
     if kind == "int":
-        return config.env_int(env_name, int(default))
+        return int(default)
     if kind == "list":
-        if raw is None or raw.strip() == "":
-            return list(default) if isinstance(default, list) else [x for x in str(default).split(",") if x]
-        return [item.strip() for item in raw.split(",") if item.strip()]
-    return config.env_str(env_name, str(default))
+        return list(default) if isinstance(default, list) else [x for x in str(default).split(",") if x]
+    return str(default)
 
 
 def _coerce(key: str, value: Any) -> Any:
@@ -141,11 +137,10 @@ def all_values() -> Dict[str, Any]:
 
 
 def env_overrides() -> Dict[str, Any]:
-    """哪些键被 env 显式设置过（后台展示用）。"""
+    """旧版 env:RETROSIN_* 遗留键（后台展示用，保存 Web 设置后自动清除）。"""
     out = {}
     for key, (env_name, _default, _kind) in SCHEMA.items():
-        raw = config.os.environ.get(env_name)
-        if raw is not None and raw.strip() != "":
+        if store.kv_get("env:" + env_name):
             out[key] = env_name
     return out
 

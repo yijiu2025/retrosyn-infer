@@ -1,9 +1,11 @@
 """本机管理后台 API（/admin/api/*）。
 
-访问校验见 `app.api.deps.admin_guard`：设了 RETROSIN_ADMIN_TOKEN 则要令牌，否则只允许回环。
+访问校验见 `app.api.deps.admin_guard`：必须凭管理密码登录（会话令牌）访问。
 """
 from __future__ import annotations
 
+import os
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -16,8 +18,10 @@ from app.errors import AppError
 from app.services import (
     access as access_policy,
     auth as admin_auth,
+    boot_config,
     catalog,
     cloud_sync,
+    endpoint_discovery,
     event_log,
     hardware,
     job_manager,
@@ -355,7 +359,7 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：所有 /v1 请求（含本机）必须携带有效 API Key，用量归属到对应 Key；关闭后仅本机可匿名调用", "group": "auth", "type": "bool"},
     "node_name": {"label": "节点名称", "desc": "共享算力展示名（默认主机名）", "group": "provider", "type": "str"},
     "provider_enabled": {"label": "启用共享算力", "desc": "开启后向后台上报并领取社区任务（不影响本地 API）", "group": "provider", "type": "bool"},
-    "provider_server": {"label": "后台服务器地址", "desc": "如 http://1.2.3.4:3000（不含 /api）", "group": "provider", "type": "str"},
+    "provider_server": {"label": "后台服务器地址", "desc": "后台根地址（不含 /api）；登录云端账号时自动跟随云端地址", "group": "provider", "type": "str"},
     "provider_token": {"label": "Provider Token", "desc": "后台下发的算力节点令牌（留空表示不修改）", "group": "provider", "type": "secret"},
     "provider_idle_only": {"label": "仅空闲时接单", "desc": "本地有作业或模型加载中时不领取社区任务", "group": "provider", "type": "bool"},
     "provider_models": {"label": "注册上报的模型", "desc": "向共享服务端注册的模型（空 = 按硬件推荐自动注册）；只上报已安装且硬件可运行的模型，服务端据此调度", "group": "provider", "type": "multi"},
@@ -370,48 +374,193 @@ def get_settings() -> dict:
         "settings": runtime_config.public_settings(),
         "schema": _SCHEMA_META,
         "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
-        "env": {
-            "RETROSIN_HOST": config.gateway_host(),
-            "RETROSIN_PORT": config.gateway_port(),
-            "RETROSIN_MODELS_DIR": str(config.models_dir()),
-            "RETROSIN_DATA_DIR": str(config.data_dir()),
-            "RETROSIN_WORKER_PORT_BASE": config.worker_port_base(),
-            "RETROSIN_RULE_WORKERS": config.rule_workers(),
-            "RETROSIN_JOB_TTL_S": config.job_ttl_s(),
-            "RETROSIN_OCR_ENABLED": config.ocr_enabled(),
-            "RETROSIN_INFER_TOKEN": "已设置" if config.service_token() else "未设置（可直接在 Key 管理中心创建并复制）",
-            "RETROSIN_ADMIN_TOKEN": "已设置" if config.admin_token() else "未设置（管理密码存于后台，首次访问时设置）",
-        },
+        "env": boot_config.effective_env(),
         "platform": runtime_info.platform_info(),
         "hostname": runtime_info.hostname(),
-        "db_path": str(store.db_path()),
+        "db_name": store.db_path().name,
     }
+
+
+def _validate_setting(key: str, value: Any) -> Any:
+    """入口防御性校验：未知 key、越界数值、非法模型 key 一律拒绝。"""
+    meta = _SCHEMA_META.get(key)
+    if meta is None:
+        raise AppError(f"未知配置项：{key}", 400, "INVALID_SETTING")
+    kind = meta.get("type")
+    if kind == "bool":
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    if kind == "int":
+        try:
+            n = int(value)
+        except (TypeError, ValueError) as exc:
+            raise AppError(f"{meta['label']} 必须是整数", 400, "INVALID_SETTING") from exc
+        lo = int(meta.get("min", 0))
+        hi = int(meta.get("max", 2**31 - 1))
+        if n < lo or n > hi:
+            raise AppError(f"{meta['label']} 需在 {lo} ~ {hi} 之间", 400, "INVALID_SETTING")
+        return n
+    if kind == "multi":
+        items = [str(x).strip() for x in (value or []) if str(x).strip()] if not isinstance(value, str) else [x.strip() for x in value.split(",") if x.strip()]
+        valid = set(catalog.BY_KEY) | {"all", "none"}
+        bad = [x for x in items if x not in valid]
+        if bad:
+            raise AppError(f"{meta['label']} 包含未知模型：{', '.join(bad)}", 400, "INVALID_SETTING")
+        return items
+    text = str(value if value is not None else "").strip()
+    if len(text) > 300:
+        raise AppError(f"{meta['label']} 过长", 400, "INVALID_SETTING")
+    if key == "provider_server" and text:
+        try:
+            cloud_sync.normalize_server(text)
+        except ValueError as exc:
+            raise AppError(str(exc), 400, "INVALID_SERVER") from exc
+    return text
 
 
 @router.put("/settings")
 def put_settings(body: Dict[str, Any]) -> dict:
-    changed: List[str] = []
-    for key, value in (body or {}).items():
-        if key not in runtime_config.EDITABLE:
-            continue
+    payload = body or {}
+    unknown = [k for k in payload if k not in runtime_config.EDITABLE]
+    if unknown:
+        raise AppError("包含未知配置项：" + ", ".join(unknown), 400, "INVALID_SETTING")
+    normalized: Dict[str, Any] = {}
+    for key, value in payload.items():
         if key == "provider_token" and (value is None or str(value).strip() == ""):
             continue  # 空 = 不修改
+        normalized[key] = _validate_setting(key, value)
+
+    cloud = cloud_sync.status(sync=False)
+    if "provider_server" in normalized and cloud.get("logged_in") and cloud.get("provider_server_follow", True):
+        if normalized["provider_server"] != cloud.get("server"):
+            raise AppError(
+                "已登录云端账号时，后台地址由云端地址自动跟随；请先关闭「跟随云端地址」或恢复自动获取",
+                400,
+                "SERVER_FOLLOW_CONFLICT",
+            )
+
+    old_enabled = bool(runtime_config.get("provider_enabled"))
+    changed: List[str] = []
+    for key, value in normalized.items():
         old = runtime_config.get(key)
         new = runtime_config.set(key, value)
         if old != new and key not in changed:
             changed.append(key)
-    if "provider_token" in (body or {}) and str(body.get("provider_token") or "").strip() and "provider_token" not in changed:
+    if "provider_token" in normalized and "provider_token" not in changed:
         changed.append("provider_token")
     if changed:
         event_log.log_event("info", "admin", "修改配置：" + ", ".join(changed))
-    # 共享算力相关变更 → 立即按新配置重连；已登录云端账号时自动绑定归属令牌
-    if any(k.startswith("provider_") or k == "node_name" for k in changed):
+
+    new_enabled = bool(runtime_config.get("provider_enabled"))
+    if old_enabled and not new_enabled:
+        # 关闭共享算力：服务端开关、在途任务、托管令牌全部对称关闭
+        cloud_sync.disable_node_sharing()
+    elif any(k.startswith("provider_") or k == "node_name" for k in changed):
+        if cloud.get("logged_in") and new_enabled and cloud.get("provider_server_follow", True):
+            cloud_sync._sync_provider_server(cloud.get("server") or cloud_sync.server())
+        if not cloud.get("logged_in") and new_enabled and cloud.get("provider_server_follow", True):
+            cloud_sync._sync_provider_server(cloud.get("server") or cloud_sync.server())
+
         def _reconnect_and_bind() -> None:
+            # 未登录云端账号时，若开启共享算力且无节点令牌，自动申请匿名算力令牌：
+            # 允许提供算力，但不归属任何用户、不计积分、不产生具体用户记录
+            if not cloud_sync.status(sync=False).get("logged_in") and new_enabled and not str(runtime_config.get("provider_token") or "").strip():
+                cloud_sync.ensure_anonymous_node_token()
             if cloud_sync.status(sync=False).get("logged_in") and runtime_config.get("provider_enabled"):
                 cloud_sync.ensure_node_token()
             provider_agent.agent.reconnect()
+
         threading.Thread(target=_reconnect_and_bind, daemon=True).start()
     return {"ok": True, "changed": changed, "settings": runtime_config.public_settings()}
+
+
+@router.get("/settings/boot")
+def get_boot_settings() -> dict:
+    """单文件夹便携版启动配置：所有用户设置都可在 Web 修改，无需编辑 .env。"""
+    ep = endpoint_discovery.fetch()
+    return {
+        "ok": True,
+        "values": boot_config.public_values(),
+        "runtime": runtime_config.public_settings(),
+        "schema": _SCHEMA_META,
+        "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
+        "endpoint": {
+            "api_base": (ep.get("config") or {}).get("api_base") or "",
+            "source": ep.get("source") or "",
+            "updated_at": ep.get("updated_at") or "",
+            "ok": bool(ep.get("ok")),
+        },
+        "platform": runtime_info.platform_info(),
+        "hostname": runtime_info.hostname(),
+        "db_name": store.db_path().name,
+        "launcher_managed": os.environ.get("RETROSIN_LAUNCHER") == "1",
+        "version": config.VERSION,
+    }
+
+
+@router.put("/settings/boot")
+def put_boot_settings(body: Dict[str, Any]) -> dict:
+    out = boot_config.set_values(body or {})
+    return {"ok": True, **out}
+
+
+@router.post("/pick-folder")
+def pick_folder(request: Request, body: Optional[Dict[str, Any]] = None) -> dict:
+    """仅本机管理页可用：调起 Windows 原生文件夹选择对话框。"""
+    from app.services import folder_picker
+
+    client = (request.client.host if request.client else "") or ""
+    if client not in ("127.0.0.1", "::1", "localhost"):
+        raise AppError("仅允许本机调用目录选择器", 403, "LOCAL_ONLY")
+    payload = body or {}
+    out = folder_picker.pick_folder(
+        initial=str(payload.get("initial") or ""),
+        title=str(payload.get("title") or "选择模型权重目录"),
+    )
+    return {"ok": True, **out}
+
+
+@router.post("/service/restart")
+def restart_service() -> dict:
+    """由启动器托管时重启网关使启动配置生效；退出码 42 表示「需要重启」。"""
+    if os.environ.get("RETROSIN_LAUNCHER") != "1":
+        raise AppError("当前非启动器托管，请关闭服务后重新双击 start.bat / start.sh 使配置生效", 400, "RESTART_MANUAL")
+    threading.Timer(0.4, lambda: os._exit(42)).start()
+    return {"ok": True, "restarting": True}
+
+
+# ---------------------------------------------------------------------------
+# feedback（问题反馈与异常上报）
+# ---------------------------------------------------------------------------
+@router.get("/feedback")
+def get_feedback() -> dict:
+    from app.services import diagnostics
+
+    return {"ok": True, **diagnostics.status()}
+
+
+@router.put("/feedback")
+def put_feedback(body: Dict[str, Any]) -> dict:
+    from app.services import diagnostics
+
+    enabled = diagnostics.set_enabled(bool((body or {}).get("enabled", True)))
+    return {"ok": True, "enabled": enabled, **diagnostics.status()}
+
+
+@router.post("/feedback/report")
+def post_feedback_report(body: Dict[str, Any]) -> dict:
+    from app.services import cloud_sync, diagnostics
+
+    payload = body or {}
+    message = str(payload.get("message") or "").strip()
+    if not message:
+        raise AppError("请填写问题描述", 400, "EMPTY_FEEDBACK")
+    if len(message) > 2000:
+        raise AppError("问题描述过长（上限 2000 字）", 400, "FEEDBACK_TOO_LONG")
+    out = diagnostics.report("feedback", message, extras={"source": "web"}, queue_on_fail=True, throttle=False)
+    flushed = diagnostics.flush_pending() if out.get("sent") else {"sent": 0, "pending": diagnostics.pending_count()}
+    return {"ok": True, **out, "flushed": flushed, **diagnostics.status()}
 
 
 # ---------------------------------------------------------------------------
@@ -419,19 +568,26 @@ def put_settings(body: Dict[str, Any]) -> dict:
 # ---------------------------------------------------------------------------
 @router.get("/provider")
 def get_provider() -> dict:
-    return {"ok": True, **provider_agent.agent.snapshot()}
+    snap = provider_agent.agent.snapshot()
+    cloud = cloud_sync.status(sync=False)
+    public = runtime_config.public_settings()
+    return {
+        "ok": True,
+        **snap,
+        "provider_models_config": list(runtime_config.get("provider_models") or []),
+        "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
+        "server_follows_cloud": bool(cloud.get("provider_server_follow", True)),
+        "cloud_server": cloud.get("server") or "",
+        "cloud_logged_in": bool(cloud.get("logged_in")),
+        "provider_token_masked": public.get("provider_token_masked") or "",
+        "provider_token_set": bool(public.get("provider_token_set")),
+    }
 
 
 @router.post("/provider/reconnect")
 def reconnect_provider() -> dict:
     snap = provider_agent.agent.reconnect()
     return {"ok": True, **snap}
-
-
-@router.post("/provider/pause")
-def pause_provider(body: Optional[Dict[str, Any]] = None) -> dict:
-    body = body or {}
-    return {"ok": True, **provider_agent.agent.set_paused(bool(body.get("paused", True)))}
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +611,21 @@ def cloud_use_auto_server() -> dict:
     return cloud_sync.use_auto_server()
 
 
+@router.post("/cloud/server/follow")
+def cloud_set_provider_server_follow(body: Dict[str, Any]) -> dict:
+    return cloud_sync.set_provider_server_follow(bool((body or {}).get("enabled", True)))
+
+
+@router.post("/cloud/node/unbind")
+def cloud_unbind_node() -> dict:
+    out = cloud_sync.disable_node_sharing()
+    runtime_config.set("provider_enabled", False)
+    from app.services import provider_agent
+
+    provider_agent.agent.reload()
+    return out
+
+
 @router.post("/cloud/endpoint/refresh")
 def cloud_refresh_endpoint() -> dict:
     res = cloud_sync.discover_endpoint(force=True)
@@ -471,26 +642,14 @@ def cloud_adopt_token(body: Dict[str, Any]) -> dict:
             str(data.get("refresh_token") or ""),
             data.get("expires_in") or 0,
             str(data.get("server") or ""),
+            session_token=str(data.get("session_token") or ""),
+            user_agent=str(data.get("user_agent") or ""),
+            device_id=str(data.get("device_id") or ""),
         )
     except ValueError as exc:
         raise AppError(str(exc), 400, "INVALID_SERVER") from exc
     except RuntimeError as exc:
         raise AppError(str(exc), 401, "CLOUD_LOGIN_FAILED") from exc
-
-
-@router.post("/cloud/device/start")
-def cloud_device_start(body: Optional[Dict[str, Any]] = None) -> dict:
-    try:
-        return cloud_sync.start_device_auth(str((body or {}).get("server") or ""))
-    except ValueError as exc:
-        raise AppError(str(exc), 400, "INVALID_SERVER") from exc
-    except RuntimeError as exc:
-        raise AppError(str(exc), 502, "DEVICE_AUTH_FAILED") from exc
-
-
-@router.post("/cloud/device/poll")
-def cloud_device_poll(body: Dict[str, Any]) -> dict:
-    return cloud_sync.poll_device_auth(str((body or {}).get("device_code") or ""))
 
 
 @router.post("/cloud/sync")
@@ -501,6 +660,18 @@ def cloud_sync_now() -> dict:
 @router.post("/cloud/node/bind")
 def cloud_bind_node() -> dict:
     return {"ok": True, **cloud_sync.ensure_node_token(force=True)}
+
+
+@router.post("/cloud/device/register")
+def cloud_register_device() -> dict:
+    """已登录云端账号的本地节点自动把本机设备归属到当前账号（无需绑定码/认领）。"""
+    return cloud_sync.register_local_device()
+
+
+@router.post("/cloud/device/my-devices")
+def cloud_refresh_my_devices() -> dict:
+    """刷新当前账号下的模型设备列表与本机设备归属。"""
+    return cloud_sync.refresh_my_devices()
 
 
 @router.post("/cloud/auto-sync")
@@ -550,7 +721,6 @@ def list_users() -> dict:
     return {
         "ok": True,
         "users": users,
-        "service_token_set": bool(config.service_token()),
         "api_key_required": bool(runtime_config.get("api_key_required")),
         "auth_status": admin_auth.status(),
         "stats": {
@@ -562,34 +732,6 @@ def list_users() -> dict:
             "total_requests": sum(u["totalCount"] for u in users),
         },
     }
-
-
-@router.post("/users/by-external")
-def bind_external_user(body: Dict[str, Any]) -> dict:
-    """按主后端用户 uid 签发 / 复用 / 轮换专属模型 Key（服务端到服务端）。
-
-    仅凭 `RETROSIN_ADMIN_API_TOKEN` 或管理会话调用；明文 Key 仅本次返回。
-    绑定后模型侧 usage_events.user_id 可回连主后端 user_user.uid。
-    """
-    ext = str((body or {}).get("external_uid") or "").strip()[:64]
-    if not ext:
-        raise AppError("external_uid 不能为空", 400, "MISSING_EXTERNAL_UID")
-    name = str((body or {}).get("name") or ext).strip()[:60] or "外部用户"
-    try:
-        quota = max(0, int((body or {}).get("quota_daily") or 0))
-    except (TypeError, ValueError):
-        quota = 0
-    rotate = bool((body or {}).get("rotate"))
-    existing = store.find_user_by_external_uid(ext)
-    if existing and not rotate:
-        return {"ok": True, "user": existing, "key": None, "reused": True}
-    if existing:
-        out = store.rotate_user_key(int(existing["id"]))
-        event_log.log_event("info", "admin", f"轮换绑定用户模型 Key：{ext}")
-    else:
-        out = store.create_user(name, "user", quota, external_uid=ext)
-        event_log.log_event("info", "admin", f"签发绑定用户模型 Key：{ext}")
-    return {"ok": True, "user": out, "key": (out or {}).get("key"), "reused": False}
 
 
 @router.post("/users")
@@ -645,8 +787,8 @@ def delete_user(user_id: int) -> dict:
 # logs
 # ---------------------------------------------------------------------------
 @router.get("/logs")
-def logs(limit: int = 200, level: str = "") -> dict:
-    return {"ok": True, "logs": store.list_events(limit=max(1, min(limit, 1000)), level=level.strip())}
+def logs(limit: int = 200, level: str = "", q: str = "") -> dict:
+    return {"ok": True, "logs": store.list_events(limit=max(1, min(limit, 1000)), level=level.strip(), q=q.strip())}
 
 
 @router.delete("/logs")
@@ -679,7 +821,8 @@ def access(request: Request) -> dict:
     return {
         "ok": True,
         "base_url": base,
-        "v1_url": base + "/v1",
+        "endpoint_url": base,
+        "v1_url": base,
         "default_model": assigned,
         "models": available,
         "assigned_model": assigned,
@@ -689,47 +832,289 @@ def access(request: Request) -> dict:
         "users": [{"name": u["name"], "hint": u["keyHint"], "role": u["role"]} for u in users],
         "snippets": {
             "curl_infer": (
-                f"curl {base}/v1/models/available\n"
-                f"curl -X POST {base}/v1/infer \\\n"
+                f"curl -X POST {base}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
-                '  -d \'{"mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
+                '  -d \'{"action": "infer", "mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
             ),
             "curl_predict": (
-                f"curl -X POST {base}/v1/predict \\\n"
+                f"curl -X POST {base}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
-                '  -d \'{"smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\''
+                '  -d \'{"action": "predict", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\''
             ),
             "curl_search": (
-                f"curl -X POST {base}/v1/search \\\n"
+                f"curl -X POST {base}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
-                '  -d \'{"smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
+                '  -d \'{"action": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
             ),
             "curl_search_cli": (
-                f"curl -X POST {base}/v1/infer \\\n"
+                f"curl -X POST {base}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
-                '  -d \'{"mode": "search", "preset": "fast", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'\n'
+                '  -d \'{"action": "search", "preset": "fast", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'\n'
                 "# preset=fast 等价上游 CLI 默认；同进程复用已加载模型，默认零落盘\n"
                 "# 可加 stop_on_first_solution / and_node_cost_fn_class / limit_iterations 等细粒度参数"
             ),
             "js_fetch": (
-                "const available = await (await fetch('" + base + "/v1/models/available')).json();\n"
-                "const res = await fetch('" + base + "/v1/infer', {\n"
-                "  method: 'POST',\n"
-                "  headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + API_KEY },\n"
-                "  body: JSON.stringify({ mode: 'predict', smiles: 'CC(=O)Oc1ccccc1C(=O)O' })\n"
+                "const API = '" + base + "/';\n"
+                "const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + API_KEY };\n"
+                "const available = await (await fetch(API, { method: 'POST', headers, body: JSON.stringify({ action: 'models/available' }) })).json();\n"
+                "const res = await fetch(API, {\n"
+                "  method: 'POST', headers,\n"
+                "  body: JSON.stringify({ action: 'predict', smiles: 'CC(=O)Oc1ccccc1C(=O)O' })\n"
                 "});\n"
                 "const data = await res.json();  // data.result.reactions"
             ),
             "python": (
                 "import requests\n"
-                f"avail = requests.get('{base}/v1/models/available').json()  # 本机可用模型\n"
-                f"r = requests.post('{base}/v1/infer', headers={{'Authorization': 'Bearer <KEY>'}},\n"
-                "                  json={'mode': 'predict', 'smiles': 'CC(=O)Oc1ccccc1C(=O)O'})\n"
+                f"API = '{base}/'\n"
+                "H = {'Authorization': 'Bearer <KEY>'}\n"
+                "avail = requests.post(API, headers=H, json={'action': 'models/available'}).json()\n"
+                "r = requests.post(API, headers=H,\n"
+                "                  json={'action': 'predict', 'smiles': 'CC(=O)Oc1ccccc1C(=O)O'})\n"
                 "print(r.json()['result']['reactions'])"
             ),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# 版本更新检查（管理后台与未来 App 共用，来源：固定公开 endpoint.json）
+# ---------------------------------------------------------------------------
+def _ver_tuple(v: str):
+    parts = []
+    for p in str(v or "").lstrip("vV").split("."):
+        num = ""
+        for ch in p:
+            if ch.isdigit():
+                num += ch
+            else:
+                break
+        parts.append(int(num or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+@router.get("/update/status")
+def update_status() -> dict:
+    from app.services import self_update
+
+    return {"ok": True, **self_update.status()}
+
+
+@router.post("/update/apply")
+def update_apply(body: Dict[str, Any] = None) -> dict:
+    from app.services import self_update
+
+    return self_update.begin_update(force=bool((body or {}).get("force")))
+
+
+@router.post("/update/cancel")
+def update_cancel() -> dict:
+    from app.services import self_update
+
+    return self_update.cancel_update()
+
+
+@router.post("/update/rollback")
+def update_rollback() -> dict:
+    from app.services import self_update
+
+    return self_update.rollback_update()
+
+
+@router.post("/update/cleanup")
+def update_cleanup() -> dict:
+    from app.services import self_update
+
+    return self_update.cleanup_update_residuals()
+
+
+@router.get("/update/check")
+def update_check(force: bool = False) -> dict:
+    """对比本机版本与公开 endpoint.json 的 release 段，返回是否需要更新。
+
+    release 字段示例（写入固定公开地址，无需改客户端域名）：
+      {"version": "0.3.1", "min_version": "0.3.0", "published_at": "...",
+       "notes": "...", "download_url": "https://...", "force": false}
+    App 侧可直读 endpoint.json，也可调用本接口；检测到新版本时前端会发送
+    APP_UPDATE_AVAILABLE postMessage 给原生 WebView，由原生层完成下载与安装。
+    """
+    from app.services import self_update
+
+    res = endpoint_discovery.fetch(force=force)
+    rel = res.get("release") or {}
+    latest = str(rel.get("version") or "").strip()
+    current = str(config.VERSION)
+    available = bool(latest) and _ver_tuple(latest) > _ver_tuple(current)
+    min_ver = str(rel.get("min_version") or "").strip()
+    force_update = bool(rel.get("force")) or (bool(min_ver) and _ver_tuple(current) < _ver_tuple(min_ver))
+    return {
+        "ok": True,
+        "current": current,
+        "latest": latest or current,
+        "update_available": available,
+        "force": bool(available and force_update),
+        "published_at": str(rel.get("published_at") or ""),
+        "notes": str(rel.get("notes") or ""),
+        "download_url": str(rel.get("download_url") or rel.get("url") or ""),
+        "sha256": str(rel.get("sha256") or "").lower(),
+        "can_auto_update": bool(rel.get("download_url") or rel.get("url")),
+        "channel": str(rel.get("channel") or "stable"),
+        "source": res.get("source") or "",
+        "offline": not res.get("ok"),
+        "has_backup": bool(self_update._latest_backup()),
+        "residual_files": self_update._residual_files(),
+    }
+
+
+@router.get("/environment")
+def environment() -> dict:
+    """运行环境自检：Python / GPU / CUDA / 中文路径兼容策略 / 在线安装状态。"""
+    from app.services import ascii_path
+
+    try:
+        gpu = (hardware.device_info().get("gpu") or {})
+    except Exception:  # noqa: BLE001
+        gpu = {}
+    root = config.ROOT
+    models = config.models_dir()
+    data = config.data_dir()
+    install_log = data / "bootstrap" / "install.log"
+    # torch 变体（CPU / GPU）：决定「是否需要换装 GPU 版」的按钮状态
+    torch_info: Dict[str, Any] = {"installed": False, "variant": "none", "version": "", "cuda": False}
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is not None:
+            import torch
+
+            version = str(getattr(torch, "__version__", ""))
+            cuda = bool(torch.cuda.is_available())
+            torch_info = {
+                "installed": True,
+                "variant": "gpu" if ("cu" in version or cuda) else "cpu",
+                "version": version,
+                "cuda": cuda,
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "ok": True,
+        "version": config.VERSION,
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+        "portable_runtime": (root / "runtime").is_dir(),
+        "utf8_mode": bool(sys.flags.utf8_mode),
+        "launcher_managed": bool(os.environ.get("RETROSIN_LAUNCHER")),
+        "gpu": gpu,
+        "torch": torch_info,
+        "can_install_gpu": _can_install_gpu(gpu),
+        "paths": {
+            "root": str(root),
+            "root_native": str(config.root_native()),
+            "root_alias": ascii_path.alias_kind(root),
+            "models": str(models),
+            "models_native": str(config.models_dir_native()),
+            "models_alias": ascii_path.alias_kind(models),
+            "data": str(data),
+            "data_native": str(config.data_dir_native()),
+            "data_alias": ascii_path.alias_kind(data),
+        },
+        "install_log": str(install_log) if install_log.is_file() else "",
+    }
+
+
+_TORCH_SWITCH: Dict[str, Any] = {"running": False, "target": "", "error": "", "started_at": 0.0, "done_at": 0.0, "result": ""}
+
+
+def _nvidia_cuda_version() -> str:
+    """读取驱动支持的 CUDA 版本（nvidia-smi 首行 "CUDA Version: x.y"）；探测失败返回空。"""
+    import re
+    import shutil
+    import subprocess
+
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return ""
+    try:
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=5,
+                           encoding="utf-8", errors="replace")
+        m = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", (r.stdout or "") + (r.stderr or ""))
+        return m.group(1) if m else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _can_install_gpu(gpu: Optional[Dict[str, Any]] = None) -> bool:
+    """本机能否安装 GPU 版（需 NVIDIA GPU，且驱动 CUDA ≥ 12.1）。
+
+    与 scripts/bootstrap.py 的 detect_gpu().can_gpu 语义保持一致；
+    CUDA 版本读不到时不阻断（实际安装后由 torch.cuda 校验兜底），明确低于 12.1 才判不可用。
+    """
+    if gpu is None:
+        try:
+            gpu = (hardware.device_info().get("gpu") or {})
+        except Exception:  # noqa: BLE001
+            gpu = {}
+    if not gpu.get("name"):
+        return False
+    cuda = str(gpu.get("cuda") or _nvidia_cuda_version() or "").strip()
+    if cuda:
+        try:
+            parts = [int(x) for x in cuda.split(".")[:2]]
+            if tuple(parts) < (12, 1):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+@router.get("/environment/torch")
+def get_torch_state() -> dict:
+    """查询 torch 变体切换任务进度（CPU ↔ GPU）。"""
+    return {"ok": True, **_TORCH_SWITCH}
+
+
+@router.post("/environment/torch")
+def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
+    """按需切换 PyTorch 变体：variant=gpu 安装 CUDA 版；variant=cpu 卸载 GPU 版回到 CPU。
+
+    由 bootstrap 脚本的 switch_torch 执行（复用同一套多线程下载与镜像测速）。
+    """
+    body = body or {}
+    variant = str(body.get("variant") or "").strip().lower()
+    if variant not in ("gpu", "cpu"):
+        raise AppError("variant 只能是 gpu 或 cpu", 400, "INVALID_VARIANT")
+    if _TORCH_SWITCH.get("running"):
+        raise AppError("已有 PyTorch 变体切换任务在运行，请稍候", 409, "TORCH_SWITCH_BUSY")
+    if variant == "gpu":
+        gpu = hardware.device_info(force_gpu=True).get("gpu") or {}
+        if not _can_install_gpu(gpu):
+            raise AppError("本机未检测到可用 NVIDIA GPU（或驱动 CUDA 低于 12.1），无法安装 GPU 版",
+                           400, "NO_GPU")
+    script = config.ROOT / "scripts" / "bootstrap.py"
+    if not script.is_file():
+        raise AppError("缺少 scripts/bootstrap.py，无法切换 PyTorch 变体", 500, "NO_BOOTSTRAP")
+    _TORCH_SWITCH.update(running=True, target=variant, error="", result="",
+                         started_at=time.time(), done_at=0.0)
+
+    def _run() -> None:
+        try:
+            import subprocess
+
+            cmd = [sys.executable, str(script), "--switch-torch", variant]
+            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                                  timeout=3600, encoding="utf-8", errors="replace")
+            _TORCH_SWITCH.update(running=False, done_at=time.time(),
+                                 result="ok" if proc.returncode == 0 else "failed",
+                                 error="" if proc.returncode == 0 else (proc.stderr or proc.stdout or "")[-300:])
+        except Exception as exc:  # noqa: BLE001
+            _TORCH_SWITCH.update(running=False, done_at=time.time(), result="failed",
+                                 error=str(exc)[:300])
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "started": True, "variant": variant}

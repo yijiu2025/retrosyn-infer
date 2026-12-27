@@ -2,7 +2,7 @@
 
 - 密码用 PBKDF2-HMAC-SHA256 + 随机盐存 SQLite `kv`，不以明文落盘；
 - 会话令牌用持久化密钥做 HMAC 签名，7 天有效；改密后轮换密钥使旧会话立即失效；
-- 环境变量 RETROSIN_ADMIN_TOKEN 继续兼容（可直接作为管理令牌或登录密码）。
+- 零环境变量：所有管理凭据均来自后台密码与会话，云端通信密钥通过主动登录获取。
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import threading
 import time
 from typing import Dict, Optional
 
-from app import config
 from app.errors import AppError
 from app.services import store
 
@@ -29,12 +28,8 @@ _FAIL_LOCK = threading.Lock()
 _FAILS: Dict[str, list] = {}
 
 
-def _env_token() -> str:
-    return (config.admin_token() or "").strip()
-
-
 def setup_required() -> bool:
-    return not _env_token() and not store.kv_get(PASSWORD_KV)
+    return not store.kv_get(PASSWORD_KV)
 
 
 def password_configured() -> bool:
@@ -80,9 +75,6 @@ def verify_password(password: str) -> bool:
     pwd = str(password or "")
     if not pwd:
         return False
-    env = _env_token()
-    if env and hmac.compare_digest(pwd, env):
-        return True
     encoded = store.kv_get(PASSWORD_KV)
     return bool(encoded and _verify_hash(pwd, str(encoded)))
 
@@ -123,16 +115,8 @@ def verify_session(token: str) -> bool:
         return False
 
 
-def verify_env_token(token: str) -> bool:
-    env = _env_token()
-    return bool(env and token and hmac.compare_digest(token, env))
-
-
 def verify_credential(token: str) -> bool:
-    api_token = (config.admin_api_token() or "").strip()
-    if api_token and token and hmac.compare_digest(token, api_token):
-        return True
-    return bool(token and (verify_env_token(token) or verify_session(token)))
+    return verify_session(token)
 
 
 def _throttle(client: str) -> None:
@@ -151,14 +135,9 @@ def _clear_throttle(client: str) -> None:
 
 
 def login(password: str, client: str = "") -> str:
-    try:
-        if not verify_password(password):
-            _throttle(client)
-            raise AppError("管理密码不正确", 401, "BAD_PASSWORD")
-    except AppError as exc:
-        if exc.code == "TOO_MANY_ATTEMPTS":
-            raise
-        raise
+    if not verify_password(password):
+        _throttle(client)
+        raise AppError("管理密码不正确", 401, "BAD_PASSWORD")
     _clear_throttle(client)
     return issue_session()
 
@@ -167,5 +146,4 @@ def status() -> Dict[str, object]:
     return {
         "setup_required": setup_required(),
         "password_configured": password_configured(),
-        "env_token": bool(_env_token()),
     }

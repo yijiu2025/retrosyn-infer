@@ -26,6 +26,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "core"
 for _p in (str(ROOT), str(CORE)):
@@ -138,10 +147,13 @@ def main() -> int:
     parser.add_argument("--no-gpu", dest="use_gpu", action="store_false")
     args = parser.parse_args()
 
+    from app.services import ascii_path
+
+    args.model_dir = ascii_path.native_cli_path(args.model_dir)
     os.environ.setdefault("RETROSIN_LOAD_MODEL", args.model_class.lower())
     _install_patches()
 
-    results_dir = Path(args.results_dir)
+    results_dir = Path(ascii_path.native_cli_path(args.results_dir))
     results_dir.mkdir(parents=True, exist_ok=True)
     inventory_file = results_dir / "inventory.smi"
     inventory_file.write_text("\n".join(args.purchasable or []), encoding="utf-8")

@@ -2,7 +2,7 @@
 
 设计要点：
 - 只限制真正消耗算力的 `/v1` 接口；元数据只读接口与健康检查不限制；
-- 以 Bearer 令牌的 SHA-256 作为身份键（不记录明文）；服务令牌（主后端代调）不设并发上限；
+- 以 Bearer 令牌的 SHA-256 作为身份键（不记录明文）；
 - 纯 ASGI 实现，不包 BaseHTTPMiddleware，避免破坏 SSE 长连接与取消传播。
 """
 from __future__ import annotations
@@ -15,7 +15,6 @@ from collections import defaultdict, deque
 from typing import Any, Dict
 
 from app import config
-from app.api import deps
 from app.errors import AppError
 
 _READONLY_V1 = {
@@ -34,7 +33,7 @@ class RateLimiter:
         self._active: Dict[str, int] = defaultdict(int)
         self._last_prune = 0.0
 
-    def _identify(self, headers: Any) -> tuple[str, bool]:
+    def _identify(self, headers: Any) -> str:
         if isinstance(headers, dict):
             raw = headers.get(b"authorization") or headers.get(b"x-api-key") or b""
         else:
@@ -44,10 +43,10 @@ class RateLimiter:
         if token.lower().startswith("bearer "):
             token = token[7:].strip()
         if not token:
-            return "anon", False
-        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:24], deps._is_service_token(token)
+            return "anon"
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
 
-    def acquire(self, ident: str, is_service: bool, rate: int, max_concurrent: int) -> None:
+    def acquire(self, ident: str, rate: int, max_concurrent: int) -> None:
         now = time.time()
         with self._lock:
             if now - self._last_prune > 300:
@@ -59,21 +58,18 @@ class RateLimiter:
             if len(q) >= rate:
                 raise AppError(f"请求过于频繁（每分钟上限 {rate} 次），请稍后再试", 429, "RATE_LIMITED")
             q.append(now)
-            if not is_service:
-                if self._active[ident] >= max_concurrent:
-                    # 频率已计入，但并发拒绝需回退该次计数
-                    if q and q[-1] == now:
-                        q.pop()
-                    raise AppError(
-                        f"当前 Key 并发数已达上限（{max_concurrent}），请等待现有作业完成",
-                        429,
-                        "CONCURRENCY_LIMITED",
-                    )
-                self._active[ident] += 1
+            if self._active[ident] >= max_concurrent:
+                # 频率已计入，但并发拒绝需回退该次计数
+                if q and q[-1] == now:
+                    q.pop()
+                raise AppError(
+                    f"当前 Key 并发数已达上限（{max_concurrent}），请等待现有作业完成",
+                    429,
+                    "CONCURRENCY_LIMITED",
+                )
+            self._active[ident] += 1
 
-    def release(self, ident: str, is_service: bool) -> None:
-        if is_service:
-            return
+    def release(self, ident: str) -> None:
         with self._lock:
             if self._active[ident] > 0:
                 self._active[ident] -= 1
@@ -94,13 +90,10 @@ class RateLimitMiddleware:
         if not path.startswith("/v1/") or path in _READONLY_V1:
             await self.app(scope, receive, send)
             return
-        ident, is_service = limiter._identify(scope.get("headers") or {})
-        # SSE 长连接只占一个 HTTP 连接，不占 GPU 并发槽
-        is_sse = scope.get("method") == "GET" and path.endswith("/events")
+        ident = limiter._identify(scope.get("headers") or {})
         try:
             limiter.acquire(
                 ident,
-                is_service or is_sse,
                 config.key_rate_per_min(),
                 config.key_max_concurrent(),
             )
@@ -124,4 +117,4 @@ class RateLimitMiddleware:
         try:
             await self.app(scope, receive, send)
         finally:
-            limiter.release(ident, is_service)
+            limiter.release(ident)

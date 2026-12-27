@@ -3,7 +3,8 @@
 RetroChimera's RuleApplicationServer spawns `os.cpu_count()` processes by default.
 Each one loads a full copy of the reaction rulebase, which on a 16-core machine
 can submit tens of GB. We patch syntheseus' `cpu_count` before retrochimera is
-imported. The cap comes from RETROSIN_RULE_WORKERS / RETRO_RULE_WORKERS.
+imported. The cap comes from the Web setting `RULE_WORKERS` (rs:RULE_WORKERS),
+passed to workers as RETROSIN_RULE_WORKERS by the gateway.
 """
 from __future__ import annotations
 

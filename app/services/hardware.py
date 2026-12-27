@@ -108,6 +108,16 @@ def _need(spec: catalog.ModelSpec, *, margin: bool = True) -> Tuple[float, float
     )
 
 
+def _torch_available() -> bool:
+    """运行环境里是否真的装好了 torch（用于判断能否纯 CPU 推理）。"""
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("torch") is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def evaluate(
     key: str,
     *,
@@ -115,7 +125,11 @@ def evaluate(
     state: Optional[str] = None,
     margin: bool = True,
 ) -> Dict[str, Any]:
-    """评估单个模型在当前设备上的可运行性与推荐程度。"""
+    """评估单个模型在当前设备上的可运行性与推荐程度。
+
+    默认策略为 **CPU 优先**：没有 NVIDIA GPU 也能运行（只是慢），
+    只有「连 CPU 都不够（内存不足）」时才判定不可运行。
+    """
     spec = catalog.get_spec(key)
     if spec is None:
         raise AppError(f"未知模型：{key}", 400, "UNKNOWN_MODEL")
@@ -132,13 +146,15 @@ def evaluate(
     reasons: List[str] = []
     if not installed:
         reasons.append("权重未安装")
-    if gpu is None:
-        reasons.append("未检测到 NVIDIA GPU（模型权重需要 CUDA 推理）")
-    else:
-        if total_vram + 0.01 < need_vram:
-            reasons.append(f"显卡显存不足：需约 {need_vram:.1f}GB，显卡总显存 {total_vram:.1f}GB")
-        elif free_vram + 0.01 < need_vram:
+    use_gpu = gpu is not None and total_vram + 0.01 >= need_vram
+    if use_gpu:
+        if free_vram + 0.01 < need_vram:
             reasons.append(f"当前空闲显存不足：需约 {need_vram:.1f}GB，空闲 {free_vram:.1f}GB")
+    else:
+        # CPU 兜底：没有 NVIDIA GPU 或显存不足时改走 CPU，只需校验内存。
+        if not _torch_available():
+            reasons.append("运行环境缺少 PyTorch（请重新双击 start.bat / start.sh 完成环境安装）")
+        need_ram = float(getattr(spec, "est_memory_gb", 0.0) or 0.0) + (RAM_MARGIN_GB if margin else 0.0)
     if total_ram + 0.01 < need_ram:
         reasons.append(f"设备内存不足：需约 {need_ram:.1f}GB，总内存 {total_ram:.1f}GB")
     elif available_ram + 0.01 < need_ram:
@@ -157,11 +173,12 @@ def evaluate(
         "can_run_now": can_run_now,
         "can_run_idle": can_run_idle,
         "recommended": installed and can_run_idle and spec.tier == "reverse",
-        "reason": "；".join(reasons) if reasons else "资源满足",
+        "reason": "；".join(reasons) if reasons else ("资源满足（GPU 加速）" if use_gpu else "资源满足（CPU 模式）"),
         "est_ram_gb": round(need_ram, 1),
         "est_vram_gb": round(need_vram, 1),
         "est_load_s": spec.est_load_s,
         "capability": spec.capability,
+        "compute": "gpu" if use_gpu else "cpu",
     }
 
 
@@ -180,7 +197,7 @@ def assert_can_load(key: str, *, margin: bool = True) -> None:
     if ev["can_run_now"]:
         return
     need_ram, need_vram = _need(spec, margin=margin)
-    code = "NO_GPU" if info["gpu"] is None else "INSUFFICIENT_MEMORY"
+    code = "INSUFFICIENT_MEMORY"
     raise AppError(
         f"资源不足，已阻止启动 {spec.label}：{ev['reason']}。"
         "请先卸载空闲模型或改用更轻量的模型。",

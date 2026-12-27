@@ -21,7 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import config  # noqa: E402
 from app.services import auth, store  # noqa: E402
 
 
@@ -46,8 +45,6 @@ def main() -> int:
         print(f"✓ 已清除管理密码（数据库：{db}）")
         print("  现在打开 /admin 会进入「首次设置管理密码」页面，可重新设置。")
 
-    if config.admin_token():
-        print("  注意：环境变量 RETROSIN_ADMIN_TOKEN 已设置，它仍可作为登录密码使用。")
     print("  无需重启网关；若页面仍显示登录框，强制刷新一次即可。")
     return 0
 

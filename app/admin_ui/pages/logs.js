@@ -1,0 +1,64 @@
+/* 运行日志：等级筛选、关键字检索、暂停自动刷新与清空 */
+import { $, $$, esc, fmtTime, icon, toast, confirmDialog } from '../core/util.js';
+import { api } from '../core/api.js';
+import { state, renderIfChanged, loadPage, clearTimer } from '../core/state.js';
+
+const LEVELS = [['', '全部'], ['info', 'INFO'], ['warn', 'WARN'], ['error', 'ERROR']];
+
+export async function load() {
+  const data = await api('/admin/api/logs?limit=200&level=' + encodeURIComponent(state.logsLevel) + '&q=' + encodeURIComponent(state.logsQuery));
+  if (state.page !== 'logs') return;
+  state.data.logs = data;
+  renderIfChanged('logs', data);
+}
+export { load as silent };
+
+export function paint(data) {
+  const box = $('#content'), logs = data.logs || [];
+  if (!$('#lgRoot')) {
+    box.innerHTML = '<div id="lgRoot"><div class="card"><div class="card-head"><h3 class="card-title">系统日志</h3>' +
+      '<div class="btn-row"><button class="btn sm" id="lgPause">' + icon('pause') + '暂停刷新</button>' +
+      '<button class="btn sm danger" id="lgClear">清空日志</button></div></div>' +
+      '<div class="btn-row" id="lgLevels">' + LEVELS.map(l =>
+        '<button class="btn sm ' + (state.logsLevel === l[0] ? 'primary' : '') + '" data-lvl="' + l[0] + '">' + l[1] + '</button>').join('') +
+      '<input id="lgSearch" type="text" placeholder="搜索日志内容" value="' + esc(state.logsQuery) + '">' +
+      '<span class="small muted" id="lgCount"></span></div><div id="lgRows"></div></div></div>';
+    bindEvents();
+  }
+  const rows = logs.length ? logs.map(l =>
+    '<div class="log-row"><span class="log-time">' + fmtTime(l.ts) + '</span>' +
+    '<span class="lvl ' + (l.level === 'error' ? 'error' : (l.level === 'warn' ? 'warn' : 'info')) + '">' + esc(l.level.toUpperCase()) + '</span>' +
+    '<span class="log-src">' + esc(l.source) + '</span><span class="grow">' + esc(l.message) + '</span></div>'
+  ).join('') : '<div class="empty">暂无匹配日志</div>';
+  $('#lgRows').innerHTML = rows;
+  $('#lgCount').textContent = '当前显示 ' + logs.length + ' 条（最多保留最近 2000 条）';
+  $('#lgPause').innerHTML = icon(state.logsPaused ? 'play' : 'pause') + (state.logsPaused ? '继续刷新' : '暂停刷新');
+  $$('#lgLevels [data-lvl]').forEach(btn => btn.classList.toggle('primary', btn.getAttribute('data-lvl') === state.logsLevel));
+}
+
+function bindEvents() {
+  $$('#lgLevels [data-lvl]').forEach(btn => btn.addEventListener('click', () => {
+    state.logsLevel = btn.getAttribute('data-lvl');
+    state.sig.logs = '';
+    load();
+  }));
+  let searchTimer = null;
+  $('#lgSearch').addEventListener('input', e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.logsQuery = e.target.value.trim(); state.sig.logs = ''; load(); }, 300);
+  });
+  $('#lgPause').addEventListener('click', () => {
+    state.logsPaused = !state.logsPaused;
+    state.sig.logs = '';
+    paint(state.data.logs || { logs: [] });
+    if (state.logsPaused) clearTimer();
+    else loadPage();
+  });
+  $('#lgClear').addEventListener('click', () => {
+    confirmDialog('清空日志', '确定清空所有系统日志？', '确认清空', true, async () => {
+      await api('/admin/api/logs', { method: 'DELETE' });
+      toast('已清空', 'ok');
+      await loadPage();
+    });
+  });
+}
