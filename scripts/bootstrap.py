@@ -24,6 +24,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -106,8 +107,11 @@ PYG_WHEEL = {
 }
 # 镜像测速用的探测包（体积足够大、各镜像都有，用于给出稳定的吞吐量）
 SPEED_PROBE_PACKAGES = ["numpy", "scipy"]
-SPEED_TIMEOUT = 6.0          # 单次探测超时（秒）
+SPEED_TIMEOUT = 4.0          # 单次探测总时限（秒）：读满 max_bytes 或到时限即停
 SPEED_MAX_BYTES = 256 * 1024  # 单次探测最多读多少字节（避免浪费流量）
+INDEX_PAGE_PROBE_BYTES = 4 * 1024 * 1024  # 索引子页读取上限 4MB（torch cpu 子页约 370~450KB，目标 wheel 链接在靠后位置）
+SPEED_TEST_DEADLINE = 12.0   # 全部候选源测速的总等待上限，避免单个慢源把安装页拖成「卡住」
+GOOD_PROBE_SPEED = 100 * 1024  # 实测达到该速度（字节/秒）即认可该源，可提前结束其余探测
 AUTO_MIRROR_CACHE_SECONDS = 6 * 3600  # 自动测速结果在进程内复用的时长
 
 # 下载线程数：GitHub 直连单连接较慢，多线程分片下载显著提速
@@ -227,14 +231,26 @@ def _kill_proc(proc: subprocess.Popen) -> None:
         else:
             import signal
             try:
+                # 子进程以 start_new_session 启动（自成进程组），用 killpg 才能把
+                # pip 派生的构建/下载子进程一并杀掉；若未建独立组则退回 kill。
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
-                proc.kill()
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception:  # noqa: BLE001
         try:
             proc.kill()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _subproc_kwargs() -> Dict[str, Any]:
+    """Popen 的平台差异参数：Linux/macOS 用独立进程组，便于终止时连同子进程一起清掉。"""
+    if os.name == "nt":
+        return {}
+    return {"start_new_session": True}
 
 
 def _kill_all_procs() -> None:
@@ -609,22 +625,54 @@ _MIRROR_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
 _TORCH_INDEX_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
-def _http_get(url: str, timeout: float, limit: int = 0, method: str = "GET"):
-    """带 UA 的简单 GET（limit>0 时最多读取 limit 字节）；返回 (bytes, headers)。"""
+def _http_get(url: str, timeout: float, limit: int = 0, method: str = "GET", deadline: float = 0.0):
+    """带 UA 的简单 GET（limit>0 时最多读取 limit 字节）；返回 (bytes, headers)。
+
+    deadline>0 时为「总时限」：从发起请求开始计时，到时限即停（socket 超时只约束单次
+    读阻塞，慢速滴流仍可能拖很久）。仅读满 limit / 到 deadline 就返回已读部分；
+    一个字节都没读到且超时则抛异常。调用方自行容忍短数据。
+    """
     req = urllib.request.Request(
         url, method=method,
         headers={"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION, "Accept": "*/*"},
     )
+    if deadline <= 0:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read(limit) if limit > 0 else resp.read()
+            return data, resp.headers
+    end = time.time() + deadline
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read(limit) if limit > 0 else resp.read()
+        chunks: List[bytes] = []
+        got = 0
+        while got < limit:
+            left = end - time.time()
+            if left <= 0:
+                break
+            try:
+                want = min(65536, limit - got)
+                # read1：有数据就返回，避免 read(n) 等满 n 字节导致 deadline 失效
+                chunk = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+            except (socket.timeout, TimeoutError):
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+        data = b"".join(chunks)
+        if not data:
+            raise TimeoutError("no data within %.1fs" % deadline)
         return data, resp.headers
 
 
 def _speed_probe(url: str, timeout: float, max_bytes: int) -> Tuple[float, "int"]:
-    """实测单个 URL 的下载速度（字节/秒）+ 读取字节数；失败返回 (0.0, 0)。"""
+    """实测单个 URL 的下载速度（字节/秒）+ 读取字节数；失败返回 (0.0, 0)。
+
+    以「读到 max_bytes 或到总时限」中先发生者为准：慢源读满 max_bytes 才停会
+    把探测拖到超时；提前返回时按已读字节/耗时折算，仍然是真实吞吐。
+    """
     t0 = time.time()
     try:
-        data, _headers = _http_get(url, timeout, limit=max_bytes)
+        data, _headers = _http_get(url, timeout, limit=max_bytes, deadline=max(1.0, timeout))
         got = len(data)
         used = max(0.05, time.time() - t0)
         if got <= 0:
@@ -653,10 +701,15 @@ def _pick_probe_link(text: str, simple: str) -> str:
 
 
 def _probe_index_speed(base: str, timeout: float, max_bytes: int) -> Tuple[float, int]:
-    """直接测「索引页 + 包文件」的综合速度，避免只测索引导致预估失真。"""
+    """直接测「索引页 + 包文件」的综合速度，避免只测索引导致预估失真。
+
+    索引页只读前 INDEX_PAGE_PROBE_BYTES 字节（首个 wheel 链接在前部，读整页只会被慢源拖死），
+    且每次网络操作都有总时限，单个慢镜像不会拖住整轮测速。
+    """
     simple = base.rstrip("/") + "/"
     try:
-        html, _ = _http_get(simple + SPEED_PROBE_PACKAGES[0] + "/", timeout, limit=max_bytes * 8)
+        html, _ = _http_get(simple + SPEED_PROBE_PACKAGES[0] + "/", timeout,
+                            limit=INDEX_PAGE_PROBE_BYTES, deadline=min(timeout, 3.0))
         if not html:
             return 0.0, 0
         link = _pick_probe_link(html.decode("utf-8", "replace"), simple)
@@ -672,10 +725,10 @@ def _probe_index_speed(base: str, timeout: float, max_bytes: int) -> Tuple[float
         return 0.0, 0
 
 
-def _probe_one(base: str, timeout: float, max_bytes: int, tries: int = 3) -> Tuple[float, int]:
+def _probe_one(base: str, timeout: float, max_bytes: int, tries: int = 2) -> Tuple[float, int]:
     """同一镜像重试几次取最快值：镜像偶发慢响应/超时会低估真实速度。"""
     best_speed, best_bytes = 0.0, 0
-    for i in range(max(1, tries)):
+    for _i in range(max(1, tries)):
         speed, got = _probe_index_speed(base, timeout, max_bytes)
         if speed > best_speed:
             best_speed, best_bytes = speed, got
@@ -686,7 +739,10 @@ def _probe_one(base: str, timeout: float, max_bytes: int, tries: int = 3) -> Tup
 
 def speed_test_mirrors(candidates: Optional[List[Tuple[str, str]]] = None,
                        timeout: float = 0, max_bytes: int = 0) -> List[Dict[str, Any]]:
-    """并行测速所有候选镜像，返回按速度降序排列的结果（带 6 小时进程内缓存）。"""
+    """并行测速所有候选镜像，返回按速度降序排列的结果（带 6 小时进程内缓存）。
+
+    总等待有上限（SPEED_TEST_DEADLINE）：到点仍未返回的慢源按 0 处理，不阻塞安装流程。
+    """
     global _MIRROR_CACHE
     now = time.time()
     if candidates is None and _MIRROR_CACHE["data"] and now - float(_MIRROR_CACHE["at"]) < AUTO_MIRROR_CACHE_SECONDS:
@@ -695,16 +751,28 @@ def speed_test_mirrors(candidates: Optional[List[Tuple[str, str]]] = None,
     timeout = timeout or SPEED_TIMEOUT
     max_bytes = max_bytes or SPEED_MAX_BYTES
     results: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, max(1, len(pool)))) as ex:
+    budget = max(SPEED_TEST_DEADLINE, timeout + 1.0)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(5, max(1, len(pool))))
+    try:
         futs = {ex.submit(_probe_one, url, timeout, max_bytes): (name, url) for name, url in pool}
-        for fut in concurrent.futures.as_completed(futs):
-            name, url = futs[fut]
-            try:
-                speed, got = fut.result()
-            except Exception:  # noqa: BLE001
-                speed, got = 0.0, 0
-            results.append({"name": name, "url": url, "speed": round(speed / 1024 / 1024, 2),
-                            "bytes": got})
+        done_names: set = set()
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=budget):
+                name, url = futs[fut]
+                done_names.add(name)
+                try:
+                    speed, got = fut.result()
+                except Exception:  # noqa: BLE001
+                    speed, got = 0.0, 0
+                results.append({"name": name, "url": url, "speed": round(speed / 1024 / 1024, 2),
+                                "bytes": got})
+        except concurrent.futures.TimeoutError:
+            pass  # 到总时限仍未返回的慢源按 0 分处理
+        for name, url in pool:
+            if name not in done_names:
+                results.append({"name": name, "url": url, "speed": 0.0, "bytes": 0})
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     results.sort(key=lambda x: (-x["speed"], x["name"]))
     if candidates is None:
         _MIRROR_CACHE = {"at": now, "data": list(results)}
@@ -745,23 +813,39 @@ TORCH_INDEX = {
 }
 
 
-def _index_has_target(url: str, pkg: str, tag: str, timeout: float = 12.0) -> bool:
+def _index_has_target(url: str, pkg: str, tag: str, timeout: float = 12.0) -> Optional[bool]:
     """校验索引（PEP 503）在 <index>/<pkg>/ 子页确实列出目标 wheel。
 
     只看根页不够：SJTU/官方根页只列包名子目录、不含具体文件名；
     而阿里云目录页虽然含文件名却无法被 pip 解析。所以统一按 pip 的解析方式
     检查 <index>/<pkg>/ 子页，并兼容 + / %2B / &#43; 三种编码。
+
+    目标 wheel 链接在子页靠后位置（torch 的 cpu 子页约 370~450KB 才出现
+    torch-2.2.2+cpu），所以读页要给足 4MB 上限 + 总时限；不能只读前 256KB，
+    否则会把「页面靠后」误判成「缺失」。
+
+    在页面未读完整（短于 Content-Length，说明被时限截断）时返回 None 表示无法判定，
+    调用方按「未知」处理而不是按「缺失」；读取失败/被截断一律不当作「确认缺失」。
     """
     base = url.rstrip("/") + "/"
     sub = base + pkg + "/"
     try:
-        html, _ = _http_get(sub, timeout)
+        html, headers = _http_get(sub, timeout, limit=INDEX_PAGE_PROBE_BYTES,
+                                  deadline=min(timeout, 8.0))
         text = html.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
-        return False
+        return None
     # 文件名可能被 HTML 转义（+ → &#43;）或 URL 编码（%2B）
     needles = [f"{pkg}-{tag}", f"{pkg}-{tag}".replace("+", "&#43;"), f"{pkg}-{tag}".replace("+", "%2B")]
-    return any(n in text for n in needles)
+    if any(n in text for n in needles):
+        return True
+    try:
+        expect = int(headers.get("Content-Length") or 0)
+    except Exception:  # noqa: BLE001
+        expect = 0
+    if expect and len(html) < expect:
+        return None  # 页面没读完（被时限截断），不能判定为缺失
+    return False
 
 
 def _probe_torch_speed(base: str, pkg: str, timeout: float, max_bytes: int) -> Tuple[float, int]:
@@ -772,7 +856,8 @@ def _probe_torch_speed(base: str, pkg: str, timeout: float, max_bytes: int) -> T
     """
     simple = base.rstrip("/") + "/"
     try:
-        html, _ = _http_get(simple + pkg + "/", timeout, limit=max_bytes * 8)
+        html, _ = _http_get(simple + pkg + "/", timeout,
+                            limit=INDEX_PAGE_PROBE_BYTES, deadline=min(timeout, 6.0))
         if not html:
             return 0.0, 0
         link = _pick_probe_link(html.decode("utf-8", "replace"), simple)
@@ -783,8 +868,50 @@ def _probe_torch_speed(base: str, pkg: str, timeout: float, max_bytes: int) -> T
         return 0.0, 0
 
 
+def _torch_needles(tag: str) -> List[str]:
+    """目标 wheel 在索引页里的三种可能写法：+ / &#43; / %2B。"""
+    return ["torch-" + tag, "torch-" + tag.replace("+", "&#43;"), "torch-" + tag.replace("+", "%2B")]
+
+
+def _probe_torch_index_one(cand: str, tag: str) -> Dict[str, Any]:
+    """并行探测单个 PyTorch 索引：读一次 <index>/torch/ 子页同时完成「校验 + 测速」。
+
+    此前校验与测速各读一次子页（每源两次整页读取），官方源慢时单源耗时 21s；
+    合并后每个候选只读一次页面 + 下载 256KB 实测，并用总时限截断。
+
+    ok 三态：True=含目标；False=确认不含；None=页面没读完（被时限截断）无法判定。
+    """
+    simple = cand.rstrip("/") + "/"
+    try:
+        html, headers = _http_get(simple + "torch/", SPEED_TIMEOUT * 2,
+                                  limit=INDEX_PAGE_PROBE_BYTES, deadline=min(SPEED_TIMEOUT * 2, 8.0))
+        text = html.decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return {"name": cand, "speed": 0.0, "bytes": 0, "ok": None}
+    ok: Optional[bool] = any(n in text for n in _torch_needles(tag))
+    if not ok:
+        try:
+            expect = int(headers.get("Content-Length") or 0)
+        except Exception:  # noqa: BLE001
+            expect = 0
+        if expect and len(html) < expect:
+            ok = None  # 页面没读完，不能判定为缺失
+        else:
+            ok = False
+    link = _pick_probe_link(text, simple)
+    if not link:
+        return {"name": cand, "speed": 0.0, "bytes": 0, "ok": ok}
+    speed, got = _speed_probe(link, SPEED_TIMEOUT, SPEED_MAX_BYTES)
+    return {"name": cand, "speed": speed, "bytes": got, "ok": ok}
+
+
 def pick_torch_index(kind: str, log_result: bool = True) -> str:
-    """为 PyTorch 轮子选最快索引（SJTU / 官方），带 6 小时缓存。"""
+    """为 PyTorch 轮子选最快索引（SJTU / 官方），带 6 小时缓存。
+
+    各候选并行探测（含总时限）；一旦某个候选「含目标 + 实测速度达标」就立即采用并
+    结束其余探测（官方源常见 0.03~0.06MB/s，等它只会白等十几秒）。
+    此前串行逐个跑「校验 + 测速」，实测整段 17~54 秒，页面看起来像卡住。
+    """
     key = "gpu" if kind == "gpu" else "cpu"
     now = time.time()
     cached = _TORCH_INDEX_CACHE.get(key)
@@ -793,22 +920,61 @@ def pick_torch_index(kind: str, log_result: bool = True) -> str:
     tag = "2.2.2+cu121" if key == "gpu" else "2.2.2+cpu"
     url = TORCH_INDEX[key][0]
     try:
-        rows = []
-        for cand in TORCH_INDEX[key]:
-            ok = _index_has_target(cand, "torch", tag)
-            speed, got = _probe_torch_speed(cand, "torch", SPEED_TIMEOUT, SPEED_MAX_BYTES)
-            # 目录页本身不算下载速度（无 whl 链接时 _probe_torch_speed 为 0），用可达性 + 速度排序
-            rows.append({"name": cand, "speed": speed, "bytes": got, "ok": ok})
-        rows.sort(key=lambda x: (not x["ok"], -x["speed"], x["name"]))
-        valid = [r for r in rows if r["ok"]]
-        if valid:
-            # 在可达且含目标轮子的源里优先取测速更快的；全为 0 时取第一个有效
-            valid_speed = [r for r in valid if r["speed"] > 0]
-            url = valid_speed[0]["name"] if valid_speed else valid[0]["name"]
+        cands = list(TORCH_INDEX[key])
+        rows: List[Dict[str, Any]] = []
+        budget = max(SPEED_TEST_DEADLINE, SPEED_TIMEOUT + 1.0)
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(cands)))
+        try:
+            futs = {ex.submit(_probe_torch_index_one, cand, tag): cand for cand in cands}
+            done = set()
+            chosen = ""
+            try:
+                for fut in concurrent.futures.as_completed(futs, timeout=budget):
+                    cand = futs[fut]
+                    done.add(cand)
+                    try:
+                        row = fut.result()
+                    except Exception:  # noqa: BLE001
+                        row = {"name": cand, "speed": 0.0, "bytes": 0, "ok": False}
+                    rows.append(row)
+                    # 已确认含目标且速度达标 → 直接采用，不再等慢源
+                    if row.get("ok") and row.get("speed", 0) >= GOOD_PROBE_SPEED:
+                        chosen = str(row["name"])
+                        break
+            except concurrent.futures.TimeoutError:
+                pass
+            if not chosen:
+                # ok=True（确认含目标）优先；ok=None（页面被时限截断、无法判定，可能
+                # 只是慢源没读完）仅作兜底，不把未知当成「缺失」直接排除
+                valid = [r for r in rows if r.get("ok") is True]
+                unknown = [r for r in rows if r.get("ok") is None]
+                if valid:
+                    valid_speed = [r for r in valid if r["speed"] > 0]
+                    url = valid_speed[0]["name"] if valid_speed else valid[0]["name"]
+                else:
+                    unknown_speed = [r for r in unknown if r["speed"] > 0]
+                    if unknown_speed:
+                        url = unknown_speed[0]["name"]
+            else:
+                url = chosen
+            # 日志补全未完成的候选（被提前结束或超时），标注未测便于排查
+            measured = {r["name"] for r in rows}
+            for cand in cands:
+                if cand not in measured:
+                    rows.append({"name": cand, "speed": 0.0, "bytes": 0, "ok": None, "skipped": True})
+            rows.sort(key=lambda x: (0 if x.get("ok") is True else (1 if x.get("ok") is None else 2),
+                                     -x.get("speed", 0), x["name"]))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
         if log_result:
-            log("PyTorch 索引测速：" + " · ".join(
-                f"{r['name']}={'含目标' if r['ok'] else '缺失'}/{r['speed'] / 1024 / 1024:.2f}MB/s" for r in rows)
-                + " → 选用 " + url)
+            parts = []
+            for r in rows:
+                if r.get("skipped"):
+                    parts.append(f"{r['name']}=未测（已选定更快源）")
+                else:
+                    state = "含目标" if r.get("ok") is True else ("未知" if r.get("ok") is None else "缺失")
+                    parts.append(f"{r['name']}={state}/{r['speed'] / 1024 / 1024:.2f}MB/s")
+            log("PyTorch 索引测速：" + " · ".join(parts) + " → 选用 " + url)
     except Exception:  # noqa: BLE001
         pass
     _TORCH_INDEX_CACHE[key] = {"at": now, "url": url}
@@ -984,16 +1150,20 @@ def _download_python_from(name: str, url: str, target: Path, tmp_dir: Path, on_p
 
 
 def _rank_python_sources(candidates: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
-    """并行探测各下载源（可达性 + 1MB 实测速度），返回按速度降序的候选列表。"""
+    """并行探测各下载源（可达性 + 1MB 实测速度），返回按速度降序的候选列表。
+
+    带总时限：到点仍未测完的慢源（如 GitHub 直连/代理）按 0 分排在后面，
+    由下载阶段按顺序回退，不拖住「开始下载」这一步。
+    """
     def probe(item: Tuple[str, str]) -> Tuple[float, str, str]:
         name, url = item
         speed = 0.0
         try:
-            total, can_range = _probe_download(url, timeout=8.0)
+            total, can_range = _probe_download(url, timeout=6.0)
             if total <= 0:
                 return 0.0, name, url
             if can_range:
-                speed, got = _speed_probe(url, 6.0, min(1024 * 1024, total + 1))
+                speed, got = _speed_probe(url, 3.0, min(1024 * 1024, total + 1))
                 if got <= 0:
                     speed = 0.0
         except Exception:  # noqa: BLE001
@@ -1001,11 +1171,24 @@ def _rank_python_sources(candidates: List[Tuple[str, str]]) -> List[Tuple[str, s
         return speed, name, url
 
     rows: List[Tuple[float, str, str]] = []
+    done_names: set = set()
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates))))
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
-            rows = list(pool.map(probe, candidates))
+        futs = {ex.submit(probe, item): item for item in candidates}
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=8.0):
+                row = fut.result()
+                done_names.add(row[1])
+                rows.append(row)
+        except concurrent.futures.TimeoutError:
+            pass
     except Exception:  # noqa: BLE001
-        rows = [(0.0, n, u) for n, u in candidates]
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    for name, url in candidates:
+        if name not in done_names:
+            rows.append((0.0, name, url))
     rows.sort(key=lambda r: -r[0])
     if rows and any(r[0] > 0 for r in rows):
         log("Python 下载源测速：" + " · ".join(
@@ -1163,7 +1346,7 @@ def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: 
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **_subproc_kwargs(),
     )
     ACTIVE_PROCS.append(proc)
     t0 = time.time()
@@ -1301,7 +1484,7 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **_subproc_kwargs(),
     )
     ACTIVE_PROCS.append(proc)
     tail: List[str] = []
@@ -1458,14 +1641,21 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
 
 def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
     """安装依赖：自动选最快镜像；auto=按检测结果默认 GPU（支持时），否则 CPU。"""
+    if mirror and mirror != "auto":
+        set_state(step="安装依赖", detail="正在测速镜像（" + str(mirror) + "）")
+    else:
+        set_state(step="安装依赖", detail="正在测速并选择最快镜像")
     mirror = pick_mirror(mirror)
     index = MIRRORS.get(mirror, MIRRORS["pypi"])
     common = ["-i", index]
     set_state(mirror=mirror)
+    log("选用 PyPI 镜像：" + str(mirror) + "（" + index + "）")
 
     def _install_torch(kind: str) -> None:
         label = "安装 GPU 版 PyTorch" if kind == "gpu" else "安装 CPU 版 PyTorch"
+        set_state(detail="正在选择 PyTorch 轮子索引（" + ("CUDA 12.1" if kind == "gpu" else "CPU") + " 版）")
         src = pick_torch_index(kind)
+        log(label + " 使用索引：" + src)
         if kind == "gpu":
             args = ["torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
                     "--index-url", src, "--extra-index-url", index]
@@ -1722,7 +1912,7 @@ def _pip_run(py: Path, sub_args: List[str], step_start: float, step_end: float, 
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                            errors="replace", bufsize=1, env=env)
+                            errors="replace", bufsize=1, env=env, **_subproc_kwargs())
     ACTIVE_PROCS.append(proc)
     try:
         assert proc.stdout is not None
@@ -1872,12 +2062,15 @@ def _wait_and_open(port: int, path: str = "/", timeout: float = 45.0) -> int:
 
 
 def _make_server(port: int) -> ThreadingHTTPServer:
-    """绑定 127.0.0.1:port；Windows 上缩小 SO_REUSEADDR 冲突面，失败重试数次。"""
+    """绑定 127.0.0.1:port；失败重试数次（Windows 上缩小 SO_REUSEADDR 冲突面）。"""
     last_err: Optional[Exception] = None
     for _ in range(25):
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
             srv.allow_reuse_address = True
+            # Linux 上 ThreadingHTTPServer 默认 daemon_threads=True，但显式声明避免
+            # 退出时被阻塞的 handler 线程拖住（页面轮询/长连接）。
+            srv.daemon_threads = True
             return srv
         except OSError as exc:
             last_err = exc

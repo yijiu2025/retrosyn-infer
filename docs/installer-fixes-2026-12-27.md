@@ -1,13 +1,67 @@
-# 安装器修复说明：下载提速 · GPU 优先 · 关页终止清理
+# 安装器修复说明：下载提速 · GPU 优先 · 关页终止清理 · 探测提速与 Linux 兼容
 
 > 版本：2026-12-27
 > 涉及文件：`scripts/bootstrap.py`、`scripts/bootstrap.ps1`、`scripts/bootstrap-web.ps1`、`scripts/install-page.html`、`start.sh`、`README.md`、`scripts/build-portable.py`、`app/services/hardware.py`
 
-本次修复针对节点安装器（`bootstrap.py` / `bootstrap.ps1`）的三个问题：
+本次修复针对节点安装器（`bootstrap.py` / `bootstrap.ps1`）的几个问题：
 
 1. 便携 Python 下载慢（约 0.5 MB/s，安装卡在「下载便携 Python」）
 2. 默认计算模式没有按本机配置选择（支持 GPU 时仍默认 CPU）
 3. 点击安装页面右上角 × 不能终止安装进程，已下载内容删不掉
+4. 「安装依赖 · 正在测速并选择最快镜像」阶段长时间没有反应（PyTorch 索引探测串行 + 页面读取无总时限）
+5. Linux 上运行安装器的兼容性细节（进程组终止、无桌面浏览器、路径/权限）
+
+---
+
+## 0. 安装过程「卡一会」的原因与修复（PyTorch 索引探测）
+
+### 原问题
+
+在「安装依赖」步骤，页面停在「正在测速并选择最快镜像」十几秒到几十秒，日志里只有下一行
+「PyTorch 索引测速：…」才出现。原因在 `pick_torch_index()`：
+
+- 旧实现**串行**遍历候选索引（SJTU、官方），每个候选先 `_index_has_target()` 读一次
+  `<index>/torch/` 子页，再 `_probe_torch_speed()` 又读一次同一子页并下载 256KB 测速；
+- `_http_get` 原来只用 socket 超时（单次读阻塞上限），并没有**总时限**：一个慢速滴流的
+  响应可以一直拖下去；
+- 官方索引子页 `download.pytorch.org/whl/cpu/torch/` 约 448KB、慢速下整页读取要 14s，
+  常速下 2–4s；旧超时 6s/次、串行两个源，实测 `pick_torch_index` 整段 **gpu 17.2s / cpu 53.9s**
+  （更早已优化过一次：gpu 13.4s / cpu 28.7s）。
+
+此外 `speed_test_mirrors()`（5 个 PyPI 镜像并行）和 `_rank_python_sources()`（3 个 Python 下载源）
+也有同样问题：没有总等待上限，一个慢源（pypi.org 常 30s+、github 直连半分钟）会把整步拖住。
+
+### 修复
+
+均在 `scripts/bootstrap.py`：
+
+| 改动 | 说明 |
+| --- | --- |
+| `_http_get(..., deadline=)` | 新增**总时限**：从发起请求开始计时，到点即停并返回已读部分；用 `read1()` 避免 `read(n)` 等满 n 字节导致时限失效。`_speed_probe` 同步传入 deadline |
+| `_probe_torch_index_one()` | 合并「校验 + 测速」：每个候选只读**一次** `<index>/torch/` 子页（上限 `INDEX_PAGE_PROBE_BYTES = 4MB`、总时限 8s），同时完成 `ok` 判定与测速下载；`ok` 改为三态 `True/False/None`——`None` 表示页面被时限截断没读完，**不能判成缺失** |
+| `pick_torch_index()` | 各候选**并行**探测并带总时限（`SPEED_TEST_DEADLINE = 12s`）；一旦某候选「含目标 + 实测 ≥ `GOOD_PROBE_SPEED`（100KB/s）」立即采用并提前结束其余探测；`ok=True` 优先，`ok=None` 仅作兜底；日志把未测源标为「未测（已选定更快源）」 |
+| `speed_test_mirrors()` | 汇总加总等待上限；单个镜像的重试 3→2 次、索引页读取带 3s 总时限；到点未返回的源按 0 分记录（不再卡住） |
+| `_rank_python_sources()` | 可达性探测 8s→6s、测速 6s→3s，汇总总等待 8s；未测完的源按 0 分排后（下载阶段仍按序回退） |
+| `install_deps()` / `_install_torch()` | 探测期间 `set_state(step="安装依赖", detail="正在测速并选择最快镜像" / "正在选择 PyTorch 轮子索引（CUDA 12.1 版）" / "正在测速镜像（mirror）")`，并记录「选用 PyPI 镜像 / 使用索引」，页面不再看起来静止 |
+
+### 验证（本机实测，RTX 4070 / Windows）
+
+| 项目 | 改动前 | 改动后 |
+| --- | --- | --- |
+| `pick_torch_index("gpu")` | 17.2s | **1.3–1.5s** |
+| `pick_torch_index("cpu")` | 53.9s | **1.3–1.5s** |
+| `speed_test_mirrors()`（5 镜像并行） | 33–57s | **8.2–9.0s** |
+| `_rank_python_sources()`（3 源） | 9.7–12s | **5.4–8.1s** |
+| 慢速滴流响应（本地 server 1KB/50ms） | 超过 30s | **2.0s 按总时限截断返回** |
+| 选源结果 | gpu→SJTU cu121、cpu→SJTU cpu、PyPI→tsinghua | 同左（未因提速而选错） |
+| SJTU 不可用（模拟仅官方源） | — | 3.2s 回退到官方索引 |
+| 全部候选不可达（模拟） | — | 2.1s 返回首候选（不抛错） |
+
+`_index_has_target()` 语义核对：SJTU cpu/cu121 → `True`（0.4–0.6s）；阿里云 `pytorch-wheels/cu121`
+（目录页，无 `torch/` 子页，请求返回 404）→ `None`（读取失败不判为「确认缺失」）；官方 cpu 子页
+在 8s 时限内可能读不完全页 → `None`（不再把「慢」误判成「缺失」）。
+因此 `pick_torch_index()` 里「确认含目标」优先、「未知」仅兜底，选源仍稳定落到 SJTU
+（1.3s 实测 0.3MB/s，官方 0.03–0.06MB/s）。
 
 ---
 
@@ -17,6 +71,31 @@
 
 - 安装器只从 GitHub 直连下载 python-build-standalone（实测直连失败或极慢），速度约 0.5 MB/s。
 - 单个连接下载 35 MB 需要一两分钟，且失败后没有备用源。
+
+### 修复、验证、从 GitHub 拉取并测试
+
+见下文各节。Linux 兼容补充：
+
+- **Linux 子进程终止**：`_kill_proc` 在 POSIX 下 `os.killpg(os.getpgid(pid), SIGTERM)`，但此前
+  `Popen` 未建独立进程组，`killpg` 实际退化为 `proc.kill()`，pip 派生的构建/下载子进程可能残留。
+  现统一通过 `_subproc_kwargs()` 给三处 pip 子进程（`_pip_install_stream` / `_pkg_report` / `_pip_run`）
+  加 `start_new_session=True`，终止时 `killpg` 生效，关页清理更彻底。
+- **Linux 无桌面**：`bootstrap.py` 仅在 `sys.platform == "win32"` 时自动打开浏览器；`start.sh` 的
+  `open_url()` 在无 `DISPLAY/WAYLAND_DISPLAY/XDG_CURRENT_DESKTOP` 时只打印地址；
+  `install-page.html` 在 Linux 下「选择目录」改为 `prompt()` 手输路径，且 `start.sh` 预先固定
+  `models_dir`（`fixed_dir=1`）成只读展示。
+- **Linux 可用性核对**：`PY_ASSETS` 含 `linux/x86_64`、`linux/aarch64` 的
+  python-build-standalone 资产；`npmmirror` 对 Linux 资产返回 302 到 `cdn.npmmirror.com` 且可下载
+  （本机实测 x86_64 资产 200，27.4MB）；SJTU/官方 PyTorch 索引含
+  `torch-2.2.2+cu121-cp310-cp310-linux_x86_64.whl`、`torch-2.2.2+cpu-...-linux_x86_64.whl`；
+  PyG 索引含 `torch_scatter-2.1.2+pt22cu121-cp310-cp310-linux_x86_64.whl` 与 `+pt22cpu` 版。
+  `start.sh` 无系统 Python 时按 `npmmirror → github → ghproxy` 三源自举，解压后
+  `runtime/bin/python` 被 `runtime_python()` 识别。**未在真实 Linux 机器上端到端跑过**（本次只在
+  Windows 上做了代码/资产/网络可达性核对）。
+
+---
+
+## 2. 便携 Python 多源与 GPU 首选（前次修复，保留）
 
 ### 修复
 
@@ -165,7 +244,7 @@ chmod +x start.sh scripts/*.sh
 
 | 文件 | 变更 |
 | --- | --- |
-| `scripts/bootstrap.py` | 多源测速 + 分片下载便携 Python；`pick_torch_index` 增加阿里云并校验目标轮子存在；`detect_gpu`/`build_plan`/`do_install` 改为 GPU 首选；页面心跳 + 关页自动取消；清理重试 |
+| `scripts/bootstrap.py` | 多源测速 + 分片下载便携 Python；`pick_torch_index` 去掉阿里云（非 PEP 503 索引）并校验 `<index>/torch/` 子页目标轮子；探测提速：`_http_get` 总时限、`_probe_torch_index_one` 合并校验+测速、并行 + 提前结束、三态 `ok`；PyPI 镜像/Python 源测速加总时限；`install_deps` 探测阶段 state 文案；Linux 子进程组 `start_new_session`；`daemon_threads`；`detect_gpu`/`build_plan`/`do_install` GPU 首选；页面心跳 + 关页自动取消；清理重试 |
 | `scripts/bootstrap.ps1` | C# 下载器 `RankSources`/`CancelNow`；多源顺序下载与切源；原子写 `status.json`；`Test-PageClosed` 关页检测；GPU 首选默认；残留清理重试 |
 | `scripts/bootstrap-web.ps1` | 页面心跳 `web-alive.stamp`；`Read-TextShared` 共享读；原子写 |
 | `scripts/install-page.html` | 计算模式选项与默认值同步；`beforeunload` 提示 + `pagehide` 发送 `/api/cancel`；计划文案 |
