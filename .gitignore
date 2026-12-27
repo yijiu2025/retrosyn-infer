@@ -5,21 +5,27 @@ venv/
 .env
 .env.*
 !.env.example
-models/
-*.ckpt
-*.h5
 *.zip
 .pytest_cache/
 .ruff_cache/
-logs/
-data/
-# 便携运行环境与打包产物（每台设备在线安装生成，不随 git 分发）
-runtime/
-dist/
-*.part
-# 安装器临时/探针目录
-data/bootstrap/wheels*/
-data/bootstrap/_probe*/
 .DS_Store
 .vscode/
 .idea/
+
+# 目录级忽略必须写成 `/name/`（只匹配仓库根目录）：
+# 写成 `models/`、`data/` 会同时匹配 core/retrochimera/models、core/retrochimera/data
+# 等任何同名子目录，导致上游源码被误排除、克隆后 import 失败。
+/models/
+/data/
+/logs/
+*.ckpt
+*.h5
+
+# 便携运行环境与打包产物（每台设备在线安装生成，不随 git 分发）
+/runtime/
+/dist/
+*.part
+
+# 安装器临时/探针目录
+/data/bootstrap/wheels*/
+/data/bootstrap/_probe*/
