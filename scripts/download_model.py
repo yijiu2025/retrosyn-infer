@@ -5,8 +5,12 @@
 模型权重体积在 272MB ~ 4.3GB 之间，不随 git 仓库分发（`.gitignore` 已忽略 models/）。
 本脚本提供两条路：
 
-  1) 在线下载官方 checkpoint（figshare）并解压到 <模型目录>/<dirname>/；
+  1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（自动在可用源间切换，
+     优先 ndownloader.figshare.com；被 WAF 拦截的 figshare.com 入口会自动跳过）；
   2) 已有压缩包时直接从本地 zip 导入（--from-zip），适合用浏览器/网盘下好的情况。
+
+自建镜像/分发给其他用户：设环境变量 RETROSIN_MODEL_MIRROR="https://your-host/{name}"
+（占位符 {key} {fid} {name}，多个用分号分隔），或 --url <地址> 指定单次下载源。
 
 用法（在 model-backend 目录下执行）：
 
@@ -78,10 +82,25 @@ MODELS: Dict[str, Dict[str, object]] = {
         "kind": "forward",
         "figshare_file": 66654872,
         "zip_bytes": 835317085,
-        "md5": "",
+        "md5": "0eba4b70c9594fde311cd80e80d7b0af",
     },
 }
-FIGSHARE_URL = "https://figshare.com/ndownloader/files/{fid}"
+
+# 官方下载地址（按可用性排序，脚本会依次探测并自动选第一个能用的）：
+#   1) ndownloader.figshare.com —— 官方 CDN，实测支持 Range 断点续传；
+#   2) api.figshare.com/v2/file/download —— API 入口，302 到上面同一个 CDN；
+#   3) figshare.com/ndownloader —— 网页入口，常被 WAF 挑战（HTTP 202 空响应），仅作兜底。
+# 三者文件 id 相同；`figshare_file` 是文件 id（不是文章 id）。
+FIGSHARE_HOSTS: Tuple[str, ...] = (
+    "https://ndownloader.figshare.com/files/{fid}",
+    "https://api.figshare.com/v2/file/download/{fid}",
+    "https://figshare.com/ndownloader/files/{fid}",
+)
+FIGSHARE_URL = FIGSHARE_HOSTS[0]  # 兼容旧引用
+#: 自建镜像模板（可选）。设置后优先于官方源；支持 {key} / {fid} / {name} 占位符，
+#: 例如 https://models.example.com/retrosyn/{name} 或 http://1.2.3.4/files/{fid}。
+MIRROR_ENV = "RETROSIN_MODEL_MIRROR"
+MD5_CHUNK = 4 * 1024 * 1024
 
 
 # --------------------------------------------------------------------------- 模型目录
@@ -159,6 +178,59 @@ def _open_range(url: str, start: int, end: int, timeout: float = 30.0):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def candidate_urls(meta: Dict[str, object], override: str = "") -> List[str]:
+    """按优先级返回该模型的候选下载地址（探测到第一个可用源就用它）。
+
+    优先级：显式 --url > 环境变量 RETROSIN_MODEL_MIRROR > 官方 FIGSHARE_HOSTS。
+    镜像模板可用 {key} / {fid} / {name} 占位符。
+    """
+    urls: List[str] = []
+    if override:
+        urls.append(override)
+    mirror = (os.environ.get(MIRROR_ENV) or "").strip()
+    if mirror and not override:
+        for tpl in mirror.split(";"):
+            tpl = tpl.strip()
+            if not tpl:
+                continue
+            try:
+                urls.append(tpl.format(key=meta.get("key", ""), fid=meta.get("figshare_file"),
+                                       name=str(meta.get("dirname", "")) + ".zip"))
+            except (KeyError, IndexError, ValueError):
+                urls.append(tpl)
+    if not override:
+        for tpl in FIGSHARE_HOSTS:
+            urls.append(tpl.replace("{fid}", str(meta["figshare_file"])))
+    # 去重保序
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _pick_source(urls: List[str], expected_mb: float = 0.0) -> Tuple[str, int, bool]:
+    """依次探测候选地址：返回第一个可下载（Range 206 或 200 且非 WAF 空响应）的源。
+
+    全部失败时抛出最后一个可读错误。
+    """
+    last_err: Optional[Exception] = None
+    for i, url in enumerate(urls):
+        try:
+            total, range_ok = probe_total(url)
+            if total <= 0 and not range_ok:
+                raise RuntimeError("返回空响应（可能是 WAF 拦截）")
+            if i > 0:
+                print(f"[下载源] 官方源不可用，已切换到备选：{url}")
+            return url, total, range_ok
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            print(f"[下载源] 探测失败：{url} → {exc}")
+    assert last_err is not None
+    raise last_err
+
+
 def probe_total(url: str) -> Tuple[int, bool]:
     """探测总大小与是否支持 Range。返回 (total, range_ok)。
 
@@ -188,9 +260,11 @@ def probe_total(url: str) -> Tuple[int, bool]:
 def _waf_hint(code: int, url: str) -> str:
     return (
         f"下载源返回 HTTP {code}（figshare 的 WAF 拦截了脚本直连）。"
-        "请改用浏览器打开下面地址下载 zip，再执行："
+        "已尝试全部官方地址；请改用浏览器打开下面地址下载 zip，再执行："
         f"\n    python scripts/download_model.py --model <key> --from-zip <zip路径>"
-        f"\n  下载地址：{url}"
+        f"\n  可用下载地址：https://ndownloader.figshare.com/files/<fid>"
+        f"\n  或自建镜像：设置环境变量 {MIRROR_ENV}=<你的镜像地址模板>，或 --url <地址>"
+        f"\n  原始地址：{url}"
     )
 
 
@@ -393,11 +467,15 @@ def install_one(key: str, models_dir: Path, args: argparse.Namespace) -> int:
         zip_path = src
         print(f"[导入] {key} ← {zip_path}")
     else:
-        url = args.url or FIGSHARE_URL.format(fid=meta["figshare_file"])
+        urls = candidate_urls({**meta, "key": key}, args.url)
         zip_path = DL_DIR / f"{dirname}.zip"
         if args.force and zip_path.exists():
             zip_path.unlink()
-        print(f"[下载] {key} ← {url}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{args.threads} 线程）")
+        print(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{args.threads} 线程，共 {len(urls)} 个候选源）")
+        url, total, _range_ok = _pick_source(urls)
+        if total and int(meta["zip_bytes"]) and total != int(meta["zip_bytes"]):
+            print(f"[提示] 源报告大小 {total} 与官方 {meta['zip_bytes']} 不一致，仍继续下载并做 MD5 校验")
+        print(f"[来源] {url}")
         download(url, zip_path, args.threads, label)
         if not args.no_checksum:
             verify_md5(zip_path, str(meta.get("md5") or ""))
@@ -436,17 +514,27 @@ def main() -> int:
     ap.add_argument("--model", action="append", default=[], help="模型 key（可重复）或 all")
     ap.add_argument("--models-dir", default="", help="模型权重目录（默认取 Web 设置 / <应用目录>/models）")
     ap.add_argument("--from-zip", default="", help="从本地 zip 导入（不联网下载）")
-    ap.add_argument("--url", default="", help="自定义下载地址（覆盖 figshare 默认地址）")
+    ap.add_argument("--url", default="", help="自定义下载地址（覆盖官方自动选源）")
     ap.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="分片下载线程数（默认 6）")
     ap.add_argument("--force", action="store_true", help="已安装也重新下载/解压")
     ap.add_argument("--keep-zip", action="store_true", help="下载后保留压缩包")
     ap.add_argument("--no-checksum", action="store_true", help="跳过 MD5 校验")
     ap.add_argument("--check", action="store_true", help="只检查安装状态，不下载")
+    ap.add_argument("--urls", action="store_true", help="打印每个模型的候选下载地址（含自建镜像），不下载")
     args = ap.parse_args()
 
     models_dir = Path(args.models_dir).expanduser() if args.models_dir else configured_models_dir()
     if args.list:
         return cmd_list(models_dir)
+
+    if args.urls:
+        print(f"候选下载地址（按探测顺序；可设 {MIRROR_ENV} 或 --url 覆盖）：\n")
+        for key, meta in MODELS.items():
+            print(f"{key}:")
+            for u in candidate_urls({**meta, "key": key}, args.url):
+                print(f"  {u}")
+            print()
+        return 0
 
     keys: List[str] = []
     for item in args.model:

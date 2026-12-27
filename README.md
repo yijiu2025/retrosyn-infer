@@ -153,14 +153,25 @@ chmod +x start.sh scripts/*.sh
 
 ### 5.2 方式一：浏览器下载 zip + 一键导入（推荐，最稳）
 
-figshare 会拦截脚本直连（返回 `HTTP 202`/`403` 的 WAF 挑战），此时请用浏览器下载：
+模型权重托管在 Microsoft 的 figshare 上（MIT 许可，作者 Krzysztof Maziarz / Microsoft Research）。
+**下载域名**：`ndownloader.figshare.com`（官方 CDN，直连稳定，支持断点续传）；
+`figshare.com/ndownloader/files/<id>` 网页入口常被 WAF 挑战（`HTTP 202` 空响应），脚本会自动绕开它。
+
+用浏览器直接打开下面的地址即可下载（四个链接均已实测可下）：
 
 | 模型 | 官方下载地址 | 压缩包 MD5 |
 | --- | --- | --- |
-| `uspto50k` | https://figshare.com/ndownloader/files/59511926 | `f85766b7b2b8693213b429bfb7b20dd6` |
-| `pistachio` | https://figshare.com/ndownloader/files/59468882 | `50406d29b96b165a68fef73fa31448e3` |
-| `uspto_full` | https://figshare.com/ndownloader/files/59494598 | `47d9f2e3be297d32ce50eb3b7e61c868` |
-| `forward_pistachio` | https://figshare.com/ndownloader/files/66654872 | （不校验） |
+| `uspto50k` | https://ndownloader.figshare.com/files/59511926 | `f85766b7b2b8693213b429bfb7b20dd6` |
+| `pistachio` | https://ndownloader.figshare.com/files/59468882 | `50406d29b96b165a68fef73fa31448e3` |
+| `uspto_full` | https://ndownloader.figshare.com/files/59494598 | `47d9f2e3be297d32ce50eb3b7e61c868` |
+| `forward_pistachio` | https://ndownloader.figshare.com/files/66654872 | `0eba4b70c9594fde311cd80e80d7b0af` |
+
+> 正向模型（`forward_pistachio`）在上游只有这个 figshare 文件链接、没有独立文章页，
+> 所以上游文档里只有裸文件链接、没有对应的文章页；用上表这个 `ndownloader.figshare.com` 地址即可直接下。
+> 三个逆向模型对应的 figshare 文章页分别是
+> [Pistachio](https://figshare.com/articles/software/RetroChimera_Pistachio_/30591107)、
+> [USPTO-50K](https://figshare.com/articles/software/RetroChimera_USPTO-50K_/30601718)、
+> [USPTO-FULL](https://figshare.com/articles/software/RetroChimera_USPTO-FULL_/30597563)。
 
 下载好 zip 后，在**应用目录**执行：
 
@@ -174,21 +185,55 @@ python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochi
 
 脚本会自动解压到 `<模型目录>/retrochimera_uspto50k/`，自动剥掉多余的顶层目录，并校验是否找到权重文件。
 
-### 5.3 方式二：命令行直接下载
+### 5.3 方式二：命令行直接下载（自动选源）
 
 ```bash
 python scripts/download_model.py --list                 # 看清单与各模型安装状态
 python scripts/download_model.py --model uspto50k       # 下载 + MD5 校验 + 解压（6 线程分片，断点续传）
 python scripts/download_model.py --model all            # 四个模型全下（约 9.4 GB 压缩包）
 python scripts/download_model.py --model all --check    # 只检查是否已安装
+python scripts/download_model.py --urls                 # 打印每个模型的候选下载地址（含自建镜像）
 ```
 
-常用参数：`--threads 6` 线程数、`--models-dir D:/models` 指定目录、`--keep-zip` 保留压缩包、`--force` 重新下载、`--no-checksum` 跳过 MD5。
+常用参数：`--threads 6` 线程数、`--models-dir D:/models` 指定目录、`--keep-zip` 保留压缩包、`--force` 重新下载、`--no-checksum` 跳过 MD5、`--url <地址>` 指定源。
 
+- **自动选源**：脚本按 `ndownloader.figshare.com` → `api.figshare.com/v2/file/download` → `figshare.com/ndownloader` 依次探测；
+  第一个能用的就用，全程不用手动处理 WAF。下载前会打印实际使用的 `[来源]` 与文件总大小。
 - 分片保留在 `data/bootstrap/models_dl/*.parts`，中断后重新执行同一命令自动续传。
-- 若下载被 figshare 的 WAF 拦截，脚本会打印明确提示并给出浏览器下载链接，改用 5.2 的 `--from-zip` 即可。
+- 如果三个官方源都不可用（少数地区网络），脚本会提示改用 5.2 的浏览器下载 + `--from-zip`，**或使用自建镜像**（见下）。
 
-### 5.4 放好后怎么生效
+### 5.4 自建镜像 / 分发给其他用户（重要）
+
+如果你要把模型分发给自己的用户（或内网/离线环境），有两种做法：
+
+**做法 A：托管 zip + 镜像地址（推荐，分发给多人）**
+
+把官方 zip 原样放到你能提供下载的地方（对象存储 / Nginx / 内网文件服务器 / 群晖等），
+让用户设置镜像模板后直接走 `download_model.py`（保留 MD5 校验，支持断点续传）：
+
+```bash
+# 环境变量方式（适合批量部署脚本）
+RETROSIN_MODEL_MIRROR="https://pub-xxxx.r2.dev/retrosyn/{name}" python scripts/download_model.py --model uspto50k
+
+# Windows PowerShell
+$env:RETROSIN_MODEL_MIRROR="http://192.168.1.10/retrosyn/{name}"; python scripts/download_model.py --model all
+```
+
+模板占位符：`{key}`（如 `uspto50k`）、`{fid}`（figshare 文件 id）、`{name}`（如 `retrochimera_uspto50k.zip`）。
+多个镜像用 `;` 分隔（按序探测）。脚本仍会做 **MD5 校验**，大小/哈希不符直接报错，不会留下半成品。
+
+**做法 B：直接把 zip 给用户（单机/离线）**
+
+把 `retrochimera_uspto50k.zip` 等文件通过任意方式传给用户（U 盘 / 网盘 / 企业微信），
+用户放到本地后一条命令导入：
+
+```bash
+python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochimera_uspto50k.zip"
+```
+
+**做镜像前请确认许可**：RetroChimera 权重为 **MIT** 许可，允许再分发（请保留原始出处与许可证说明）。
+
+### 5.5 放好后怎么生效
 
 不需要重启网关：管理后台「模型管理」每 30 秒刷新一次安装状态（也可直接刷新页面），状态变为已安装后点卡片上的**「加载」**按钮即可。
 
@@ -405,7 +450,10 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。`python scripts/download_model.py --list` 可以直接看到安装状态。
 
 **Q5：`download_model.py` 下载报 `HTTP 202` / `HTTP 403`？**
-figshare 的 WAF 拦截了脚本直连。用浏览器打开脚本打印的地址下载 zip，然后 `python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入。
+`figshare.com/ndownloader/...` 这个网页入口会被 WAF 挑战（202 空响应）。新版脚本已默认改用
+`ndownloader.figshare.com` 并自动在三个官方源间切换，正常不会再遇到；
+若三个官方源都失败，脚本会打印提示，此时按提示用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再
+`python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
 
 **Q6：请求返回 `403 MODEL_NOT_READY`？**
 请求了未启动的模型。先在「模型管理」点该模型卡片的「加载」，再用 `action=models/available` 确认它出现在 `models` 列表里。默认不会自动加载（`lazy_load=false`）。
@@ -518,15 +566,26 @@ Weights are not in the repo. Default models directory is `./models/` (or whateve
 Two ways to install:
 
 ```bash
-# (a) download directly (multi-threaded, resumable, MD5-checked)
+# (a) download directly (multi-threaded, resumable, MD5-checked; auto-picks a working source)
 python scripts/download_model.py --list
 python scripts/download_model.py --model uspto50k
+python scripts/download_model.py --urls          # show candidate URLs (incl. custom mirror)
 
-# (b) if figshare's WAF blocks the script (HTTP 202/403): download the zip in a browser, then import
+# (b) import a zip you already downloaded
 python scripts/download_model.py --model uspto50k --from-zip "D:/Downloads/retrochimera_uspto50k.zip"
 ```
 
-Browser download links: uspto50k `https://figshare.com/ndownloader/files/59511926`, pistachio `…/59468882`, uspto_full `…/59494598`, forward_pistachio `…/66654872`.
+Direct browser download links (all verified reachable — use `ndownloader.figshare.com`, not `figshare.com/ndownloader`):
+
+- uspto50k `https://ndownloader.figshare.com/files/59511926` (md5 `f85766b7b2b8693213b429bfb7b20dd6`)
+- pistachio `https://ndownloader.figshare.com/files/59468882` (md5 `50406d29b96b165a68fef73fa31448e3`)
+- uspto_full `https://ndownloader.figshare.com/files/59494598` (md5 `47d9f2e3be297d32ce50eb3b7e61c868`)
+- forward_pistachio `https://ndownloader.figshare.com/files/66654872` (md5 `0eba4b70c9594fde311cd80e80d7b0af`)
+
+**Self-hosted mirror (recommended for redistributing to your own users)**: host the zips yourself and set
+`RETROSIN_MODEL_MIRROR` to a URL template with `{key}` / `{fid}` / `{name}` placeholders, separated by `;` for
+multiple mirrors, e.g. `RETROSIN_MODEL_MIRROR="https://pub-xxxx.r2.dev/retrosyn/{name}"`. MD5 verification still applies.
+The RetroChimera weights are MIT-licensed, so redistribution is allowed (keep attribution).
 
 Then refresh the admin **Models** page (status auto-refreshes every 30 s) and click **Load** on the model card.
 
