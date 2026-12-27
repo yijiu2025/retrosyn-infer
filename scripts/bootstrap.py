@@ -147,6 +147,9 @@ REQUIRED_PACKAGES: List[Tuple[str, str]] = [
     ("platformdirs", "platformdirs"),
     ("datamol", "datamol"),
     ("matplotlib", "matplotlib"),
+    # Windows 系统托盘常驻图标（后台运行时右下角图标，左键打开管理后台）
+    ("pystray", "pystray"),
+    ("pillow", "PIL"),
 ]
 
 BASE_REQUIREMENTS = [

@@ -4,6 +4,7 @@ setlocal
 cd /d "%~dp0"
 set "RETROSIN_LAUNCHER=1"
 set "PY=%~dp0runtime\python.exe"
+set "PYW=%~dp0runtime\pythonw.exe"
 
 if not exist "%~dp0models" mkdir "%~dp0models"
 if not exist "%~dp0data" mkdir "%~dp0data"
@@ -19,14 +20,34 @@ if not exist "%PY%" (
   goto check_env
 )
 
-rem 快速检测：只查 3 个核心模块，避免启动前 import torch 拖慢首次打开浏览器
+rem 快速检测：只查核心模块，避免启动前 import torch 拖慢首次打开浏览器
 "%PY%" -c "import fastapi,uvicorn,rdkit" >nul 2>&1
 if errorlevel 1 goto install_deps
 
 :app
 echo [RetroSyn] 环境就绪 · 所有配置均在 Web「设置」页修改，无需编辑 .env 或任何环境变量
-echo [RetroSyn] 正在启动服务并自动打开浏览器（实际端口见下方启动信息）...
+echo [RetroSyn] 正在后台启动服务并打开管理后台（关闭窗口不会停止服务，托盘常驻右下角）...
 
+if not exist "%PYW%" (
+  echo [RetroSyn] 未找到 pythonw.exe，退回前台运行模式...
+  goto foreground
+)
+
+rem 已在运行（托盘常驻或另一实例）：不再重复启动，直接打开管理后台（--probe-open 返回 0）
+"%PY%" -m app.launcher --probe-open >nul 2>&1
+if not errorlevel 1 (
+  echo [RetroSyn] 服务已在后台运行，已打开管理后台。
+  exit /b 0
+)
+
+rem 后台常驻：无窗口宿主进程（--tray-host）循环拉起托盘 + 网关子进程。
+rem 宿主以 pythonw 后台运行，start.bat 立即退出，不保留控制台窗口。
+start "" "%PYW%" -m app.launcher --tray-host
+timeout /t 1 /nobreak >nul
+echo [RetroSyn] 已在后台启动，右下角系统托盘图标：左键单击打开管理后台，右键可重启 / 退出服务。
+exit /b 0
+
+:foreground
 :loop
 "%PY%" -m app.launcher
 set "RC=%ERRORLEVEL%"

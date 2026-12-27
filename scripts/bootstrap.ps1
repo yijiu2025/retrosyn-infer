@@ -351,7 +351,7 @@ $script:STATE = [ordered]@{
     mode = 'auto'; mirror = 'auto'; confirmed = $false; can_cancel = $false; cancelled = $false
     rehearse = $false; models_dir = ''; done = $false
     gpu = [ordered]@{ available = $available; name = $gpuName; vram_gb = $vram; driver = $driver; cuda = $cuda; recommended = $recommended; can_gpu = $canGpu; reason = $gpuReason }
-    plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $torchLabel; packages = 37; estimated_mb = $estMb; mirror = 'auto'; effective_mode = $recommended; gpu_optional = $true }
+    plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $torchLabel; packages = 39; estimated_mb = $estMb; mirror = 'auto'; effective_mode = $recommended; gpu_optional = $true }
     runtime_python = ''; missing = @(); logs = @(); error = ''
     os = [Environment]::OSVersion.VersionString
 }
