@@ -48,14 +48,16 @@ $script:PageClosed = $false
 
 function Write-TextNoBom([string]$path, [string]$text) {
     # 原子写入 + 重试：Web 服务进程可能同时在读 status.json，直接 WriteAllText 会报
-    # 「being used by another process」。先写临时文件再 Move 覆盖，冲突时短暂重试。
+    # 「being used by another process」。先写临时文件再 Move/Replace 覆盖，冲突时短暂重试。
+    # 注意：PowerShell 会把 $null 转成空字符串，File.Replace 的备份路径必须传 [NullString]::Value，
+    # 否则每次写入都会抛「路径的形式不合法」，状态永远停留在首次写入的 confirm。
     $enc = New-Object System.Text.UTF8Encoding($false)
     $tmp = $path + '.tmp-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
     for ($i = 0; $i -lt 8; $i++) {
         try {
             [IO.File]::WriteAllText($tmp, $text, $enc)
             if (Test-Path -LiteralPath $path) {
-                [IO.File]::Replace($tmp, $path, $null)
+                [IO.File]::Replace($tmp, $path, [NullString]::Value)
             } else {
                 [IO.File]::Move($tmp, $path)
             }
@@ -65,6 +67,8 @@ function Write-TextNoBom([string]$path, [string]$text) {
             Start-Sleep -Milliseconds (40 * ($i + 1))
         }
     }
+    # 兜底：Replace/Move 都不可用时直接覆盖写，避免状态文件长期停在旧值导致页面不刷新
+    try { [IO.File]::WriteAllText($path, $text, $enc) } catch {}
 }
 
 function Test-PageClosed {
