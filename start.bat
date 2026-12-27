@@ -8,6 +8,7 @@ set "PYW=%~dp0runtime\pythonw.exe"
 
 if not exist "%~dp0models" mkdir "%~dp0models"
 if not exist "%~dp0data" mkdir "%~dp0data"
+if not exist "%~dp0data\bootstrap" mkdir "%~dp0data\bootstrap"
 
 :check_env
 if not exist "%PY%" (

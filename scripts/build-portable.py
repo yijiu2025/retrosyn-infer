@@ -1,12 +1,13 @@
 """生成「单文件夹、换电脑即可运行」的便携版 RetroSyn 节点包。
 
 用法：
-  python scripts/build-portable.py --out E:/retrosyn/dist/RetroSyn-Node
-  python scripts/build-portable.py --out E:/retrosyn/dist/RetroSyn-Node --runtime E:/portable-python
-  python scripts/build-portable.py --out E:/retrosyn/dist/RetroSyn-Node --zip
+  python scripts/build-portable.py --out ../dist/RetroSyn-Node
+  python scripts/build-portable.py --out ../dist/RetroSyn-Node --runtime ../portable-python
+  python scripts/build-portable.py --out ../dist/RetroSyn-Node --zip
 
 说明：
-- 默认不包含模型权重（20GB）与 data/（用户数据）；首次启动后在 Web「模型管理」引导放入 models/。
+- 默认不包含模型权重与 data/（用户数据）；首次启动后在 Web「模型管理」引导放入 models/，
+  或用 `python scripts/download_model.py --model uspto50k` 下载官方权重。
 - 可用 --runtime 指定已准备好的便携 Python 目录（含依赖），复制为包内 runtime/。
 - 任何含密钥、个人数据、缓存的文件（.env、data/、models/、.git、__pycache__）均被排除。
 """
@@ -133,12 +134,15 @@ runtime/ 目录首次启动时自动在线准备，无需手工配置：
 RetroSyn 模型服务 · 便携版 v{version}
 
 【启动】
-  Windows：双击 start.bat，服务与安装页就绪后自动打开浏览器加载安装/管理页面。
+  Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，
+  需点击「确定安装」后才开始在线下载便携 Python（约 35MB）与全部依赖，页面显示进度条；
+  装好后在后台常驻运行（不保留控制台窗口），右下角系统托盘显示图标：
+  左键单击打开管理后台，右键菜单可「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。
+  已运行时再次双击 start.bat 不会重复启动，直接打开管理后台。
   Linux / macOS：终端执行 ./start.sh（先 chmod +x start.sh scripts/*.sh），
   无桌面环境时不会尝试打开浏览器，请按终端提示的地址在浏览器访问，
   支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动。
-  首次启动会先检测 GPU/CPU 并展示安装计划，需点击「确定安装」后才开始在线下载便携 Python 与全部依赖，
-  页面显示安装进度条，装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
+  装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
 【Linux 固定模型目录与链接安装】
@@ -150,7 +154,16 @@ RetroSyn 模型服务 · 便携版 v{version}
 【放入模型权重】
   将模型权重目录（retrochimera_uspto50k / retrochimera_pistachio / retrochimera_uspto_full /
   forwardchimera_denovo_pistachio）放到本文件夹的 models/ 下，然后在后台「模型管理」加载。
-  如模型在其它盘，也可在「设置 · 模型权重目录」中指定绝对路径。
+  如模型在其它盘，也可在「设置 · 模型权重目录」中指定绝对路径（支持中文路径）。
+  没有权重时可用自带工具准备（在应用目录执行）：
+    python scripts/download_model.py --list                     查看清单与安装状态
+    python scripts/download_model.py --model uspto50k           直接下载并解压官方权重
+    python scripts/download_model.py --model uspto50k --from-zip D:/下载/retrochimera_uspto50k.zip
+  （浏览器下载好 zip 后可用 --from-zip 导入；脚本直连若被 figshare WAF 拦截会给出提示与地址。）
+
+【GPU 按需换装】
+  首次安装默认只装 CPU 版即可运行；有 NVIDIA 显卡（驱动 CUDA ≥ 12.1）时可在
+  「运行环境 · 本机运行环境」一键安装 GPU 版（CUDA 12.1，约 2.3GB），也可随时卸载回到 CPU 版。
 
 【换电脑运行】
   把整个文件夹拷贝到目标电脑（若是 Windows 到 Windows，需要同架构 CUDA 驱动），

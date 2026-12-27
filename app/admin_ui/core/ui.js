@@ -97,6 +97,13 @@ export function modelCardHtml(m, opts = {}) {
     meta.push('<span title="仅供网关本机内部调用">内部端口 <b>' + m.port + '</b></span>');
   }
   let extra = '';
+  let hint = '';
+  if (!m.installed) {
+    hint = '<div class="model-phase">未找到权重目录：把模型包解压到 <b class="mono">' + esc(m.dirname) +
+      '</b>（放在「运行环境 · 模型权重目录」下），或在应用目录执行 ' +
+      '<span class="mono">python scripts/download_model.py --model ' + esc(m.key) + '</span>；' +
+      '放好后刷新本页即可加载。</div>';
+  }
   if (m.state === 'ready') {
     extra = '<div class="model-meta"><span>启动耗时 <b>' + fmtDuration(m.load_seconds) + '</b></span>' +
       '<span>调用耗时 <b>' + (m.last_call_ms ? fmtMs(m.last_call_ms) : '—') + '</b></span>' +
@@ -106,7 +113,7 @@ export function modelCardHtml(m, opts = {}) {
   return '<div class="model-card ' + esc(m.state) + '" data-live-key="' + esc(String(m.key).replace(/[^a-zA-Z0-9_-]/g, '')) + '">' +
     '<div class="model-head"><div><div class="model-name">' + esc(m.label) + ' ' + badges.join(' ') + '</div>' +
     '<div class="model-key mono">' + esc(m.key) + '</div></div>' + statePill(m.state) + '</div>' +
-    '<div class="model-desc">' + esc(m.desc) + '</div>' + progress +
+    '<div class="model-desc">' + esc(m.desc) + '</div>' + progress + hint +
     '<div class="model-meta">' + meta.join('') + '</div>' + extra +
     '<div class="btn-row">' + actions + '</div></div>';
 }

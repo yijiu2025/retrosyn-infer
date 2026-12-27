@@ -11,8 +11,8 @@
 用法（由 app.services.cli_search 自动拉起，一般不需手工执行）：
     python -m app.workers.cli_search_runner \
         --smiles "CC(=O)Oc1ccccc1C(=O)O" \
-        --model-dir "F:/retrochimera/models/retrochimera_uspto50k" \
-        --results-dir "E:/retrosyn/model-backend/data/cli_search/<job_id>" \
+        --model-dir "<模型权重目录>/retrochimera_uspto50k" \
+        --results-dir "data/cli_search/<job_id>" \
         --max-calls 40 --time-limit 90 --max-depth 3 --max-heavy-atoms 10
 """
 from __future__ import annotations

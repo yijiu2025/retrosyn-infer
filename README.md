@@ -1,227 +1,575 @@
-# retrosyn model-backend（retrosyn-infer）
+# RetroSyn 模型服务（retrosyn-infer）
 
-RetroSyn 模型服务（RSIP v1）：**本地自用 API 为主，共享算力（Provider）为辅**。
-只负责逆合成模型（单步预测 / 多步路线搜索 / 正向可行性 / 化学工具），不存业务数据与 LLM Key；OCR 由前端浏览器本地完成，不交给模型服务。
+RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.env`、零环境变量配置，从 GitHub 拉取后双击脚本即可在线装好运行环境与依赖。
 
-- 网关 `:8001` 秒起（不 import torch），多模型常驻在独立 worker 子进程（127.0.0.1:8111/8112/8113）
-- 请求带 `model` 参数即可切换模型（不重复加载）；支持按配置预加载 / 懒加载 / 手动加载 / 卸载
-- 自带**本机管理后台** `http://127.0.0.1:8001/admin`（概览 / 用量管理 / 模型管理 / 算力共享 / 任务中心 / Key 管理中心 / 接口文档 / 日志 / 设置·接入）；「接口文档」菜单提供每个模型的能力与资源估算、四种模式的完整请求参数与返回数据格式、错误码和可复制示例，数据由 `GET /admin/api/docs` 实时生成
-- 框架设计见 `../docs/retrosyn/17-model-side-framework.md`
+- 逆合成单步预测、多步路线搜索、正向可行性、独立正向预测、RDKit 化学工具
+- 唯一对外接口：**`POST http://127.0.0.1:8001/`**，通过 `action` 参数区分服务（`/v1/*` 仅作内部兼容保留）
+- 网关 `:8001` 秒起（不 `import torch`），模型常驻在独立 worker 子进程（`127.0.0.1:8111~8114`）
+- 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 运行环境 / 日志等）
+- 权重不入库：仓库约 300 个源码文件，**不含 `runtime/`、`data/`、`models/`**，这三项首次使用时自动生成或由你放入
 
-## 快速启动（Windows / Linux 便携版）
+> 版本口径：服务版本 **0.3.7**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
 
-便携版单文件夹部署：**无需 `.env`、无需配置任何环境变量**。
-- Windows 双击 `start.bat`：服务在后台常驻运行（不保留控制台窗口），右下角系统托盘显示常驻图标——**左键单击打开管理后台**，右键菜单可「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」；窗口关闭不会停止服务。
-- 已运行时再次双击 `start.bat`：不再重复启动，直接打开管理后台。
-- Linux / macOS 执行 `./start.sh`：前台运行，无桌面环境不拉浏览器，按终端提示的 URL 访问；无系统 Python 时自动从 GitHub 自举便携 Python，支持零前置在线安装与自动部署启动。
+---
 
-首次运行会打开安装确认页，点击「确定安装」后在线安装 Python 与 GPU/CPU 依赖，装好才进入管理界面。
+## 目录
 
-Linux 预先固定模型权重目录（默认应用目录内 `models/`），终端会打印带固定目录参数的安装链接；也可以直接通过链接安装：
+1. [你需要准备什么](#1-你需要准备什么)
+2. [从 GitHub 拉取](#2-从-github-拉取)
+3. [首次安装（Windows）](#3-首次安装windows)
+4. [首次安装（Linux / macOS）](#4-首次安装linux--macos)
+5. [放入模型权重](#5-放入模型权重)
+6. [打开管理后台（重要）](#6-打开管理后台重要)
+7. [调用接口（统一入口 `POST /`）](#7-调用接口统一入口-post-)
+8. [GPU 加速：按需换装](#8-gpu-加速按需换装)
+9. [模型清单与资源需求](#9-模型清单与资源需求)
+10. [管理后台菜单一览](#10-管理后台菜单一览)
+11. [常见问题 FAQ](#11-常见问题-faq)
+12. [目录结构与配置](#12-目录结构与配置)
+13. [English (English README)](#13-english-english-readme)
+
+---
+
+## 1. 你需要准备什么
+
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Windows 10/11 x64，或 Linux x64 / arm64（Ubuntu 22.04+），macOS 亦可 |
+| 磁盘空间 | 源码 + 运行环境约 **2.2 GB**（CPU 版；GPU 版再加约 2.1 GB 下载）+ 模型权重按需（单模型 0.4~4.9 GB） |
+| 网络 | 首次安装需联网（可自动选国内镜像）；模型权重需从 figshare 下载（可用浏览器） |
+| Python | **不需要**预装，安装器会自动下载便携 Python 3.10 |
+
+> Windows 上若已有 NVIDIA 显卡，安装页可直接选择「同时安装 GPU 版（CUDA 12.1，约 2.3GB）」；默认先装 CPU 版即可跑通，之后再换 GPU 也可以。
+
+---
+
+## 2. 从 GitHub 拉取
 
 ```bash
+git clone https://github.com/yijiu2025/retrosyn-infer.git
+cd retrosyn-infer
+```
+
+也可以直接在 GitHub 页面点击 **Code → Download ZIP** 下载后解压，效果相同。
+
+拉取后目录里应当能看到 `start.bat`、`start.sh`、`app/`、`core/`、`scripts/`、`requirements.txt`、`README.md`。
+此时**还没有** `runtime/`、`data/`、`models/`，这是正常的，下面首次启动会自动创建。
+
+> 行尾规范已配置在 `.gitattributes`：`*.bat / *.cmd / *.ps1` 用 CRLF，其余用 LF；克隆到 Windows 上无需 `autocrlf` 额外处理。
+
+---
+
+## 3. 首次安装（Windows）
+
+**第 1 步：双击 `start.bat`**（或右键「以管理员身份运行」，普通权限即可）。
+
+终端窗口会打印：
+
+```
+[RetroSyn] 未找到便携 Python，正在打开安装确认页...
+[RetroSyn] 请点击页面上的「确定安装」后才会开始下载与安装。
+```
+
+并自动用浏览器打开 **`http://127.0.0.1:8001/`** 的**安装确认页**（此阶段不会下载任何东西）。
+
+**第 2 步：在安装确认页确认计划，然后点「确定安装」**
+
+页面会列出：
+
+- 系统信息与 GPU 检测结果（如「检测到 GPU：NVIDIA GeForce RTX 4070 · 显存 12 GB · 驱动 616.92」）
+- 安装计划：便携 Python 3.10（约 35 MB）+ 依赖包（CPU 方案约 193 MB，GPU 方案约 2347 MB），以及预计总下载量与镜像
+- 选项：
+  - **计算模式**：默认 `CPU 优先（推荐，装完即可运行）`；有 NVIDIA 显卡可选 `同时安装 GPU 版（CUDA 12.1，约 2.3GB）`
+  - **下载镜像**：默认 `自动测速选最快（推荐）`，也可手动选 清华 / 中科大 / 阿里云 / 腾讯云 / PyPI 官方
+  - **模型权重目录**：默认留空 = 应用目录内 `models/`；可点「选择目录」弹窗选任意目录（**支持中文路径**）
+- 点击页面下方**「确定安装」**按钮才开始下载。
+
+**第 3 步：等待安装完成**
+
+安装页会实时显示进度（已下载/总大小、速度、当前包名）。期间**可以随时终止并清理残留**，也可以直接关掉页面后重新双击 `start.bat`。装好后会自动跳转到管理后台 `http://127.0.0.1:8001/admin`。
+
+**第 4 步：后台常驻 + 右下角托盘**
+
+安装完成后 `start.bat` 会启动**后台常驻**模式并立即退出（不保留控制台窗口）：
+
+- 右下角系统托盘出现紫色图标
+- **左键单击托盘图标** → 打开管理后台
+- 右键菜单：`打开管理后台` / `复制管理地址` / `重启服务` / `退出服务`
+- 关掉浏览器或终端窗口**不会**停止服务
+
+**已在运行时再次双击 `start.bat`**：不会重复启动，会直接打开管理后台并提示「服务已在后台运行，已打开管理后台。」
+
+> 安装日志：`data/bootstrap/install.log`（安装器）与 `data/bootstrap/bootstrap-py.log`（依赖安装）。失败时 `start.bat` 会直接打印 `bootstrap-py.log` 末尾 12 行。
+
+> 若 `start.bat` 窗口闪退/无反应，请先看 `data/bootstrap/install.log`；也可在终端里直接运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1` 观察输出。
+
+---
+
+## 4. 首次安装（Linux / macOS）
+
+```bash
+chmod +x start.sh scripts/*.sh
+./start.sh
+```
+
+- 没有便携 Python 时会**自动从 GitHub 自举**便携 Python 3.10 到 `runtime/`（需要 `curl` 或 `wget`）。
+- 无桌面环境（服务器 / SSH / 容器）**不会**尝试拉浏览器，只打印安装确认页地址：`http://127.0.0.1:8001/`
+- 安装确认页的操作与 Windows 完全一致（点「确定安装」后才下载）。
+
+**固定模型目录 & 链接直达安装（Linux 常用）**
+
+```bash
+# 方式一：命令行参数（Linux 默认会把应用目录下的 models/ 固定为模型目录）
 ./start.sh --models-dir=/data/retrosyn/models --mode=auto --mirror=tsinghua --auto
-# 或 ./start.sh "?models_dir=/data/retrosyn/models&auto=1"
-# 浏览器访问 http://127.0.0.1:8001/?models_dir=/data/retrosyn/models&auto=1 也可直达安装
+
+# 方式二：直接打开带参数的链接
+#   http://127.0.0.1:8001/?models_dir=/data/retrosyn/models&fixed_dir=1&auto=1
 ```
 
-`auto=1` 表示主动打开该链接即视为确认安装；不带参数时仍需在页面点击「确定安装」。
+- `--models-dir`：固定模型权重目录（留给后续安装与后台设置）
+- `--mode=auto|gpu`：CPU 优先 / 同时装 GPU 版
+- `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像
+- `--auto`（或链接里 `auto=1`）：打开该链接即视为已确认安装，不用再点页面按钮
+- 装好后启动器前台运行，按终端提示的 `http://127.0.0.1:8001/admin` 访问（可用 systemd / tmux / screen 托管）
 
-```bash
-cd E:/retrosyn/model-backend
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
-```
+服务重启以应用新配置时启动器以退出码 42 退出并被 `start.sh` 的循环自动重新拉起，无需手工干预。
 
-模型权重目录默认单文件夹内 `models/`，可在管理后台「设置 · 模型权重目录」修改（支持中文路径，Windows 安装阶段可点「选择目录」）。
+---
 
-启动后打开管理后台：<http://127.0.0.1:8001/admin>。**首次访问需设置管理密码**（PBKDF2 哈希存入 SQLite），之后每次进入均需输入密码；会话令牌 7 天有效，改密后旧会话立即失效。
+## 5. 放入模型权重
 
-**忘记管理密码**：在模型机本地执行 `python scripts/reset-admin-password.py --new-password 新密码`（或 `--reset` 清除密码，下次打开 `/admin` 重新设置），无需旧密码、不重启网关、不影响 API Key 与用量数据。
+**权重不随仓库分发**（体积 10 GB 级别）。放入前请先看这一节，否则「模型管理」里所有模型都会显示「未安装」。
 
-## Linux 服务器部署
+### 5.1 模型清单
 
-代码与进程模型不依赖 Windows，可直接部署到 Linux（Ubuntu 22.04+ / CUDA 12.1）：
+| 模型 key | 目录名（解压后） | 压缩包大小 | 解压后大小 | 说明 |
+| --- | --- | --- | --- | --- |
+| `uspto50k` | `retrochimera_uspto50k` | 272 MB | 408 MB | 默认 · 轻量基准，启动最快（约 20 秒） |
+| `pistachio` | `retrochimera_pistachio` | 4019 MB | 4.4 GB | 主推 · 性能最强，规则缓存命中后约 100 秒 |
+| `uspto_full` | `retrochimera_uspto_full` | 4394 MB | 4.9 GB | 中等 · 规则库 22.8 万条，缓存命中后约 2 分钟 |
+| `forward_pistachio` | `forwardchimera_denovo_pistachio` | 797 MB | 875 MB | 独立正向模型（可行性过滤 / 路线评分） |
 
-```bash
-# 1) 安装 conda 环境（torch 2.2.2+cu121、retrochimera、syntheseus、rdkit、fastapi、uvicorn、psutil）
-#    模型权重与规则库放到服务器目录，启动后在 Web「设置 · 模型权重目录」中选择
-cd /opt/retrosyn/model-backend
+默认权重目录是应用目录下的 `models/`；你已在安装页或后台「运行环境 · 模型权重目录」改过的话以那里为准。**支持含中文的路径**（服务会自动建 ASCII 别名，不复制权重）。每个模型目录内的布局是最外层直接放模型文件（`models.json` + `template_localization/` + `smiles_transformer/`，正向模型是 `combined.ckpt` + `vocab.txt`）。
 
-# 2) 可选：预生成规则解析缓存（把 SMARTS 解析从首次加载移到准备阶段）
-python scripts/build_rule_cache.py
+### 5.2 方式一：浏览器下载 zip + 一键导入（推荐，最稳）
 
-# 3) 启动网关（也可 systemd 托管，指定 User/WorkingDirectory）
-bash scripts/start-model.sh
-```
+figshare 会拦截脚本直连（返回 `HTTP 202`/`403` 的 WAF 挑战），此时请用浏览器下载：
 
-- 网关监听地址与端口在 Web「设置 · 监听地址 / 服务端口」修改（默认 `127.0.0.1:8001`），worker 仅绑定 `127.0.0.1:8111~8114`；Linux 上每个 worker 使用独立进程组，卸载/取消会连带终止其规则子进程。
-- 规则缓存位于固定相对路径 `data/rule_cache/`，可在部署时一并拷贝过去（以 `template_lib.json` 的 size+mtime 为指纹，版本变化自动失效）。
-- Linux 默认 `fork` 启动规则子进程，worker 主进程会预装缓存补丁，子进程继承后同样命中缓存并上报真实进度。
-- 远程访问管理后台与 `/v1`：在管理后台设置管理密码并创建 API Key；本机回环不再免 Key（默认 `api_key_required=true`）。云端通信密钥一律通过主动登录获取，不配置静态服务令牌。
-
-## 前端 / 后端如何接入（像大模型 API 一样）
-
-1. 在管理后台「Key 管理中心」新建 API Key（`sk-rs-...`），调用方在请求头携带该 Key；首次设置管理密码时会自动生成一把默认 Key。
-2. 配置两件事：
-   - Base URL：`http://<模型机>:8001`
-   - API Key：`sk-rs-...`（`Authorization: Bearer <key>`，也兼容 `X-API-Key`）；**默认强制鉴权（含本机回环）**，所有 `/v1` 调用按 Key 记入「用量管理」；可在「Key 管理中心」临时关闭强制 Key（仅本机匿名可用）
-3. **先主动获取当前已启动、可直接调用的模型**：
-   ```bash
-   curl http://127.0.0.1:8001/v1/models/available -H "Authorization: Bearer <API Key>"
-   curl http://127.0.0.1:8001/v1/hardware   # 实时设备内存/CPU/GPU 与推荐运行模型
-   ```
-   返回的 `models` 是**当前已启动**的模型（最多 4 个：3 个逆合成 + 1 个独立正向），`assigned_model` 为默认指派模型；每项同时给出 `load_seconds`（启动耗时）与 `last_call_ms`（最近调用耗时）。
-   请求里省略 `model` 用指派模型，带 `model` 可在 `models` 列表内任选；**请求未启动模型直接 403 `MODEL_NOT_READY`，不会自动加载**（默认 `lazy_load=false`）。模型加载/卸载仅限管理后台，`POST /v1/models/load|unload` 始终 403。
-4. 发起请求：
-
-```bash
-# 统一入口：单步 / 多步 / 独立正向预测 / 路线可行性共用 /v1/infer，用 mode 与参数区分
-curl -X POST http://127.0.0.1:8001/v1/infer \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <API Key>" \
-  -d '{"mode": "predict", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}'
-# 同一入口做多步搜索（省略 mode 且带 max_routes 时也会自动判定为 search）
-curl -X POST http://127.0.0.1:8001/v1/infer \
-  -H "Content-Type: application/json" \
-  -d '{"mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}'
-# 多步搜索使用预设（fast 等价上游 CLI 默认，同进程复用模型，默认零落盘，统计随响应返回）
-curl -X POST http://127.0.0.1:8001/v1/infer \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <API Key>" \
-  -d '{"mode": "search", "preset": "fast", "model": "uspto50k", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60, "stop_on_first_solution": true}'
-# 独立正向模型：自己写反应物，直接预测产物（可选 product 做命中校验）
-curl -X POST http://127.0.0.1:8001/v1/forward \
-  -H "Content-Type: application/json" \
-  -d '{"reactants": "CC(=O)OC(=O)C.Oc1ccccc1C(=O)O", "top_k": 5}'
-# 同一入口做路线可行性评分（需已加载独立正向模型 forward_pistachio）
-curl -X POST http://127.0.0.1:8001/v1/infer \
-  -H "Content-Type: application/json" \
-  -d '{"mode": "feasibility", "steps": [{"product": "CC(=O)Oc1ccccc1C(=O)O", "reactants": ["CC(=O)Cl", "O=C(O)c1ccccc1O"]}], "top_k": 5}'
-
-# 异步作业（CoreFlow 现有用法；不传 model 即使用指派模型）
-curl -X POST http://127.0.0.1:8001/v1/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"kind": "predict", "params": {"smiles": "CC(=O)Oc1ccccc1C(=O)O"}}'
-curl http://127.0.0.1:8001/v1/jobs/<job_id>
-# SSE 进度流（支持 Last-Event-ID 断点续传）
-curl -N http://127.0.0.1:8001/v1/jobs/<job_id>/events
-```
-
-Node 端（CoreFlow）使用 `http://127.0.0.1:8001` 与调用方自己的 API Key（通过主动登录/Key 管理中心获取）；请求体 `model` 可省略（用指派模型）或指定 `GET /v1/models/available` 返回的已启动模型。统一信封返回 `elapsed_ms` / `call_ms`（调用耗时）、`queue_ms`（排队耗时）与 `load_seconds`（模型启动耗时）。
-
-## 接口一览（RSIP v1）
-
-| 方法 | 路径 | 说明 |
+| 模型 | 官方下载地址 | 压缩包 MD5 |
 | --- | --- | --- |
-| GET | `/v1/health` | 公开健康检查：版本、模型就绪数、队列、共享算力状态 |
-| GET | `/v1/hardware` | 设备内存 / CPU / GPU / 磁盘 + 各模型可运行性与推荐排序 |
-| GET | `/v1/models/available` | **调用方获取本机可用模型**：`assigned_model` / `models` / `allow_model_switch` / 硬件摘要 |
-| GET | `/v1/models` | 模型目录 + 实时状态（含 `runtime` 旧字段与 `data[]` OpenAI 风格） |
-| POST | `/v1/models/load` | 默认 403（使用者不可切换模型）；仅后台开启 `allow_model_switch` 后允许 |
-| POST | `/v1/models/unload` | 默认 403（使用者不可切换模型）；仅管理后台可变更模型状态 |
-| POST | `/v1/infer` | **统一推理入口**：`{model?, mode?: "predict"\|"search"\|"feasibility"\|"forward", ...}` → `{ok, mode, model, job_id, elapsed_ms, result}`；省略 mode 按参数自动判定 |
-| POST | `/v1/predict` | 同步单步预测（兼容别名，旧返回形状） |
-| POST | `/v1/search` | 同步多步路线搜索（兼容别名，旧返回形状） |
-| POST | `/v1/forward` | 独立正向预测（等价于 `mode="forward"`，返回 `result.products`） |
-| POST | `/v1/jobs` | 异步作业 `{kind: "predict"\|"search"\|"feasibility"\|"forward", params, model?, client_request_id?}` |
-| GET | `/v1/jobs/{id}/events` | SSE 作业进度流（`snapshot/progress/log/done/failed/cancelled`，支持 `Last-Event-ID`） |
-| GET | `/v1/jobs/{id}` | 作业状态/进度/结果/错误 |
-| POST | `/v1/jobs/{id}/cancel` | 取消作业 |
-| GET | `/v1/me` | 当前 Key 归属、今日用量、每日配额 |
-| POST | `/v1/chem/parse\|depict\|descriptors\|ocr` | 化学工具（与模型无关） |
-| — | `/admin`、`/admin/api/*` | 管理后台（需管理密码登录） |
+| `uspto50k` | https://figshare.com/ndownloader/files/59511926 | `f85766b7b2b8693213b429bfb7b20dd6` |
+| `pistachio` | https://figshare.com/ndownloader/files/59468882 | `50406d29b96b165a68fef73fa31448e3` |
+| `uspto_full` | https://figshare.com/ndownloader/files/59494598 | `47d9f2e3be297d32ce50eb3b7e61c868` |
+| `forward_pistachio` | https://figshare.com/ndownloader/files/66654872 | （不校验） |
 
-错误统一返回 `{ "ok": false, "error": "人话消息", "message": "...", "detail": "...", "code": "MODEL_NOT_READY" }`。
+下载好 zip 后，在**应用目录**执行：
 
-## 模型预判、指派与常驻
+```bash
+python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochimera_uspto50k.zip"
+```
 
-- **加载前预判**：启动 worker 前读取实时可用内存与空闲显存，按模型峰值估算 + 安全余量判断（Web「设置 · 内存守卫」默认开启），不足直接返回 503 `INSUFFICIENT_MEMORY` / `NO_GPU`，**绝不启动进程**；关闭守卫时仅去掉余量，仍按裸峰值硬拦。正向模型加载前同样预判。
-- **硬件推荐**：`GET /v1/hardware` 或 `GET /admin/api/hardware` 返回 CPU / 内存 / GPU / 磁盘与各模型的 `can_run_now` / `can_run_idle` / 推荐排序；管理后台「模型管理」直接显示推荐首选与资源不足原因。
-- **首次启动自动推荐**：未手工配置「默认模型 / 预加载模型」且数据库无默认模型覆盖时，网关首次启动会按硬件推荐首选自动设置 `default_model` 与 `preload_models`（只执行一次），之后重启不会覆盖你在后台的选择。
-- **调用权限**：「更多设置 · 模型配置」中的「本机可调用模型」指定可调用范围（空 = 全部已登记模型）；「允许切换模型」默认开启时可在 `GET /v1/models/available` 返回的已启动模型间用 `model` 参数选择，未启动模型直接报错；加载/卸载仅限管理后台。
-- 默认按硬件推荐预加载一个模型（启用规则缓存后实测：`uspto50k` 约 21 秒、`pistachio` 约 98 秒；`uspto_full` 规则更多，仍需约 2~3 分钟）；其余按需加载。
-- **加载提速（规则解析缓存）**：上游 `Rewrite.__getstate__()` 只保存 SMARTS 字符串，反序列化时会逐条重新用 RDKit 解析（pistachio 14.6 万条约占 2~4 分钟）。worker 的规则子进程会把已解析的 `Rewrite.__dict__` pickle 到 **`data/rule_cache/rewrite-<指纹>.pkl`**（默认 `data/rule_cache/`，以 `template_lib.json` 的 size+mtime 为指纹，规则库更新自动失效）；再次加载直接读缓存，无需重复解析。可提前运行 `python scripts/build_rule_cache.py` 预热，避免第一次加载还要顺带写缓存。
-- **多步搜索模式（`search_backend`）**：`mode=search` 支持 `search_backend="resident"`（默认）与 `search_backend="cli"`（上游 CLI 等价模式），**两者共用同一个 `/v1/infer` 接口、同一个常驻 worker 进程与已加载模型**，无需额外启动、无需卸载常驻模型。上游 `core/retrochimera/cli/run_search.py` 底层同样是 `RetroStarSearch.run_from_mol` + `iter_routes_time_order`；CLI 等价模式只把估值切为上游默认的 `ConstantNodeEvaluator(0.0)`（`value_fn="constant"`），并在 `data/cli_search/<job_id>` 落盘 `stats.json` 与 `graph.pkl`（响应中 `result.cli_results_dir` 给出路径，2 天自动清理）。该模式固定 `algorithm=retro_star`、不支持 `use_forward_filter`；需要复杂度启发式或正向过滤时用默认的 `resident`。如需原样复现上游 CLI 进程，可手工运行 `python -m app.workers.cli_search_runner`。
-- **真实进度与 ETA**：规则子进程通过 `data/state/rule-progress-<model>.json` 上报缓存读取字节数与规则重建条数（真实百分比），网关合并到 `/admin/api/models` 与 `/admin/api/overview` 的 `progress`/`phase`，并结合 `state/load_history.json` 的最近成功加载耗时给出 `eta_seconds`（预计剩余，估算值）；加载中后台每 1.2 秒静默刷新，完成后自动更新状态并提示，无需手动刷新页面。
-- **GPU 与计算精度**：CUDA 可用时 worker 默认使用 `cuda:0`（RTX 4070 实测 `template_localization` 权重占约 3.7GB 显存），并启用 TF32 张量核（`torch.set_float32_matmul_precision("high")`）与 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 减少显存碎片。
-- 在「模型配置 · 预加载模型」填 `all` 可启动时加载全部已安装模型（需足够内存，守卫会拦截）。
-- `lazy_load=false`（默认）：请求未启动模型直接报错，不自动加载；先调用 `GET /v1/models/available` 获取已启动模型。
-- `max_resident`（默认 3，仅计逆向模型）超限时自动卸载最久未用且空闲的非默认模型；`idle_unload_s` 可设空闲卸载。
-- **正向模型独立进程**：`forward_pistachio` 与逆向模型解耦，跑在独立 worker（端口 8114，与上游 `ForwardChimeraDeNovoModel` 独立 checkpoint 对齐），在管理后台「模型管理」单独加载/卸载，不作为可选逆合成模型、不参与注册上报：
-  - `mode="forward"` / `POST /v1/forward`：直接预测自己写的反应物 → top-k 产物（`reactants` 支持 `"A.B"` 或数组，可选 `product` 做命中校验返回 `matched`/`score`/`status`）；
-  - `mode="feasibility"`：调用独立正向 worker 对路线各步评分；
-  - `mode="search"` + `use_forward_filter=true`：逆向 worker 通过 `ForwardHTTPProxy` 调用独立正向 worker，进程内不加载正向权重。
-- 可行性过滤按 Web「设置 · 正向过滤批大小」（默认 4）分块校验，且独立正向 worker 每次推理后释放 CUDA 缓存；早期 batch=8 且不释放缓存时实测常驻 RSS 达 14GB、显存近 10GB，会挤爆 loky 规范化子进程，优化后常驻 RSS 约 1.8GB、三进程并存仍剩 10GB 空闲显存。
+> 说明：本 README 里所有 `python scripts/...` 命令都指「应用目录下的便携 Python」。
+> 装好环境后请用 `runtime\python.exe`（Windows）或 `runtime/bin/python`（Linux/macOS）执行；
+> 没装环境时用系统自带的 `python` / `python3` 也可以（这几个脚本是纯标准库）。
 
-## 搜索预设与细粒度参数
+脚本会自动解压到 `<模型目录>/retrochimera_uspto50k/`，自动剥掉多余的顶层目录，并校验是否找到权重文件。
 
-`preset` 统一多步搜索策略，所有档位共用同一常驻 worker 与已加载模型；`search_backend=cli/resident` 保留为旧别名（`cli → fast`，`resident → balanced`）：
+### 5.3 方式二：命令行直接下载
 
-- `fast`（默认）：`retro_star + constant + prevent_repeat_mol_in_trees=true`，等价上游 CLI；
-- `balanced`：`retro_star + complexity`；`broad`：`bfs`；`verified`：在 `fast` 基础上启用独立正向模型过滤；
-- `mcts`：上游 `MolSetMCTS + MolSetGraph`，`ReactionModelProbPolicy` 复用逆向模型、`HasSolutionValueFunction` 奖励、`pucb_bound`；路线提取沿 MolSetGraph 有向边还原反应步骤；
-- `pdvn`：上游 `PDVN_MCTS + AndOrGraph`，可合成性/成本双价值与 `c_dead` 死胡同惩罚。
+```bash
+python scripts/download_model.py --list                 # 看清单与各模型安装状态
+python scripts/download_model.py --model uspto50k       # 下载 + MD5 校验 + 解压（6 线程分片，断点续传）
+python scripts/download_model.py --model all            # 四个模型全下（约 9.4 GB 压缩包）
+python scripts/download_model.py --model all --check    # 只检查是否已安装
+```
 
-显式参数优先于预设，可覆盖 `value_fn`、`algorithm`、`use_forward_filter`、`and_node_cost_fn_class`、`limit_iterations`、`limit_graph_nodes`、`stop_on_first_solution`、`expand_purchasable_target`、`prevent_repeat_mol_in_trees`、`remove_stereo_from_targets`，以及 MCTS 的 `mcts_bound_constant` / `mcts_bound_function` / `mcts_min_num_visit_to_expand` / `mcts_value_constant` 与 PDVN 的 `pdvn_c_dead` / `pdvn_bound_constant` / `pdvn_value_syn_constant` / `pdvn_and_cost_constant`；`canonicalize_inventory` 为兼容开关（本服务库存比对始终 canonical）。MCTS/PDVN 不额外加载策略权重，固定关闭正向过滤，建议配合 `stop_on_first_solution=true` 与较短 `time_limit` 使用。详见后台「接口文档」。
+常用参数：`--threads 6` 线程数、`--models-dir D:/models` 指定目录、`--keep-zip` 保留压缩包、`--force` 重新下载、`--no-checksum` 跳过 MD5。
 
-## 共享算力（Provider）
+- 分片保留在 `data/bootstrap/models_dl/*.parts`，中断后重新执行同一命令自动续传。
+- 若下载被 figshare 的 WAF 拦截，脚本会打印明确提示并给出浏览器下载链接，改用 5.2 的 `--from-zip` 即可。
 
-默认关闭。在后台「算力共享」填后台服务器地址（如 `http://1.2.3.4:3000`）与 Provider Token 并启用后，模型侧会出站调用
-`{server}/api/retrosyn/v1/provider/register|heartbeat|claim|jobs/{id}/progress|result|fail|release`。
+### 5.4 放好后怎么生效
 
-- **只上报注册模型**：后台「算力共享 · 注册上报的模型」指定向服务端注册的模型，未指定时自动按硬件推荐注册；注册/心跳携带 `registered_models` / `shared_models`、逐模型内存·显存·能力估算与 `hardware` 摘要，服务端据此按节点情况配置调度；社区任务仅会派发给共享了所需模型的节点。
-- **本地优先**：本地有作业或模型加载中时不接单（`idle_only=true`）；执行中本地来了任务会 `release` 回队。
-- **异常不影响本地**：后台未实现（404）→ `unsupported`，Token 无效（401/403）→ `unauthorized`，连不上 → `offline`，5→10→20→40→60 秒退避重连，后台补齐接口后自动恢复。
+不需要重启网关：管理后台「模型管理」每 30 秒刷新一次安装状态（也可直接刷新页面），状态变为已安装后点卡片上的**「加载」**按钮即可。
 
-## 目录结构
+未安装时，模型卡片会直接显示提示：
+
+> 未找到权重目录：把模型包解压到 `retrochimera_uspto50k`（放在「运行环境 · 模型权重目录」下），或在应用目录执行 `python scripts/download_model.py --model uspto50k`；放好后刷新本页即可加载。
+
+---
+
+## 6. 打开管理后台（重要）
+
+打开 **`http://127.0.0.1:8001/admin`**（托盘左键 / 浏览器均可）。
+
+**首次访问会弹出「首次设置管理密码」**
+
+- 密码至少 6 位，需二次确认
+- 设置成功后**自动创建一把默认 API Key**（`sk-rs-...`，名称「本地前端接入」），并**只展示这一次** —— 请立即复制保存；也可以在「Key 管理」再新建/轮换
+- 会话有效期 7 天；修改密码后旧会话立即失效
+- 凭据只走 Header（`X-Admin-Token` 或 `Authorization: Bearer <token>`），管理后台不接受 `?token=` 查询参数
+
+**忘记管理密码**（在模型机本地执行，无需旧密码、不重启网关、不影响 API Key 与用量数据）：
+
+```bash
+python scripts/reset-admin-password.py --new-password 新密码
+# 或清除密码，下次打开 /admin 重新设置
+python scripts/reset-admin-password.py --reset
+```
+
+**接入所需的两个信息**
+
+| 项 | 值 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8001`（或 `http://<模型机IP>:8001`） |
+| API Key | `sk-rs-...`，放 `Authorization: Bearer <key>`（也兼容 `X-API-Key`） |
+
+默认**强制鉴权**（回环 127.0.0.1 也要 Key）；只有管理员在后台显式关闭「强制 API Key」后才放行本机匿名调用。
+
+---
+
+## 7. 调用接口（统一入口 `POST /`）
+
+**所有服务都走同一个接口**：`POST http://127.0.0.1:8001/`，通过 JSON 体的 `action` 参数区分。
+
+先查询本机**已启动、可直接调用**的模型：
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "models/available"}'
+```
+
+返回 `assigned_model`（默认指派模型）与 `models`（**当前已启动**的模型 key 列表）。**请求未启动的模型会直接 403 `MODEL_NOT_READY`，不会自动加载**（默认 `lazy_load=false`），所以先看这个列表。
+
+### 7.1 单步逆合成预测
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "predict", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}'
+```
+
+返回信封：`{ok, mode, model, job_id, elapsed_ms, call_ms, queue_ms, load_seconds, result}`，其中 `result.reactions` 为预测反应列表。
+
+### 7.2 多步路线搜索
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "infer", "mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60, "preset": "fast", "stop_on_first_solution": true}'
+```
+
+- `preset` 可选：`fast`（默认，等价上游 CLI）/ `balanced` / `broad` / `verified` / `mcts` / `pdvn`
+- 常用参数：`max_routes`(默认5) `max_calls`(60) `time_limit`(120s) `max_depth`(3) `max_heavy_atoms`(10) `use_forward_filter`(false) `model`（在已启动模型里指定）
+
+### 7.3 独立正向预测（需先加载 `forward_pistachio`）
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "forward", "reactants": "CC(=O)OC(=O)C.Oc1ccccc1C(=O)O", "top_k": 5}'
+```
+
+返回 `result.products: [{smiles, probability}]`；带上 `product` 可做命中校验（返回 `matched` / `score` / `status`）。
+
+### 7.4 路线可行性评分（需 `forward_pistachio`）
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "feasibility", "steps": [{"product": "CC(=O)Oc1ccccc1C(=O)O", "reactants": ["CC(=O)Cl", "O=C(O)c1ccccc1O"]}], "top_k": 5}'
+```
+
+### 7.5 其它 action
+
+| action | 说明 |
+| --- | --- |
+| `infer` / `predict` / `search` / `forward` / `feasibility` | 同步推理（共用同一套参数与信封） |
+| `models/available` | 当前已启动、可直接调用的模型、默认指派模型与硬件摘要 |
+| `models` | 模型目录 + 实时状态（含 `data[]` OpenAI 风格） |
+| `hardware` | 设备 CPU/内存/GPU/磁盘 + 各模型可运行性与推荐排序 |
+| `health` | 健康检查（未鉴权只返回最小存活信息） |
+| `me` | 当前 Key 归属、今日用量与配额 |
+| `jobs` / `job` / `job/cancel` / `job/events` | 异步作业提交、查询、取消与 SSE 进度流 |
+| `chem/parse` / `chem/depict` / `chem/descriptors` | 化学工具（与模型无关） |
+
+异步作业示例：
+
+```bash
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" \
+  -d '{"action": "jobs", "kind": "search", "params": {"smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}}'
+# 然后查状态
+curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-你的Key" -d '{"action": "job", "job_id": "<job_id>"}'
+```
+
+### 7.6 说明与错误
+
+- **兼容路径**：`/v1/infer`、`/v1/predict`、`/v1/search`、`/v1/forward`、`/v1/jobs`、`/v1/models/available`、`/v1/health` 等仍然存在（行为一致，仅内部兼容保留，不作为对外文档入口）。
+- **不支持图片上传**：`multipart/form-data` 直接返回 400 `BAD_CONTENT_TYPE`（OCR 由前端浏览器本地完成）。
+- 错误统一返回 `{"ok": false, "error": "人话消息", "message": "...", "detail": "...", "code": "..."}`；常见错误码：
+  - `401 UNAUTHORIZED` / `KEY_DISABLED`：缺少或无效 API Key
+  - `403 MODEL_NOT_READY`：请求了未启动模型（先在管理后台加载）
+  - `503 NO_READY_MODEL` / `INSUFFICIENT_MEMORY` / `NO_GPU`：没有已启动模型，或内存/显存不足被守卫拦截
+  - `400 BAD_ACTION` / `BAD_PARAM`：参数不合法
+
+管理后台「接口文档」页提供每个模型可调能力与资源估算、四种模式完整请求参数与返回格式、错误码和可复制示例（实时生成）。
+
+---
+
+## 8. GPU 加速：按需换装
+
+首次安装默认**只装 CPU 版 PyTorch**（下载约 193 MB，装完即可运行）。
+有 NVIDIA 显卡（且驱动支持 CUDA ≥ 12.1）时可随时换成 GPU 版，**不用重装整个环境**：
+
+- 入口：管理后台左侧 **「运行环境」** 页 → 「本机运行环境」卡片
+- 按钮文案：**「安装 GPU 版（CUDA 12.1，约 2.3GB）」**（无可用 NVIDIA GPU 时按钮置灰并提示未检测到可用显卡）
+- 反向操作：**「卸载 GPU 版并回到 CPU 版」**（释放约 2.3GB 磁盘）
+
+体积对比（下载口径）：
+
+| 方案 | torch + torchvision | 说明 |
+| --- | --- | --- |
+| CPU 版 | 约 193 MB | 默认；装完即可推理（较慢） |
+| GPU 版 | 约 2347 MB | 额外约 **2.15 GB**；需 NVIDIA GPU + 驱动 CUDA ≥ 12.1 |
+
+参考：本机已装 CPU 版后 `runtime/` 目录实测约 **1.97 GB**（其中 torch 约 1.11 GB、scipy 116 MB、numpy 29 MB、rdkit 27 MB）。
+
+换装过程由 `bootstrap.py --switch-torch cpu|gpu` 执行：先卸载现有 torch 系包，再安装目标 torch 与对应的 PyG 预编译扩展，**耗时数分钟**，期间不要关闭服务与安装进程。装完刷新「运行环境」页即可看到新变体。
+
+> 也可在首次安装页直接选 `同时安装 GPU 版（CUDA 12.1，约 2.3GB）`，一步装好 CPU+GPU 的完整依赖。若 GPU 换装后加载模型仍走 CPU，请确认驱动/显存满足要求（RTX 4070 实测 `template_localization` 权重占约 3.7 GB 显存）。
+
+---
+
+## 9. 模型清单与资源需求
+
+| key | 类型 | 预估内存 | 预估显存 | 首次加载(规则缓存命中) | 能力档 |
+| --- | --- | --- | --- | --- | --- |
+| `uspto50k` | 逆向 | 2.6 GB | 1.8 GB | 约 21 秒 | 1 |
+| `pistachio` | 逆向 | 10.5 GB | 5.0 GB | 约 98 秒 | 3 |
+| `uspto_full` | 逆向 | 10.5 GB | 5.0 GB | 约 2~3 分钟 | 2 |
+| `forward_pistachio` | 正向（独立进程） | 4.0 GB | 3.0 GB | 约 5 秒 | — |
+
+- **加载前预判（内存守卫）**：默认开启（`memory_guard=true`），启动 worker 前按实时可用内存 / 空闲显存判断，不足直接 503 `INSUFFICIENT_MEMORY` / `NO_GPU`，**绝不启动进程**；余量 内存 0.8 GB / 显存 0.5 GB。
+- **首次启动自动推荐**：网关首次启动会按硬件推荐首选自动设置「默认模型 / 预加载模型」（只执行一次，之后不覆盖你的选择）。
+- **规则解析缓存**：worker 首次加载规则库后会把解析结果缓存到 `data/rule_cache/rewrite-<指纹>.pkl`，可提前预热：
+  ```bash
+  python scripts/build_rule_cache.py            # 全部已安装逆向模型
+  python scripts/build_rule_cache.py pistachio  # 指定模型
+  ```
+- 默认 `lazy_load=false`（请求未启动模型直接报错）、`max_resident=3`（仅计逆向模型，超限自动卸载最久未用的非默认模型）。
+- `forward_pistachio` 在独立 worker（端口 8114）进程里，加载/卸载同样在「模型管理」操作，不作为可选逆合成模型。
+
+---
+
+## 10. 管理后台菜单一览
+
+| 菜单 | 用途 |
+| --- | --- |
+| 概览 | 服务状态、模型就绪数、最近调用、云端状态、版本更新提示 |
+| 用量统计 | 按 Key / 模型的调用次数、耗时、时间分布 |
+| 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型） |
+| 任务中心 | 异步作业队列与进度 |
+| 账号与同步 | 云端账号登录与同步（可选） |
+| 算力共享 | Provider 模式（默认关闭）：填后台地址与 Token，可选注册上报的模型 |
+| 接入指南 | 三步接入：统一接口地址 + API Key + 模型，最小 curl 示例 |
+| Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
+| 接口文档 | 实时生成的完整参数、返回格式、错误码与可复制示例 |
+| 运行日志 | 实时事件日志（加载、调用、错误） |
+| 运行环境 | 本机运行环境（Python / torch / 设备 / 设备码）、模型权重目录与 GPU 换装、应用设置（监听地址、端口、安全参数、上报开关）、管理密码、问题反馈 |
+
+**零 `.env`、零用户环境变量**：所有用户可见配置都在「运行环境 / 应用设置」与「模型管理」里修改并保存到 `data/infer.sqlite3` 的 `kv` 表。
+
+---
+
+## 11. 常见问题 FAQ
+
+**Q1：克隆后 `runtime/`、`data/`、`models/` 都没有？**
+正常。三者都在 `.gitignore` 里：`runtime/` 由首次安装在线生成，`data/`（SQLite、日志、规则缓存）首次启动自动创建，`models/` 需要你自己放入权重（见第 5 节）。
+
+**Q2：`start.bat` 双击后没有反应 / 窗口一闪而过？**
+看 `data/bootstrap/install.log` 与 `data/bootstrap/bootstrap-py.log`（失败时 `start.bat` 会打印后者末尾 12 行）。排查：端口 8001 是否被占用（`netstat -ano | findstr :8001`）、是否有杀毒软件拦截 PowerShell 脚本、是否在含中文/空格的路径下（支持，但若权限受限建议换到 `D:/retrosyn`）。
+
+**Q3：安装确认页打不开 / 安装中途卡住？**
+确认终端窗口还在（`bootstrap.ps1` 用 TcpListener 临时服务 8001）。若被终止，重新双击 `start.bat` 会重新展示进度并自动续装；下载分片与 wheel 缓存在 `data/bootstrap/` 下。
+
+**Q4：模型管理里全显示「未安装」？**
+权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。`python scripts/download_model.py --list` 可以直接看到安装状态。
+
+**Q5：`download_model.py` 下载报 `HTTP 202` / `HTTP 403`？**
+figshare 的 WAF 拦截了脚本直连。用浏览器打开脚本打印的地址下载 zip，然后 `python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入。
+
+**Q6：请求返回 `403 MODEL_NOT_READY`？**
+请求了未启动的模型。先在「模型管理」点该模型卡片的「加载」，再用 `action=models/available` 确认它出现在 `models` 列表里。默认不会自动加载（`lazy_load=false`）。
+
+**Q7：请求返回 `503 INSUFFICIENT_MEMORY` / `NO_GPU`？**
+内存守卫拦下了。关闭其他占用内存的程序，或改用更小的模型（`uspto50k` 只要约 2.6 GB 内存），或在「模型管理」里调整内存守卫 / 规则子进程数。GPU 推理需先装 GPU 版（第 8 节）。
+
+**Q8：本机已装 CPU 版，换 GPU 版要重新下载多少？**
+只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「运行环境」一键换装，不用重装整个环境。
+
+**Q9：管理密码忘了？**
+本地执行 `python scripts/reset-admin-password.py --new-password 新密码`（或 `--reset` 清除后重新设置），无需旧密码、不重启网关、不影响 API Key 与用量数据。
+
+**Q10：如何升级？**
+管理后台顶栏会提示新版本（读取云端 `endpoint.json` 的 `release` 段，当前尚未下发版本号）；点击「立即更新」会替换受管目录 `app/ core/ guide/ scripts/` 与 `start.bat / start.sh / requirements.txt / README.md` 并重启。也可直接 `git pull`（会覆盖这些文件，`data/`、`models/`、`runtime/` 不受影响）。注意当前 `endpoint.json` 还没有 `release` 信息，所以短期内以 `git pull` 更新为准。
+
+**Q11：如何验证安装流程而不污染真实环境？**
+```bash
+scripts/test-install.bat            # 或 Linux: scripts/test-install.sh
+# 等价于：python scripts/bootstrap.py --rehearse --port 18081
+```
+演练模式在 18081 端口跑同一套安装确认页，可依次测试「确认 → 选目录 → 确定安装 → 终止 → 清理残留 → 重新确认」，不会下载 Python/依赖，也不改真实 `runtime/` 与数据。
+
+**Q12：离线机器能用吗？**
+先在**同架构**有网电脑上把安装跑完（生成 `runtime/` 与依赖），再把整个文件夹连同 `models/`、`data/` 一起拷过去；数据（密码、Key、用量、设置）都在 `data/infer.sqlite3` 里一并带走。Windows→Linux 需删掉 `start.bat` 用 `./start.sh`，且 `runtime/` 不通用（需在目标机重装）。
+
+**Q13：服务返回 404 / 打不开后台？**
+确认服务在跑（`curl http://127.0.0.1:8001/v1/health` 或 `POST /` `{"action":"health"}`）。后台默认访问地址是 `http://127.0.0.1:8001/admin`；网关日志在 `data/gateway.log`，worker 日志在 `data/logs/worker-*.log`。
+
+**Q14：如何把服务开放给局域网 / 公网？**
+在「运行环境 · 应用设置」改「监听地址」为 `0.0.0.0`（或指定内网 IP）；公网请置于 TLS 反向代理后并限制来源 IP，不要直接把 `:8001` 暴露公网。`/docs` 与 `/openapi.json` 默认关闭（可开「公开 OpenAPI 文档」动态开启，无需重启）。
+
+---
+
+## 12. 目录结构与配置
 
 ```
-model-backend/
+retrosyn-infer/
+├─ start.bat / start.sh     # Windows / Linux 启动脚本（缺环境时自动拉起在线安装）
+├─ scripts/
+│  ├─ bootstrap.py          # 在线安装器（纯标准库：便携 Python + 依赖 + GPU/CPU 换装 + 演练）
+│  ├─ bootstrap.ps1 / bootstrap-web.ps1 / install-page.html  # Windows 安装确认页与引导
+│  ├─ download_model.py     # 模型权重下载 / 本地 zip 导入（分片断点续传 + MD5）
+│  ├─ build_rule_cache.py   # 预生成规则解析缓存
+│  ├─ reset-admin-password.py
+│  ├─ build-portable.py     # 生成单文件夹便携包
+│  └─ test-install.bat / .sh  # 安装流程演练
 ├─ app/
-│  ├─ main.py                # 网关 FastAPI（组装路由、生命周期、错误处理）
-│  ├─ config.py              # Web 设置（SQLite kv）+ 内置默认值
-│  ├─ errors.py              # AppError / 统一错误体
-│  ├─ api/
-│  │  ├─ deps.py             # Bearer / Admin 鉴权
-│  │  └─ routes/{health,models,jobs,chem,admin}.py
-│  ├─ admin_ui/              # /admin 静态页面（index.html / admin.css / admin.js）
-│  ├─ services/
-│  │  ├─ catalog.py          # 模型目录 / 安装检测 / 端口与资源需求
-│  │  ├─ hardware.py         # 设备探测 + 内存/显存预判 + 模型推荐
-│  │  ├─ access.py           # 本机可用模型与「不可切换模型」约束
-│  │  ├─ runtime_config.py   # env 默认 + SQLite 覆盖
-│  │  ├─ store.py            # SQLite：usage_events / users / kv / events
-│  │  ├─ event_log.py        # 日志（写库 + 标准输出 + logging 桥接）
-│  │  ├─ model_manager.py    # worker 进程池：加载/卸载/淘汰/内存守卫/监控
-│  │  ├─ worker_client.py    # 网关 ↔ worker 内部 HTTP
-│  │  ├─ job_manager.py      # 每模型队列 / 本地优先 / 同步等待 / 取消 / 统计
-│  │  ├─ provider_agent.py   # 共享算力出站代理
-│  │  ├─ runtime_info.py     # CPU/内存/GPU 信息
-│  │  ├─ rules_limit.py      # 规则子进程数补丁
-│  │  ├─ model_runtime.py    # 模型加载/推理/搜索（worker 内使用）
-│  │  └─ chem_toolkit.py     # RDKit 化学工具
-│  ├─ workers/model_worker.py  # 单模型常驻 worker 进程
-│  └─ schemas/infer.py    # 统一推理参数表（mode 字段/默认值/边界，网关与 worker 共用）
-├─ scripts/start-model.cmd   # Windows 启动脚本
-├─ core/                     # RetroChimera 上游源码
-├─ data/                     # gitignored：infer.sqlite3 / state / logs
-└─ models/                   # 权重目录（默认；Web「设置 · 模型权重目录」可改）
+│  ├─ main.py / config.py / launcher.py / tray.py
+│  ├─ admin_ui/             # /admin 管理后台静态页与脚本
+│  ├─ api/routes/           # unified（POST / 唯一入口）、health、models、jobs、chem、admin
+│  ├─ services/             # 模型管理、硬件探测、目录、存储、作业、共享算力、自更新…
+│  ├─ workers/              # 单模型常驻 worker 子进程
+│  └─ schemas/infer.py      # 统一推理参数表（唯一事实来源）
+├─ core/                    # RetroChimera / ForwardChimera 上游源码（随仓库分发）
+├─ runtime/                 # gitignored：首次安装生成的便携 Python + 依赖（约 2 GB）
+├─ data/                    # gitignored：infer.sqlite3、日志、规则缓存、安装下载缓存
+└─ models/                  # gitignored：模型权重目录（可用后台改成其它路径）
 ```
 
-## 配置
+---
 
-**零 `.env`、零用户环境变量**：所有用户可见配置都在管理后台「设置」页修改并保存到 `data/infer.sqlite3` 的 `kv` 表，包括：
+## 13. English (English README)
 
-- 基础与目录：监听地址、服务端口、模型权重目录、Worker 端口起点、规则子进程数
-- 接入与安全：公开 OpenAPI 文档、公开详细健康信息、单 Key 每分钟上限、单 Key 并发上限、匿名节点存在上报、异常与 Bug 自动上报
-- 模型与资源：保留 CLI 图文件、临时结果保留秒数、用量明细保留天数、用量明细最大行数、正向过滤批大小、正向规范化子进程、内存作业保留秒数
+### RetroSyn model service (retrosyn-infer)
 
-模型加载 / 共享算力 / Key 管理在对应页面即时设置；与云端通信所需的密钥一律通过通用 oauth21 登录页主动登录获取。
+A self-contained local **retrosynthesis model gateway** (RSIP v1): one folder, no `.env`, no environment variables required. Clone from GitHub, double-click the launcher, install the runtime online, drop in model weights, and call a single endpoint: **`POST http://127.0.0.1:8001/`** (the service is selected by the JSON `action` field).
 
-## 公网部署、登录与数据留存
+#### Requirements
 
-- **默认只监听 `127.0.0.1`**，公网场景请置于 TLS 反向代理后并限制来源 IP；不要直接把 `:8001` 裸奔公网。
-- `/docs`、`/openapi.json` 默认关闭（Web「设置 · 公开 OpenAPI 文档」可动态开启，无需重启）；`/v1/health` 未鉴权时只返回最小存活信息（Web「设置 · 公开详细健康信息」可开启）；**不注册 CORS 中间件**（本地管理页/登录页与模型服务同源，无需跨域白名单）；管理凭据只允许走 Header，禁止 `?token=`。
-- 非回环永不匿名放行；按 Key 限频 `KEY_RATE_PER_MIN`（Web 设置，默认 600/分）与并发 `KEY_MAX_CONCURRENT`（Web 设置，默认 4）；OCR 在前端浏览器本地完成，模型服务不接收图片上传。
-- **主动登录与设备码上报**：与云端通信所需的会话/节点密钥一律通过通用 oauth21 登录界面主动登录后获取并保存在本机 SQLite；模型侧无静态服务端令牌，不接受 `X-External-Uid` 之类的归属声明。**未登录云端账号时也允许匿名上报「有这样一个节点存在」、匿名提供算力与匿名异常/反馈明细**，但绝不产生用户归属、积分或具体用户记录；由 Web「设置 · 匿名节点存在上报」与「异常与 Bug 自动上报」分别控制。每台设备首次启动生成永久设备码 `RS-XXXXXXXX-XXXXXXXX-XXXXXXXX`，所有对云端的请求都携带 `X-RetroSyn-Device-Code` 与 `device_code`；在「设置 · 问题反馈与上报」可查看/复制设备码，有问题把设备码发给开发者即可检索该设备的报错日志。服务端按「设备码 + 错误指纹」去重，同一设备同一错误只记录一次，并每天清理过期记录，防止持续报错打满服务器。
-- **只提供算力**：`search_backend=cli` 默认不落盘，统计直接进 `result.stats`；`usage_events` 按 Web「设置 · 用量明细保留天数」（默认 30 天）与「用量明细最大行数」（默认 100000）滚动清理；`retention.py` 每小时清理过期 `cli_search/` 与超限日志；`rule_cache/` 与 `state/` 属算力基础设施，与用户数据分离。
+- Windows 10/11 x64, or Linux x64/arm64 (Ubuntu 22.04+), macOS also works
+- ~2.2 GB disk for source + CPU runtime, plus per-model weights (0.4–4.9 GB each)
+- Internet access for the first install (mirrors are auto-selected) and for weights (or download the zips in a browser)
+
+#### 1. Get the code
+
+```bash
+git clone https://github.com/yijiu2025/retrosyn-infer.git
+cd retrosyn-infer
+```
+
+`runtime/`, `data/` and `models/` are git-ignored and are created/expected locally.
+
+#### 2. First install
+
+**Windows** — double-click `start.bat`. A browser opens the install confirm page at `http://127.0.0.1:8001/` (nothing is downloaded until you click **「确定安装」/ confirm**). Pick CPU (default, ~228 MB total) or also GPU (CUDA 12.1, ~2.3 GB), optionally pick a models directory (Chinese paths are supported), then confirm. When finished you are redirected to `http://127.0.0.1:8001/admin`. The service then runs in the background with a tray icon: **left-click** opens the admin UI; right-click offers open / copy URL / restart / quit. Double-clicking `start.bat` again just reopens the admin UI.
+
+**Linux / macOS**:
+
+```bash
+chmod +x start.sh scripts/*.sh
+./start.sh
+# optional: fix models dir and auto-confirm install
+./start.sh --models-dir=/data/retrosyn/models --mode=auto --mirror=tsinghua --auto
+```
+
+No system Python is needed — a portable Python 3.10 is fetched automatically. Headless servers only print the confirm URL.
+
+#### 3. Put model weights in place
+
+Weights are not in the repo. Default models directory is `./models/` (or whatever you set in the admin UI). Required folder names inside it:
+
+| key | folder name | zip | extracted |
+| --- | --- | --- | --- |
+| `uspto50k` | `retrochimera_uspto50k` | 272 MB | 408 MB |
+| `pistachio` | `retrochimera_pistachio` | 4019 MB | 4.4 GB |
+| `uspto_full` | `retrochimera_uspto_full` | 4394 MB | 4.9 GB |
+| `forward_pistachio` | `forwardchimera_denovo_pistachio` | 797 MB | 875 MB |
+
+Two ways to install:
+
+```bash
+# (a) download directly (multi-threaded, resumable, MD5-checked)
+python scripts/download_model.py --list
+python scripts/download_model.py --model uspto50k
+
+# (b) if figshare's WAF blocks the script (HTTP 202/403): download the zip in a browser, then import
+python scripts/download_model.py --model uspto50k --from-zip "D:/Downloads/retrochimera_uspto50k.zip"
+```
+
+Browser download links: uspto50k `https://figshare.com/ndownloader/files/59511926`, pistachio `…/59468882`, uspto_full `…/59494598`, forward_pistachio `…/66654872`.
+
+Then refresh the admin **Models** page (status auto-refreshes every 30 s) and click **Load** on the model card.
+
+#### 4. Admin UI and first-run password
+
+Open `http://127.0.0.1:8001/admin`. The first visit asks you to set an admin password (≥ 6 chars). On success a **default API key** (`sk-rs-...`) is created and shown **once** — copy it. Forgot the password? On the machine run:
+
+```bash
+python scripts/reset-admin-password.py --new-password YOUR_NEW_PASSWORD
+```
+
+#### 5. Call the API
+
+Everything goes through the single endpoint `POST http://127.0.0.1:8001/` with an `action` field. Auth header: `Authorization: Bearer sk-rs-...` (or `X-API-Key`). Auth is required by default, including loopback.
+
+```bash
+# which models are loaded and callable right now?
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-yourKey" \
+  -d '{"action": "models/available"}'
+
+# single-step retrosynthesis
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-yourKey" \
+  -d '{"action": "predict", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}'
+
+# multi-step route search
+curl -X POST http://127.0.0.1:8001/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rs-yourKey" \
+  -d '{"action": "infer", "mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60, "preset": "fast"}'
+```
+
+Other actions: `models`, `hardware`, `health`, `me`, `jobs` / `job` / `job/cancel` / `job/events`, `chem/parse|depict|descriptors`, plus `forward` and `feasibility` (require the separate `forward_pistachio` model). Requesting a model that is not loaded returns `403 MODEL_NOT_READY` (lazy loading is off by default). Responses use the envelope `{ok, mode, model, job_id, elapsed_ms, call_ms, queue_ms, load_seconds, result}`; errors return `{ok:false, error, message, detail, code}`.
+
+#### 6. GPU on demand
+
+The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). With an NVIDIA GPU (driver supporting CUDA ≥ 12.1) go to **Runtime** (`运行环境`) in the admin UI and click **Install GPU build (CUDA 12.1, ~2.3 GB)**; you can switch back to CPU at any time. You can also choose the GPU build during the first install. The switch replaces torch/torchvision and the matching PyG extensions and takes a few minutes.
+
+#### 7. Configuration
+
+There is no `.env` and no user-facing environment variables. All settings live in the admin UI and are stored in `data/infer.sqlite3` (table `kv`): listen address/port (default `127.0.0.1:8001`), models directory, worker port base, rule workers, public docs toggle, key rate/concurrency limits, anonymous reporting toggles, default model, preload list, lazy load, `max_resident`, memory guard, model switch permission, provider (sharing) settings.
+
+> Version note: service version is **0.3.7** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).
