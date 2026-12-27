@@ -90,9 +90,12 @@ MIRROR_CANDIDATES: List[Tuple[str, str]] = [
     ("tencent", MIRRORS["tencent"]),
     ("pypi", MIRRORS["pypi"]),
 ]
+# PyTorch 轮子索引：必须是 PEP 503 索引（<index>/torch/ 子页列出 wheel），
+# SJTU 与官方源可用；阿里云 pytorch-wheels 只是文件目录页（无 torch/ 子页，pip 解析不到），
+# 不能放进候选（否则会被误选导致 torch==2.2.2+cu121 安装失败）。
 TORCH_INDEX = {
-    "cpu": ["https://mirrors.aliyun.com/pytorch-wheels/cpu/", "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/", "https://download.pytorch.org/whl/cpu"],
-    "gpu": ["https://mirrors.aliyun.com/pytorch-wheels/cu121/", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu121/", "https://download.pytorch.org/whl/cu121"],
+    "cpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cpu", "https://download.pytorch.org/whl/cpu"],
+    "gpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cu121", "https://download.pytorch.org/whl/cu121"],
 }
 # PyG 预编译扩展（torch-scatter/torch-sparse/torch-cluster）的 wheel 索引：
 # 这些包在 PyPI 上只有源码包，且 setup.py 在隔离构建环境里 `import torch` 会直接失败，
@@ -726,16 +729,16 @@ def pick_mirror(prefer: str = "auto", log_result: bool = True) -> str:
 
 
 # PyTorch 轮子索引候选（按速度自动选择）：
-# 阿里云 pytorch-wheels 是平铺目录（页面 200KB、一眼定位 2.2.2+cu121 文件名），
-# SJTU 为按包分页的镜像，官方源作兜底。
+# 必须是 pip 能解析的 PEP 503 索引（<index>/<包名>/ 子页列出该包全部 wheel）。
+# 注意：mirrors.aliyun.com/pytorch-wheels/... 只是网页版文件目录（平铺列 .whl 链接，
+# 没有 torch/ 包名子页，请求 /torch/ 返回 404），pip --index-url 解析不到任何版本，
+# 不能作为 PyTorch 索引候选；SJTU 与官方源是标准 PEP 503 索引。
 TORCH_INDEX = {
     "cpu": [
-        "https://mirrors.aliyun.com/pytorch-wheels/cpu/",
         "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu",
         "https://download.pytorch.org/whl/cpu",
     ],
     "gpu": [
-        "https://mirrors.aliyun.com/pytorch-wheels/cu121/",
         "https://mirror.sjtu.edu.cn/pytorch-wheels/cu121",
         "https://download.pytorch.org/whl/cu121",
     ],
@@ -743,19 +746,45 @@ TORCH_INDEX = {
 
 
 def _index_has_target(url: str, pkg: str, tag: str, timeout: float = 12.0) -> bool:
-    """校验索引页面确实含有目标 wheel（防止目录 404/空页被误选为最快）。"""
+    """校验索引（PEP 503）在 <index>/<pkg>/ 子页确实列出目标 wheel。
+
+    只看根页不够：SJTU/官方根页只列包名子目录、不含具体文件名；
+    而阿里云目录页虽然含文件名却无法被 pip 解析。所以统一按 pip 的解析方式
+    检查 <index>/<pkg>/ 子页，并兼容 + / %2B / &#43; 三种编码。
+    """
+    base = url.rstrip("/") + "/"
+    sub = base + pkg + "/"
     try:
-        html, _ = _http_get(url, timeout)
+        html, _ = _http_get(sub, timeout)
         text = html.decode("utf-8", "replace")
-        # 文件名可能被 HTML 转义（+ → &#43;）或 URL 编码（%2B）
-        needles = [f"{pkg}-{tag}", f"{pkg}-{tag}".replace("+", "&#43;"), f"{pkg}-{tag}".replace("+", "%2B")]
-        return any(n in text for n in needles)
     except Exception:  # noqa: BLE001
         return False
+    # 文件名可能被 HTML 转义（+ → &#43;）或 URL 编码（%2B）
+    needles = [f"{pkg}-{tag}", f"{pkg}-{tag}".replace("+", "&#43;"), f"{pkg}-{tag}".replace("+", "%2B")]
+    return any(n in text for n in needles)
+
+
+def _probe_torch_speed(base: str, pkg: str, timeout: float, max_bytes: int) -> Tuple[float, int]:
+    """测 PyTorch 索引的真实吞吐：取 <index>/<pkg>/ 子页里第一个 .whl 链接下载 max_bytes。
+
+    不能复用 _probe_index_speed（它测 numpy/scipy，对 PyTorch 轮子速度无代表性，
+    且官方索引页体积大、解析慢）。
+    """
+    simple = base.rstrip("/") + "/"
+    try:
+        html, _ = _http_get(simple + pkg + "/", timeout, limit=max_bytes * 8)
+        if not html:
+            return 0.0, 0
+        link = _pick_probe_link(html.decode("utf-8", "replace"), simple)
+        if not link:
+            return 0.0, 0
+        return _speed_probe(link, timeout, max_bytes)
+    except Exception:  # noqa: BLE001
+        return 0.0, 0
 
 
 def pick_torch_index(kind: str, log_result: bool = True) -> str:
-    """为 PyTorch 轮子选最快索引（阿里云 / SJTU / 官方），带 6 小时缓存。"""
+    """为 PyTorch 轮子选最快索引（SJTU / 官方），带 6 小时缓存。"""
     key = "gpu" if kind == "gpu" else "cpu"
     now = time.time()
     cached = _TORCH_INDEX_CACHE.get(key)
@@ -767,8 +796,8 @@ def pick_torch_index(kind: str, log_result: bool = True) -> str:
         rows = []
         for cand in TORCH_INDEX[key]:
             ok = _index_has_target(cand, "torch", tag)
-            speed, got = _probe_index_speed(cand, SPEED_TIMEOUT, SPEED_MAX_BYTES)
-            # 目录页本身不算下载速度（无 whl 链接时 _probe_index_speed 为 0），用可达性 + 速度排序
+            speed, got = _probe_torch_speed(cand, "torch", SPEED_TIMEOUT, SPEED_MAX_BYTES)
+            # 目录页本身不算下载速度（无 whl 链接时 _probe_torch_speed 为 0），用可达性 + 速度排序
             rows.append({"name": cand, "speed": speed, "bytes": got, "ok": ok})
         rows.sort(key=lambda x: (not x["ok"], -x["speed"], x["name"]))
         valid = [r for r in rows if r["ok"]]
