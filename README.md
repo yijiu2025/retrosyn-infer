@@ -39,7 +39,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 | 网络 | 首次安装需联网（可自动选国内镜像）；模型权重需从 figshare 下载（可用浏览器） |
 | Python | **不需要**预装，安装器会自动下载便携 Python 3.10 |
 
-> Windows 上若已有 NVIDIA 显卡，安装页可直接选择「同时安装 GPU 版（CUDA 12.1，约 2.3GB）」；默认先装 CPU 版即可跑通，之后再换 GPU 也可以。
+> Windows 上若已有 NVIDIA 显卡（驱动 CUDA ≥ 12.1），安装页会**自动首选 GPU 版**（CUDA 12.1，约 2.3GB）；无可用 GPU 时自动回退 CPU 版。也可以在安装页手动改选。
 
 ---
 
@@ -79,7 +79,7 @@ cd retrosyn-infer
 - 系统信息与 GPU 检测结果（如「检测到 GPU：NVIDIA GeForce RTX 4070 · 显存 12 GB · 驱动 616.92」）
 - 安装计划：便携 Python 3.10（约 35 MB）+ 依赖包（CPU 方案约 193 MB，GPU 方案约 2347 MB），以及预计总下载量与镜像
 - 选项：
-  - **计算模式**：默认 `CPU 优先（推荐，装完即可运行）`；有 NVIDIA 显卡可选 `同时安装 GPU 版（CUDA 12.1，约 2.3GB）`
+  - **计算模式**：默认 `自动选择（有可用 GPU 时首选 GPU，否则 CPU）`；也可手动选 `GPU 优先（CUDA 12.1，约 2.3GB）` 或 `CPU 模式`
   - **下载镜像**：默认 `自动测速选最快（推荐）`，也可手动选 清华 / 中科大 / 阿里云 / 腾讯云 / PyPI 官方
   - **模型权重目录**：默认留空 = 应用目录内 `models/`；可点「选择目录」弹窗选任意目录（**支持中文路径**）
 - 点击页面下方**「确定安装」**按钮才开始下载。
@@ -112,7 +112,7 @@ chmod +x start.sh scripts/*.sh
 ./start.sh
 ```
 
-- 没有便携 Python 时会**自动从 GitHub 自举**便携 Python 3.10 到 `runtime/`（需要 `curl` 或 `wget`）。
+- 没有便携 Python 时会**自动自举**便携 Python 3.10 到 `runtime/`（多源测速：npmmirror 优先，失败自动回退 GitHub / ghproxy；需要 `curl` 或 `wget`）。
 - 无桌面环境（服务器 / SSH / 容器）**不会**尝试拉浏览器，只打印安装确认页地址：`http://127.0.0.1:8001/`
 - 安装确认页的操作与 Windows 完全一致（点「确定安装」后才下载）。
 
@@ -127,7 +127,7 @@ chmod +x start.sh scripts/*.sh
 ```
 
 - `--models-dir`：固定模型权重目录（留给后续安装与后台设置）
-- `--mode=auto|gpu`：CPU 优先 / 同时装 GPU 版
+- `--mode=auto|gpu|cpu`：`auto` 按本机配置自动选择（支持 GPU 时首选 GPU，否则 CPU）/ 强制 GPU 版 / 强制 CPU 版
 - `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像
 - `--auto`（或链接里 `auto=1`）：打开该链接即视为已确认安装，不用再点页面按钮
 - 装好后启动器前台运行，按终端提示的 `http://127.0.0.1:8001/admin` 访问（可用 systemd / tmux / screen 托管）
@@ -372,8 +372,8 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 ## 8. GPU 加速：按需换装
 
-首次安装默认**只装 CPU 版 PyTorch**（下载约 193 MB，装完即可运行）。
-有 NVIDIA 显卡（且驱动支持 CUDA ≥ 12.1）时可随时换成 GPU 版，**不用重装整个环境**：
+首次安装默认按本机配置自动选择：检测到可用 NVIDIA GPU（驱动 CUDA ≥ 12.1）时**首选 GPU 版 PyTorch**（约 2347 MB），无可用 GPU 时自动安装 **CPU 版 PyTorch**（约 193 MB，装完即可运行）。
+也可随时在「运行环境」中换装（不用重装整个环境）：
 
 - 入口：管理后台左侧 **「运行环境」** 页 → 「本机运行环境」卡片
 - 按钮文案：**「安装 GPU 版（CUDA 12.1，约 2.3GB）」**（无可用 NVIDIA GPU 时按钮置灰并提示未检测到可用显卡）
@@ -383,14 +383,14 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 | 方案 | torch + torchvision | 说明 |
 | --- | --- | --- |
-| CPU 版 | 约 193 MB | 默认；装完即可推理（较慢） |
-| GPU 版 | 约 2347 MB | 额外约 **2.15 GB**；需 NVIDIA GPU + 驱动 CUDA ≥ 12.1 |
+| CPU 版 | 约 193 MB | 无可用 GPU 时默认；装完即可推理（较慢） |
+| GPU 版 | 约 2347 MB | 检测到可用 GPU 时默认首选；需 NVIDIA GPU + 驱动 CUDA ≥ 12.1 |
 
 参考：本机已装 CPU 版后 `runtime/` 目录实测约 **1.97 GB**（其中 torch 约 1.11 GB、scipy 116 MB、numpy 29 MB、rdkit 27 MB）。
 
 换装过程由 `bootstrap.py --switch-torch cpu|gpu` 执行：先卸载现有 torch 系包，再安装目标 torch 与对应的 PyG 预编译扩展，**耗时数分钟**，期间不要关闭服务与安装进程。装完刷新「运行环境」页即可看到新变体。
 
-> 也可在首次安装页直接选 `同时安装 GPU 版（CUDA 12.1，约 2.3GB）`，一步装好 CPU+GPU 的完整依赖。若 GPU 换装后加载模型仍走 CPU，请确认驱动/显存满足要求（RTX 4070 实测 `template_localization` 权重占约 3.7 GB 显存）。
+> 首次安装页默认 `自动选择`：检测到可用 NVIDIA GPU 时直接一步装好 GPU 版（CUDA 12.1）；无可用 GPU 时自动装 CPU 版。若 GPU 换装后加载模型仍走 CPU，请确认驱动/显存满足要求（RTX 4070 实测 `template_localization` 权重占约 3.7 GB 显存）。
 
 ---
 
@@ -539,7 +539,7 @@ cd retrosyn-infer
 
 #### 2. First install
 
-**Windows** — double-click `start.bat`. A browser opens the install confirm page at `http://127.0.0.1:8001/` (nothing is downloaded until you click **「确定安装」/ confirm**). Pick CPU (default, ~228 MB total) or also GPU (CUDA 12.1, ~2.3 GB), optionally pick a models directory (Chinese paths are supported), then confirm. When finished you are redirected to `http://127.0.0.1:8001/admin`. The service then runs in the background with a tray icon: **left-click** opens the admin UI; right-click offers open / copy URL / restart / quit. Double-clicking `start.bat` again just reopens the admin UI.
+**Windows** — double-click `start.bat`. A browser opens the install confirm page at `http://127.0.0.1:8001/` (nothing is downloaded until you click **「确定安装」/ confirm**). The compute mode defaults to **auto** (GPU first when an NVIDIA GPU with CUDA ≥ 12.1 is detected, otherwise CPU; ~228 MB total for CPU, ~2.3 GB for GPU); you can also pick CPU / GPU explicitly, optionally pick a models directory (Chinese paths are supported), then confirm. When finished you are redirected to `http://127.0.0.1:8001/admin`. The service then runs in the background with a tray icon: **left-click** opens the admin UI; right-click offers open / copy URL / restart / quit. Double-clicking `start.bat` again just reopens the admin UI.
 
 **Linux / macOS**:
 

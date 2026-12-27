@@ -154,14 +154,32 @@ if [ -z "$PY" ]; then
     if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
       ASSET="cpython-3.10.15+20241016-aarch64-unknown-linux-gnu-install_only.tar.gz"
     fi
-    URL="https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$ASSET"
     ARCHIVE="data/bootstrap/$ASSET"
-    if command -v curl >/dev/null 2>&1; then
-      curl -fL --retry 2 -o "$ARCHIVE" "$URL" || { echo "[RetroSyn] 便携 Python 下载失败，请检查网络"; exit 1; }
-    elif command -v wget >/dev/null 2>&1; then
-      wget -O "$ARCHIVE" "$URL" || { echo "[RetroSyn] 便携 Python 下载失败，请检查网络"; exit 1; }
-    else
+    SOURCES=(
+      "npmmirror|https://registry.npmmirror.com/-/binary/python-build-standalone/20241016/$ASSET"
+      "github|https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$ASSET"
+      "ghproxy|https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$ASSET"
+    )
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
       echo "[RetroSyn] 缺少 curl / wget 且无系统 Python，无法自动下载便携 Python"
+      exit 1
+    fi
+    DL_OK=0
+    for SRC in "${SOURCES[@]}"; do
+      NAME="${SRC%%|*}"
+      URL="${SRC#*|}"
+      echo "[RetroSyn] 下载便携 Python（源：$NAME）..."
+      rm -f "$ARCHIVE"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 1 --connect-timeout 10 --max-time 600 -o "$ARCHIVE" "$URL" && DL_OK=1
+      else
+        wget -T 15 -t 1 -O "$ARCHIVE" "$URL" && DL_OK=1
+      fi
+      [ "$DL_OK" -eq 1 ] && break
+      echo "[RetroSyn] 源 $NAME 下载失败，自动切换下一个源..."
+    done
+    if [ "$DL_OK" -ne 1 ]; then
+      echo "[RetroSyn] 便携 Python 下载失败，请检查网络"
       exit 1
     fi
     mkdir -p "data/bootstrap/extract"

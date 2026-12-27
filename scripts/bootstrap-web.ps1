@@ -16,6 +16,7 @@ $cancelFlag = Join-Path $boot 'cancel.flag'
 $cleanupFlag = Join-Path $boot 'cleanup.flag'
 $confirmFile = Join-Path $boot 'confirmed'
 $pageFile = Join-Path $ScriptsDir 'install-page.html'
+$aliveFile = Join-Path $boot 'web-alive.stamp'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 function Write-TextBom([string]$path, [string]$text) {
@@ -24,7 +25,29 @@ function Write-TextBom([string]$path, [string]$text) {
 }
 
 function Write-TextNoBom([string]$path, [string]$text) {
-    [IO.File]::WriteAllText($path, $text, $utf8NoBom)
+    try { [IO.File]::WriteAllText($path, $text, $utf8NoBom) } catch {}
+}
+
+function Read-TextShared([string]$path) {
+    # 共享读：bootstrap.ps1 正在原子替换 status.json，偶发占用时短暂重试，避免 /api/status 500
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            if (-not (Test-Path -LiteralPath $path)) { return '' }
+            $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+            try {
+                $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+                return $sr.ReadToEnd()
+            } finally { $fs.Close() }
+        } catch {
+            Start-Sleep -Milliseconds (30 * ($i + 1))
+        }
+    }
+    return ''
+}
+
+function Touch-Alive {
+    # 页面每次轮询刷新心跳文件时间，bootstrap.ps1 依据它判断浏览器页面是否已关闭
+    try { [IO.File]::WriteAllText($aliveFile, [string](Get-Date).Ticks, $utf8NoBom) } catch {}
 }
 function Send-Raw($client, [int]$code, [string]$body, [string]$ctype) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($body)
@@ -165,6 +188,8 @@ if (Test-Path $dbPath) {
 
 $listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
 $listener.Start()
+# 启动时写入初始心跳，避免页面尚未打开就被判超时
+Touch-Alive
 # 启动时清理上一次残留的目录选择请求，避免旧结果被误读
 foreach ($old in @(Get-ChildItem -LiteralPath $boot -Filter 'pick-*.json' -File -ErrorAction SilentlyContinue)) {
     try { Remove-Item -Force -ErrorAction SilentlyContinue $old.FullName } catch {}
@@ -180,11 +205,13 @@ try {
             $q = Parse-Query $req.query
             if ($path -eq '/') {
                 $lastHomeQuery = $q
+                Touch-Alive
                 $html = if (Test-Path $pageFile) { [IO.File]::ReadAllText($pageFile, [Text.Encoding]::UTF8) } else { '<html><body>安装页面缺失</body></html>' }
                 $injected = '<script>window.RS_BOOT_QUERY=' + (([PSCustomObject]$q) | ConvertTo-Json -Compress -Depth 4).Replace('</', '<\/') + ';</script>'
                 $html = $html.Replace('</head>', $injected + '</head>')
                 Send-Response $client 200 $html 'text/html; charset=utf-8'
             } elseif ($path -eq '/api/status') {
+                Touch-Alive
                 $state = [ordered]@{
                     status = 'confirm'; percent = 0; step = '等待确认安装'
                     detail = '检查完成，点击「确定安装」后才会开始下载与安装'
@@ -195,8 +222,11 @@ try {
                 }
                 if (Test-Path $statusFile) {
                     try {
-                        $saved = [IO.File]::ReadAllText($statusFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-                        foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                        $raw = Read-TextShared $statusFile
+                        if ($raw) {
+                            $saved = $raw | ConvertFrom-Json
+                            foreach ($p in $saved.PSObject.Properties) { $state[$p.Name] = $p.Value }
+                        }
                     } catch {}
                 }
                 $state['port'] = $Port

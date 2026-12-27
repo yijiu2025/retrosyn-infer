@@ -164,8 +164,9 @@ RetroSyn 模型服务 · 便携版 v{version}
     要分发/自建镜像：设 RETROSIN_MODEL_MIRROR="https://你的域名/{name}" 即可。）
 
 【GPU 按需换装】
-  首次安装默认只装 CPU 版即可运行；有 NVIDIA 显卡（驱动 CUDA ≥ 12.1）时可在
-  「运行环境 · 本机运行环境」一键安装 GPU 版（CUDA 12.1，约 2.3GB），也可随时卸载回到 CPU 版。
+  首次安装默认按本机配置自动选择：检测到可用 NVIDIA GPU（驱动 CUDA ≥ 12.1）时首选 GPU 版
+  （CUDA 12.1，约 2.3GB）；无可用 GPU 时自动装 CPU 版。安装后也可在
+  「运行环境 · 本机运行环境」一键换装 GPU 版或卸载回到 CPU 版。
 
 【换电脑运行】
   把整个文件夹拷贝到目标电脑（若是 Windows 到 Windows，需要同架构 CUDA 驱动），

@@ -54,7 +54,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
     </div>
     <div class="summary" id="modelsHint" style="margin:6px 0 0"></div>
   </div>
-  <div class="hint">当前尚未下载或安装任何内容。默认只安装 <b>CPU 版</b>（装完即可直接运行）；GPU 版可在安装完成后按需在 Web 设置中安装或卸载。确认无误后，请点击下方「确定安装」。</div>
+  <div class="hint" id="confirmHint">当前尚未下载或安装任何内容。检测到可用 NVIDIA GPU 时默认首选 <b>GPU 版</b>（CUDA 12.1，推理更快）；无可用 GPU 时自动改用 <b>CPU 版</b>。也可手动切换下方「计算模式」。确认无误后，请点击下方「确定安装」。</div>
 </div>
 <div id="progressWrap" style="display:none">
   <div class="meta"><div><div class="step" id="step">正在检查环境…</div><div class="detail" id="detail">请稍候</div></div><div class="pct" id="pct">0%</div></div>
@@ -69,7 +69,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
 <div id="errbox" class="errbox" style="display:none"></div>
 <div id="okbox" class="okbox" style="display:none"></div>
 <div class="opts">
-  <label>计算模式 <select id="mode"><option value="auto">CPU 优先（推荐，装完即可运行）</option><option value="gpu">同时安装 GPU 版（CUDA 12.1，约 2.3GB）</option></select></label>
+  <label>计算模式 <select id="mode"><option value="auto">自动选择（有可用 GPU 时首选 GPU，否则 CPU）</option><option value="gpu">GPU 优先（CUDA 12.1，约 2.3GB）</option><option value="cpu">CPU 模式（装完即可运行）</option></select></label>
   <label>下载镜像 <select id="mirror"><option value="auto">自动测速选最快（推荐）</option><option value="tsinghua">清华镜像</option><option value="ustc">中科大镜像</option><option value="aliyun">阿里云镜像</option><option value="tencent">腾讯云镜像</option><option value="pypi">PyPI 官方</option></select></label>
   <button id="start">确定安装</button>
   <button id="cancel" class="danger" style="display:none">终止安装并清理残留</button>
@@ -80,6 +80,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
 <script>
 let lastLog = 0, redirected = false, lastStatus = '', lastPort = 8001;
 let queryApplied = false, autoStarted = false, pickingDir = false, adminWaiting = false, adminWaitStart = 0;
+let querySetMode = false, pageClosing = false;
 let adminTimer = null;
 const $ = id => document.getElementById(id);
 // 链接直达安装参数：?models_dir=/固定路径&mode=auto&mirror=pypi&auto=1&fixed_dir=1
@@ -93,7 +94,7 @@ function applyQuery(s){
   queryApplied = true;
   const q = (s && s.query && Object.keys(s.query).length) ? s.query : QUERY;
   if(q.models_dir) $('modelsDir').value = q.models_dir;
-  if(q.mode && [...$('mode').options].some(o => o.value === q.mode)) $('mode').value = q.mode;
+  if(q.mode && [...$('mode').options].some(o => o.value === q.mode)){ $('mode').value = q.mode; querySetMode = true; }
   if(q.mirror && [...$('mirror').options].some(o => o.value === q.mirror)) $('mirror').value = q.mirror;
   const isLin = /linux/i.test(navigator.platform || '') || /linux/i.test(navigator.userAgent || '');
   if(q.fixed_dir === '1' || (isLin && q.models_dir)){
@@ -107,14 +108,22 @@ const BADGES = {checking:'检查中',confirm:'待确认',downloading:'下载中'
 function renderPlan(s){
   const p = s.plan || {}, g = s.gpu || {};
   $('summary').textContent = '系统 ' + (s.os || '') + ' · 便携 Python ' + (s.runtime_python ? '已就绪' : '未安装（需在线下载）') + ' · GPU ' + (g.name || '未检测到');
+  const eff = p.effective_mode || g.recommended || 'cpu';
+  // 按本机配置同步「计算模式」下拉框默认项（支持 GPU → GPU 优先）；不覆盖用户手动选择
+  const modeSel = $('mode');
+  if(modeSel && !modeSel.dataset.touched && !querySetMode){
+    if(g.can_gpu === true || (g.recommended === 'gpu')) modeSel.value = 'gpu';
+    else if(g.available === true && g.can_gpu === false) modeSel.value = 'cpu';
+    else modeSel.value = 'auto';
+  }
   const items = [];
-  if(p.need_python) items.push('下载便携 Python 3.10（约 ' + (p.python_mb || 35) + ' MB）到 runtime/（多线程分片下载）');
-  items.push('安装 ' + (p.torch || 'CPU 版 PyTorch 2.2.2（默认，装完即可运行）'));
+  if(p.need_python) items.push('下载便携 Python 3.10（约 ' + (p.python_mb || 35) + ' MB）到 runtime/（多源测速 + 多线程分片下载）');
+  items.push('安装 ' + (p.torch || (eff === 'gpu' ? 'GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，GPU 首选）' : 'CPU 版 PyTorch 2.2.2')));
   items.push('安装 ' + (p.packages || 23) + ' 项模型与化学依赖（多线程下载）');
   const mirrorTxt = (p.mirror === 'auto' || !p.mirror)
     ? ('自动测速选最快' + (p.mirror_resolved ? '（当前最快：' + p.mirror_resolved + '）' : ''))
     : p.mirror;
-  items.push('预计下载约 ' + (p.estimated_mb >= 1024 ? (p.estimated_mb / 1024).toFixed(1) + ' GB' : (p.estimated_mb || 0) + ' MB') + ' · 镜像 ' + mirrorTxt);
+  items.push('预计下载约 ' + (p.estimated_mb >= 1024 ? (p.estimated_mb / 1024).toFixed(1) + ' GB' : (p.estimated_mb || 0) + ' MB') + ' · 当前方案 ' + eff.toUpperCase() + ' · 镜像 ' + mirrorTxt);
   if(g.reason) items.push('说明：' + g.reason);
   $('planList').innerHTML = items.map(x => '<li>' + x.replace(/</g,'&lt;') + '</li>').join('');
   if(s.models_dir && !$('modelsDir').value) $('modelsDir').value = s.models_dir;
@@ -293,6 +302,8 @@ async function startInstall(force){
   } catch(e){ $('start').disabled = false; }
 }
 $('start').onclick = () => startInstall(lastStatus === 'error');
+$('mode').onchange = () => { $('mode').dataset.touched = '1'; };
+$('mode').onmousedown = () => { $('mode').dataset.touched = '1'; };
 $('cancel').onclick = async () => {
   $('cancel').disabled = true;
   await fetch('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
@@ -303,5 +314,24 @@ $('cleanup').onclick = async () => {
   await fetch('/api/cleanup', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   $('cleanup').disabled = false;
 };
+// 关闭页面（点击 × / 关闭标签）时：只要安装还在进行，就先通知后端终止安装并清理残留；
+// 若后端进程稍后没收到心跳（页面被杀），后端也会按「关页超时」自动终止并清理。
+function isRunningNow(){
+  return lastStatus === 'installing' || lastStatus === 'extracting' || lastStatus === 'verifying';
+}
+window.addEventListener('pagehide', () => {
+  if(pageClosing || !isRunningNow()) return;
+  pageClosing = true;
+  try { navigator.sendBeacon('/api/cancel', new Blob(['{}'], {type:'application/json'})); } catch(e){}
+});
+window.addEventListener('beforeunload', (e) => {
+  if(pageClosing) return;
+  if(isRunningNow()){
+    // 安装进行中关闭页面：提示确认；确认关闭后由 pagehide 触发的 /api/cancel 终止并清理
+    e.preventDefault();
+    e.returnValue = '安装仍在进行中，关闭页面将终止安装并清理已下载的残留文件。确定关闭吗？';
+    return e.returnValue;
+  }
+});
 poll();
 </script></body></html>

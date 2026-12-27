@@ -127,8 +127,8 @@ def evaluate(
 ) -> Dict[str, Any]:
     """评估单个模型在当前设备上的可运行性与推荐程度。
 
-    默认策略为 **CPU 优先**：没有 NVIDIA GPU 也能运行（只是慢），
-    只有「连 CPU 都不够（内存不足）」时才判定不可运行。
+    默认策略：没有 NVIDIA GPU 也能运行（只是慢），只有「连 CPU 都不够（内存不足）」
+    时才判定不可运行；有可用 GPU 时优先按 GPU 评估。
     """
     spec = catalog.get_spec(key)
     if spec is None:

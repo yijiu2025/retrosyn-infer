@@ -60,6 +60,18 @@ PY_ASSETS = {
 PY_BASE_URL = (
     "https://github.com/astral-sh/python-build-standalone/releases/download/" + PY_RELEASE + "/"
 )
+# 便携 Python 下载源模板：优先国内 CDN（npmmirror，实测可达数 MB/s），自动测速选最快，失败自动切换下一源。
+# 第三方代理（ghproxy）仅作最后兜底，官方 GitHub 放第二。
+PY_MIRROR_TEMPLATES: List[Tuple[str, str]] = [
+    ("npmmirror", "https://registry.npmmirror.com/-/binary/python-build-standalone/" + PY_RELEASE + "/"),
+    ("github", PY_BASE_URL),
+    ("ghproxy", "https://gh-proxy.com/" + PY_BASE_URL),
+]
+
+
+def py_url_candidates(asset: str) -> List[Tuple[str, str]]:
+    """返回 (源名称, 下载地址) 候选列表，由测速排序后使用。"""
+    return [(name, base + asset) for name, base in PY_MIRROR_TEMPLATES]
 
 MIRRORS = {
     "pypi": "https://pypi.org/simple",
@@ -79,8 +91,8 @@ MIRROR_CANDIDATES: List[Tuple[str, str]] = [
     ("pypi", MIRRORS["pypi"]),
 ]
 TORCH_INDEX = {
-    "cpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cpu", "https://download.pytorch.org/whl/cpu"],
-    "gpu": ["https://mirror.sjtu.edu.cn/pytorch-wheels/cu121", "https://download.pytorch.org/whl/cu121"],
+    "cpu": ["https://mirrors.aliyun.com/pytorch-wheels/cpu/", "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/", "https://download.pytorch.org/whl/cpu"],
+    "gpu": ["https://mirrors.aliyun.com/pytorch-wheels/cu121/", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu121/", "https://download.pytorch.org/whl/cu121"],
 }
 # PyG 预编译扩展（torch-scatter/torch-sparse/torch-cluster）的 wheel 索引：
 # 这些包在 PyPI 上只有源码包，且 setup.py 在隔离构建环境里 `import torch` 会直接失败，
@@ -188,6 +200,11 @@ RUNTIME_CREATED_BY_INSTALL = False
 REHEARSE = False
 REHEARSE_PORT = 18081
 
+# 页面关闭检测：页面每 700ms 轮询 /api/status；若安装中连续 PAGE_ALIVE_TIMEOUT 秒
+# 没有任何轮询（浏览器标签被关闭 / 进程被杀），自动按「终止安装 + 清理残留」处理。
+PAGE_ALIVE_TIMEOUT = 8.0
+PAGE_CLOSED = False
+
 
 class InstallCancelled(Exception):
     """用户主动终止安装。"""
@@ -280,61 +297,119 @@ def save_models_dir(models_dir: str) -> None:
 
 
 def cleanup_residuals(remove_incomplete_runtime: bool = True) -> List[str]:
-    """删除安装中断残留：.part、临时压缩包、解压临时目录、取消标记。
+    """删除安装中断残留：.part、临时压缩包、解压临时目录、wheel 缓存、取消标记。
 
-    注意：不能删除 confirmed —— 用户点击「确定安装」后 start.bat 会重新进入
-    bootstrap.py，若在这里删掉确认文件，流程会退回确认页、丢失已选模型目录。
-    confirmed 只在安装成功或被用户终止时由 clear_confirmed() 显式清理。
+    注意：
+    - 不能删除 confirmed —— 用户点击「确定安装」后 start.bat 会重新进入
+      bootstrap.py，若在这里删掉确认文件，流程会退回确认页、丢失已选模型目录。
+      confirmed 只在安装成功或被用户终止时由 clear_confirmed() 显式清理。
+    - 这里只删「临时/半成品」产物；已装好的 runtime/ 按 python.exe 是否存在判定。
+    - Windows 上文件可能被刚结束的 pip/杀毒短暂占用（WinError 5/32），统一带重试，
+      避免「点了清理但删不掉」。
     """
     removed: List[str] = []
-    if not BOOT_DIR.is_dir():
-        return removed
-    for pattern in ("*.part", "*.part.*", "*.tar.gz", "start.flag", "cancel.flag"):
-        for p in sorted(BOOT_DIR.glob(pattern)):
-            try:
-                p.unlink()
-                removed.append(p.name)
-            except OSError:
-                pass
+    if BOOT_DIR.is_dir():
+        for pattern in ("*.part", "*.part.*", "*.tar.gz", "start.flag", "cancel.flag",
+                        "cleanup.flag", "report-*.json"):
+            for p in sorted(BOOT_DIR.glob(pattern)):
+                if _unlink_retry(p):
+                    removed.append(p.name)
+        for pat in ("dl-*", "wheels-*"):
+            for p in sorted(BOOT_DIR.glob(pat)):
+                if p.is_dir() and _rmtree_retry(p):
+                    removed.append(p.name)
     for p in sorted(ROOT.glob("runtime-extract-*")):
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-            removed.append(p.name)
-    for p in sorted(BOOT_DIR.glob("dl-*")):
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
+        if p.is_dir() and _rmtree_retry(p):
             removed.append(p.name)
     if remove_incomplete_runtime and not REHEARSE and RUNTIME_DIR.exists() and runtime_python() is None:
-        shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
-        removed.append("runtime/")
+        if _rmtree_retry(RUNTIME_DIR):
+            removed.append("runtime/")
     return removed
 
 
-def request_cancel() -> Dict[str, Any]:
-    """终止正在进行的安装，并清理所有未完成产物。"""
-    global _INSTALL_STARTED, RUNTIME_CREATED_BY_INSTALL
+def _unlink_retry(path: Path, tries: int = 6, delay: float = 0.25) -> bool:
+    """删除单个文件，Windows 上被占用时短暂重试；成功（或本就不存在）返回 True。"""
+    for i in range(tries):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if i == tries - 1:
+                return False
+            time.sleep(delay)
+    return False
+
+
+def _rmtree_retry(path: Path, tries: int = 8, delay: float = 0.3) -> bool:
+    """递归删除目录，带重试（处理 pip 退出瞬间句柄未释放 / 只读文件）；成功或不存在返回 True。"""
+    for i in range(tries):
+        if not path.exists():
+            return True
+        try:
+            def _onerror(func: Any, p: str, _exc: Any) -> None:
+                try:
+                    os.chmod(p, 0o700)
+                    func(p)
+                except OSError:
+                    pass
+
+            shutil.rmtree(path, onerror=_onerror)
+            if not path.exists():
+                return True
+        except OSError:
+            pass
+        time.sleep(delay)
+    return not path.exists()
+
+
+def _finalize_cancel(reason: str = "用户终止安装") -> Dict[str, Any]:
+    """统一的终止收尾：确保残留目录被彻底清理（含重试），并刷新状态。"""
+    removed: List[str] = []
+    try:
+        _kill_all_procs()
+    except Exception:  # noqa: BLE001
+        pass
+    # 等待被杀进程句柄释放后再清理，避免 Windows 上删不掉刚被 pip 占用的文件
+    time.sleep(0.4)
+    try:
+        if RUNTIME_CREATED_BY_INSTALL and not REHEARSE and RUNTIME_DIR.exists():
+            _rmtree_retry(RUNTIME_DIR)
+        removed = cleanup_residuals(remove_incomplete_runtime=True)
+    finally:
+        clear_confirmed()
+    return {"removed": removed, "reason": reason}
+
+
+def request_cancel(reason: str = "用户终止安装") -> Dict[str, Any]:
+    """终止正在进行的安装，并清理所有未完成产物（幂等，可被页面按钮/关页检测重复调用）。"""
+    global _INSTALL_STARTED, RUNTIME_CREATED_BY_INSTALL, PAGE_CLOSED
     CANCEL.set()
-    _kill_all_procs()
-    if RUNTIME_CREATED_BY_INSTALL and not REHEARSE and RUNTIME_DIR.exists():
-        shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
-    removed = cleanup_residuals(remove_incomplete_runtime=True)
-    clear_confirmed()
+    if reason != "用户终止安装":
+        PAGE_CLOSED = True
+    removed = _finalize_cancel(reason)["removed"]
     _INSTALL_STARTED = False
     set_state(status="cancelled", percent=0.0, step="已终止安装",
               detail="残留文件已清理，可重新点击「确定安装」",
               can_cancel=False, cancelled=True, confirmed=False, error="")
-    log("用户终止安装，已清理残留：" + (", ".join(removed) or "无"))
+    log(reason + "，已清理残留：" + (", ".join(removed) or "无"))
     return {"ok": True, "removed": removed, "status": "cancelled"}
 
 
 def build_plan(py: Optional[Path], deps: Dict[str, Any], gpu: Dict[str, Any],
                mode: str, mirror: str, force: bool) -> Dict[str, Any]:
-    """构建安装计划。默认 CPU 版；只有用户显式选择 gpu 且硬件可用才标 GPU 版。"""
-    effective = "gpu" if (mode == "gpu" and gpu.get("can_gpu", gpu.get("available"))) else "cpu"
+    """构建安装计划。mode=auto 时按检测结果自动选择：支持 GPU 默认 GPU，否则 CPU。"""
+    if mode == "gpu":
+        effective = "gpu" if gpu.get("can_gpu", gpu.get("available")) else "cpu"
+    elif mode == "cpu":
+        effective = "cpu"
+    else:
+        effective = "gpu" if gpu.get("can_gpu") else "cpu"
     need_python = py is None or force
     torch_label = (
-        "GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，可选加速）" if effective == "gpu"
-        else "CPU 版 PyTorch 2.2.2（默认，装完即可运行）"
+        "GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，GPU 首选）" if effective == "gpu"
+        else "CPU 版 PyTorch 2.2.2（无可用 GPU 时默认）"
     )
     return {
         "need_python": need_python,
@@ -415,18 +490,18 @@ def runtime_python() -> Optional[Path]:
 
 
 def detect_gpu() -> Dict[str, Any]:
-    """检测 GPU。**默认策略为 CPU 优先**：recommended 固定 cpu，gpu 仅作可选加速。"""
+    """检测 GPU。默认策略：有可用 NVIDIA GPU 时首选 GPU 版（recommended=gpu），否则 CPU。"""
     info: Dict[str, Any] = {"available": False, "name": "", "vram_gb": 0.0, "driver": "",
                             "cuda": "", "recommended": "cpu", "can_gpu": False, "reason": ""}
     smi = shutil.which("nvidia-smi")
     if not smi:
-        info["reason"] = "未检测到 nvidia-smi，默认安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
+        info["reason"] = "未检测到 nvidia-smi，将安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
         return info
     try:
         r = subprocess.run([smi], capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace")
         text = (r.stdout or "") + (r.stderr or "")
         if r.returncode != 0:
-            info["reason"] = "nvidia-smi 不可用，默认安装 CPU 版"
+            info["reason"] = "nvidia-smi 不可用，将安装 CPU 版"
             return info
         cuda_match = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", text)
         if cuda_match:
@@ -454,10 +529,12 @@ def detect_gpu() -> Dict[str, Any]:
             except ValueError:
                 cuda_ok = True
         info["can_gpu"] = bool(info["available"] and cuda_ok)
-        if info["available"] and not cuda_ok:
-            info["reason"] = "驱动 CUDA 版本低于 12.1，GPU 版不可用（仍可用 CPU 版）"
+        if info["can_gpu"]:
+            # 支持 GPU 时默认设为 GPU 首选；用户仍可在页面手动改选 CPU
+            info["recommended"] = "gpu"
+            info["reason"] = "检测到可用 NVIDIA GPU，默认首选 GPU 版（CUDA 12.1）；也可手动改选 CPU 版"
         elif info["available"]:
-            info["reason"] = "检测到 GPU，但默认仍安装 CPU 版；可在 Web 设置中换装 GPU 版加速"
+            info["reason"] = "驱动 CUDA 版本低于 12.1，GPU 版不可用（将安装 CPU 版）"
         else:
             info["reason"] = "未识别到可用 GPU，将安装 CPU 版"
         return info
@@ -648,24 +725,60 @@ def pick_mirror(prefer: str = "auto", log_result: bool = True) -> str:
     return "pypi"
 
 
+# PyTorch 轮子索引候选（按速度自动选择）：
+# 阿里云 pytorch-wheels 是平铺目录（页面 200KB、一眼定位 2.2.2+cu121 文件名），
+# SJTU 为按包分页的镜像，官方源作兜底。
+TORCH_INDEX = {
+    "cpu": [
+        "https://mirrors.aliyun.com/pytorch-wheels/cpu/",
+        "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu",
+        "https://download.pytorch.org/whl/cpu",
+    ],
+    "gpu": [
+        "https://mirrors.aliyun.com/pytorch-wheels/cu121/",
+        "https://mirror.sjtu.edu.cn/pytorch-wheels/cu121",
+        "https://download.pytorch.org/whl/cu121",
+    ],
+}
+
+
+def _index_has_target(url: str, pkg: str, tag: str, timeout: float = 12.0) -> bool:
+    """校验索引页面确实含有目标 wheel（防止目录 404/空页被误选为最快）。"""
+    try:
+        html, _ = _http_get(url, timeout)
+        text = html.decode("utf-8", "replace")
+        # 文件名可能被 HTML 转义（+ → &#43;）或 URL 编码（%2B）
+        needles = [f"{pkg}-{tag}", f"{pkg}-{tag}".replace("+", "&#43;"), f"{pkg}-{tag}".replace("+", "%2B")]
+        return any(n in text for n in needles)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pick_torch_index(kind: str, log_result: bool = True) -> str:
-    """为 PyTorch 轮子选最快索引（SJTU 镜像 vs 官方源），带 6 小时缓存。"""
+    """为 PyTorch 轮子选最快索引（阿里云 / SJTU / 官方），带 6 小时缓存。"""
     key = "gpu" if kind == "gpu" else "cpu"
     now = time.time()
     cached = _TORCH_INDEX_CACHE.get(key)
     if cached and now - float(cached.get("at", 0)) < AUTO_MIRROR_CACHE_SECONDS:
         return str(cached.get("url"))
+    tag = "2.2.2+cu121" if key == "gpu" else "2.2.2+cpu"
     url = TORCH_INDEX[key][0]
     try:
         rows = []
         for cand in TORCH_INDEX[key]:
+            ok = _index_has_target(cand, "torch", tag)
             speed, got = _probe_index_speed(cand, SPEED_TIMEOUT, SPEED_MAX_BYTES)
-            rows.append({"name": cand, "speed": speed, "bytes": got})
-        rows.sort(key=lambda x: (-x["speed"], x["name"]))
-        if rows and rows[0]["speed"] > 0:
-            url = rows[0]["name"]
+            # 目录页本身不算下载速度（无 whl 链接时 _probe_index_speed 为 0），用可达性 + 速度排序
+            rows.append({"name": cand, "speed": speed, "bytes": got, "ok": ok})
+        rows.sort(key=lambda x: (not x["ok"], -x["speed"], x["name"]))
+        valid = [r for r in rows if r["ok"]]
+        if valid:
+            # 在可达且含目标轮子的源里优先取测速更快的；全为 0 时取第一个有效
+            valid_speed = [r for r in valid if r["speed"] > 0]
+            url = valid_speed[0]["name"] if valid_speed else valid[0]["name"]
         if log_result:
-            log("PyTorch 索引测速：" + " · ".join(f"{r['name']}={r['speed'] / 1024 / 1024:.2f}MB/s" for r in rows)
+            log("PyTorch 索引测速：" + " · ".join(
+                f"{r['name']}={'含目标' if r['ok'] else '缺失'}/{r['speed'] / 1024 / 1024:.2f}MB/s" for r in rows)
                 + " → 选用 " + url)
     except Exception:  # noqa: BLE001
         pass
@@ -766,27 +879,10 @@ def _download_part(url: str, part: Path, start: int, end: int, total: int,
         raise RuntimeError(f"分片 {idx} 不完整：{part.stat().st_size}/{expected}")
 
 
-def download_python(on_progress: Any) -> Path:
-    """在线下载便携 Python。优先多线程分片下载（支持断点续传），失败自动回退单连接。"""
-    key = (sys.platform, platform.machine())
-    asset = PY_ASSETS.get(key)
-    if not asset:
-        raise RuntimeError("暂不支持当前系统/架构：" + str(key) + "（" + platform.platform() + "）")
-    url = PY_BASE_URL + asset
-    BOOT_DIR.mkdir(parents=True, exist_ok=True)
-    target = BOOT_DIR / asset
-    if target.is_file() and target.stat().st_size > 0:
-        log("复用已下载的 Portable Python 包")
-        return target
-    tmp_dir = BOOT_DIR / ("dl-" + str(os.getpid()))
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(parents=True)
-    single_tmp = target.with_suffix(".part")
-    log("下载便携 Python：" + asset)
-
+def _download_python_from(name: str, url: str, target: Path, tmp_dir: Path, on_progress: Any) -> None:
+    """从单个下载源下载便携 Python：优先多线程分片（支持续传），失败回退单连接。"""
+    single_tmp = target.with_name(target.name + ".part")
     total, can_range = _probe_download(url)
-    # 单连接回退时若已有 .part，沿用断点
     use_multi = bool(total and can_range and total >= DL_MIN_CHUNK * 2)
     progress_lock = threading.Lock()
     state = {"done": 0, "t0": time.time(), "last": 0.0}
@@ -800,11 +896,12 @@ def download_python(on_progress: Any) -> Path:
             state["last"] = now
             done = state["done"]
             speed = done / max(0.1, now - state["t0"]) / 1024 / 1024
+            prefix = "[" + name + "] "
             if total:
                 on_progress(done / total * 100.0,
-                            f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
+                            prefix + f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
             else:
-                on_progress(0.0, f"已下载 {done / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
+                on_progress(0.0, prefix + f"已下载 {done / 1024 / 1024:.1f} MB · {speed:.1f} MB/s")
 
     try:
         if use_multi:
@@ -817,7 +914,7 @@ def download_python(on_progress: Any) -> Path:
                 if start > end:
                     break
                 jobs.append((i, tmp_dir / f"part-{i:02d}", start, end))
-            log(f"启用多线程分片下载：{len(jobs)} 线程 · 每片约 {chunk / 1024 / 1024:.1f} MB")
+            log(f"启用多线程分片下载（{name}）：{len(jobs)} 线程 · 每片约 {chunk / 1024 / 1024:.1f} MB")
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
                     futs = []
@@ -825,7 +922,6 @@ def download_python(on_progress: Any) -> Path:
                         futs.append(pool.submit(_download_part, url, part, start, end, total, report, i))
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()
-                # 校验大小并合并
                 got = sum(p.stat().st_size for _, p, _, _ in jobs)
                 if got != total:
                     raise RuntimeError(f"分片合并前大小不一致：{got}/{total}")
@@ -835,41 +931,99 @@ def download_python(on_progress: Any) -> Path:
                             shutil.copyfileobj(fh, out, 1024 * 1024)
                 if target.stat().st_size != total:
                     raise RuntimeError("合并后文件大小不一致")
-                log(f"多线程下载完成：{total / 1024 / 1024:.1f} MB")
+                log(f"多线程下载完成（{name}）：{total / 1024 / 1024:.1f} MB")
+                return
             except InstallCancelled:
                 target.unlink(missing_ok=True)
                 raise
             except Exception as exc:  # noqa: BLE001
                 log("多线程下载失败，回退单连接重试：" + str(exc)[:160])
                 target.unlink(missing_ok=True)
-                # 清理分片并重置进度
                 for p in tmp_dir.glob("part-*"):
                     p.unlink(missing_ok=True)
-                with progress_lock:
-                    state["done"] = 0
-                    state["t0"] = time.time()
-                _download_single(url, single_tmp, lambda detail, speed: on_progress(
-                    (single_tmp.stat().st_size / total * 100.0) if total else 0.0, detail))
-                os.replace(single_tmp, target)
-        else:
-            log("单连接下载（服务器不支持分片或大小未知）")
-            _download_single(url, single_tmp, lambda detail, speed: on_progress(
-                (single_tmp.stat().st_size / total * 100.0) if total else 0.0, detail))
-            os.replace(single_tmp, target)
-
-        if not target.is_file() or target.stat().st_size <= 0:
-            raise RuntimeError("下载结果为空")
-        log("Python 下载完成：" + str(round(target.stat().st_size / 1024 / 1024, 1)) + " MB")
-        return target
+        log(f"单连接下载（{name}）")
+        _download_single(url, single_tmp, lambda detail, speed: on_progress(
+            (single_tmp.stat().st_size / total * 100.0) if total else 0.0, "[" + name + "] " + detail))
+        os.replace(single_tmp, target)
     except Exception:
-        # 清理临时产物，保证零残留（单连接 .part 可保留用于重试断点，但统一清掉更干净）
         try:
             target.unlink(missing_ok=True)
+            single_tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _rank_python_sources(candidates: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """并行探测各下载源（可达性 + 1MB 实测速度），返回按速度降序的候选列表。"""
+    def probe(item: Tuple[str, str]) -> Tuple[float, str, str]:
+        name, url = item
+        speed = 0.0
+        try:
+            total, can_range = _probe_download(url, timeout=8.0)
+            if total <= 0:
+                return 0.0, name, url
+            if can_range:
+                speed, got = _speed_probe(url, 6.0, min(1024 * 1024, total + 1))
+                if got <= 0:
+                    speed = 0.0
+        except Exception:  # noqa: BLE001
+            speed = 0.0
+        return speed, name, url
+
+    rows: List[Tuple[float, str, str]] = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
+            rows = list(pool.map(probe, candidates))
+    except Exception:  # noqa: BLE001
+        rows = [(0.0, n, u) for n, u in candidates]
+    rows.sort(key=lambda r: -r[0])
+    if rows and any(r[0] > 0 for r in rows):
+        log("Python 下载源测速：" + " · ".join(
+            f"{name}={speed / 1024 / 1024:.2f}MB/s" if speed > 0 else f"{name}=不可用"
+            for speed, name, _ in rows))
+    return [(name, url) for _speed, name, url in rows]
+
+
+def download_python(on_progress: Any) -> Path:
+    """在线下载便携 Python。多源测速选最快 + 多线程分片下载，失败自动切换下一源/单连接。"""
+    key = (sys.platform, platform.machine())
+    asset = PY_ASSETS.get(key)
+    if not asset:
+        raise RuntimeError("暂不支持当前系统/架构：" + str(key) + "（" + platform.platform() + "）")
+    BOOT_DIR.mkdir(parents=True, exist_ok=True)
+    target = BOOT_DIR / asset
+    if target.is_file() and target.stat().st_size > 0:
+        log("复用已下载的 Portable Python 包")
+        return target
+    log("下载便携 Python：" + asset)
+    ranked = _rank_python_sources(py_url_candidates(asset))
+    last_err: Optional[Exception] = None
+    for name, url in ranked:
+        _check_cancel()
+        log("使用下载源 " + name + "：" + url)
+        tmp_dir = BOOT_DIR / ("dl-" + str(os.getpid()) + "-" + name)
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _download_python_from(name, url, target, tmp_dir, on_progress)
+            if not target.is_file() or target.stat().st_size <= 0:
+                raise RuntimeError("下载结果为空")
+            log("Python 下载完成（" + name + "）：" + str(round(target.stat().st_size / 1024 / 1024, 1)) + " MB")
+            return target
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            log("下载源 " + name + " 失败，尝试下一个：" + str(exc)[:160])
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    raise RuntimeError("所有下载源均失败：" + (str(last_err)[:200] if last_err else "未知错误"))
 
 
 def extract_python(archive: Path) -> Path:
@@ -1274,7 +1428,7 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
 
 
 def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
-    """安装依赖：自动选最快镜像；默认只装 CPU 版 PyTorch（GPU 版由用户显式选择）。"""
+    """安装依赖：自动选最快镜像；auto=按检测结果默认 GPU（支持时），否则 CPU。"""
     mirror = pick_mirror(mirror)
     index = MIRRORS.get(mirror, MIRRORS["pypi"])
     common = ["-i", index]
@@ -1290,8 +1444,11 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
             args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "--index-url", src]
         pip_install(py, args, 46.0, 74.0, label)
 
-    # CPU 优先：只有用户显式选 gpu 且检测到 GPU 才装 CUDA 版
-    want_gpu = bool(mode == "gpu" and gpu.get("available"))
+    # 默认 auto：支持 GPU 时首选 CUDA 版；显式 cpu 时才装 CPU 版
+    want_gpu = bool(
+        (mode == "gpu" or mode == "auto")
+        and gpu.get("can_gpu", gpu.get("available"))
+    )
     installed_kind = "cpu"
     if want_gpu:
         log("计划安装 GPU 版 PyTorch（CUDA 12.1），检测到：" + str(gpu.get("name")))
@@ -1305,7 +1462,7 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
             _install_torch("cpu")
             installed_kind = "cpu"
     else:
-        log("计划安装 CPU 版 PyTorch（默认；可随时在 Web 设置中换装 GPU 版）")
+        log("计划安装 CPU 版 PyTorch（未检测到可用 GPU 或已手动选 CPU；可随时在 Web 设置中换装 GPU 版）")
         _install_torch("cpu")
     # PyG 扩展（torch-scatter/sparse/cluster）在 PyPI 只有源码包，隔离构建会因缺 torch 失败；
     # 用与「实际装上的 torch 变体」匹配的 PyG 预编译 wheel 索引作为 find-links，让 pip 直接取现成轮子。
@@ -1365,13 +1522,18 @@ def do_install(mode: str = "auto", mirror: str = "auto", force: bool = False,
                models_dir: str = "") -> None:
     """安装主流程。
 
-    **默认 CPU 优先**：mode=auto 时一律装 CPU 版 torch（装完即可直接运行）；
-    只有用户显式选 mode=gpu 且本机具备可用 GPU 时才装 CUDA 版。
+    **默认按配置自动选择**：mode=auto 时，若本机检测到可用 NVIDIA GPU（CUDA ≥ 12.1）
+    则首选 GPU 版（CUDA 12.1）torch；否则回退 CPU 版。用户显式选 cpu 时才强制 CPU。
     """
     try:
         _check_cancel()
         gpu = detect_gpu()
-        effective = "gpu" if (mode == "gpu" and gpu.get("can_gpu", gpu.get("available"))) else "cpu"
+        if mode == "auto":
+            effective = "gpu" if gpu.get("can_gpu") else "cpu"
+        elif mode == "gpu":
+            effective = "gpu" if gpu.get("can_gpu", gpu.get("available")) else "cpu"
+        else:
+            effective = "cpu"
         set_state(status="installing", mode=mode, effective_mode=effective, mirror=mirror,
                   gpu=gpu, error="", done=False, confirmed=True, can_cancel=True, cancelled=False, download=None,
                   models_dir=models_dir or STATE.get("models_dir", ""))
@@ -1558,6 +1720,9 @@ PAGE_HTML = PAGE_FILE.read_text(encoding="utf-8") if PAGE_FILE.is_file() else "<
 
 class Handler(BaseHTTPRequestHandler):
     last_query: Dict[str, str] = {}
+    # 记录当前页面的心跳时间：浏览器关闭时页面发出的心跳停止，安装器据此自动终止安装并清理
+    page_alive: float = 0.0
+    page_seen: bool = False
 
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -1572,6 +1737,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path in ("/", "/api/status"):
+            Handler.page_alive = time.time()
+            Handler.page_seen = True
         if path == "/":
             Handler.last_query = {
                 k: (v[0] if v else "")
@@ -1703,6 +1871,24 @@ def serve(open_browser: bool = True) -> None:
     if sys.platform == "win32" and not REHEARSE and open_browser:
         threading.Thread(target=_wait_and_open, args=(port, "/"), daemon=True).start()
 
+    def _watch_page_closed() -> None:
+        """页面关闭检测：安装进行中若页面心跳停止（标签/窗口被关闭），自动终止并清理。"""
+        while True:
+            time.sleep(1.0)
+            if REHEARSE or not Handler.page_seen or PAGE_CLOSED:
+                continue
+            st = STATE.get("status")
+            if st not in ("installing", "verifying", "extracting"):
+                continue
+            alive = Handler.page_alive
+            if alive > 0 and time.time() - alive > PAGE_ALIVE_TIMEOUT:
+                log("检测到安装页面已关闭（%.0f 秒无心跳），自动终止安装并清理残留" % PAGE_ALIVE_TIMEOUT)
+                CANCEL.set()
+                try:
+                    request_cancel("用户关闭安装页面")
+                except Exception as exc:  # noqa: BLE001
+                    log("关页清理失败：" + str(exc)[:160])
+
     def _watch_done() -> None:
         """安装完成后先让页面看到 done 状态，再关闭安装器释放端口。
 
@@ -1718,6 +1904,7 @@ def serve(open_browser: bool = True) -> None:
                 # 延迟退出会拖慢 start.bat 拉起正式管理界面。
                 os._exit(42)
 
+    threading.Thread(target=_watch_page_closed, daemon=True).start()
     threading.Thread(target=_watch_done, daemon=True).start()
     try:
         server.serve_forever(poll_interval=0.3)
@@ -1775,7 +1962,11 @@ def main() -> int:
     deps = {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES]} if REHEARSE else (
         check_deps(py) if py else {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES]})
     preview = gpu.get("recommended", "cpu")
-    need_torch_fix = bool(deps.get("ok") and preview == "gpu" and gpu.get("available") and not deps.get("cuda"))
+    # 已就绪判定：若默认首选 GPU 且当前只有 CPU 版 torch，则视为还需补装 GPU 版
+    need_torch_fix = bool(
+        deps.get("ok") and preview == "gpu" and gpu.get("can_gpu", gpu.get("available"))
+        and not deps.get("cuda")
+    )
     ready = (not REHEARSE) and bool(py and deps.get("ok") and not need_torch_fix and not args.force)
     plan = build_plan(py, deps, gpu, "auto", "auto", args.force)
     models_dir = ""

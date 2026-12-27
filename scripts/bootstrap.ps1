@@ -34,11 +34,53 @@ try {
 } catch {}
 
 $asset = 'cpython-3.10.15+20241016-x86_64-pc-windows-msvc-install_only.tar.gz'
-$url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$asset"
+# 下载源候选：国内 CDN（npmmirror）优先，官方 GitHub 与代理兜底；运行时实测选最快
+$dlSources = @(
+    @{ name = 'npmmirror'; url = "https://registry.npmmirror.com/-/binary/python-build-standalone/20241016/$asset" },
+    @{ name = 'github'; url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$asset" },
+    @{ name = 'ghproxy'; url = "https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download/20241016/$asset" }
+)
+$url = $dlSources[0].url
 $archive = Join-Path $boot $asset
+$aliveFile = Join-Path $boot 'web-alive.stamp'
+$pageAliveTimeoutSec = 10
+$script:PageClosed = $false
 
 function Write-TextNoBom([string]$path, [string]$text) {
-    [IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+    # 原子写入 + 重试：Web 服务进程可能同时在读 status.json，直接 WriteAllText 会报
+    # 「being used by another process」。先写临时文件再 Move 覆盖，冲突时短暂重试。
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $tmp = $path + '.tmp-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    for ($i = 0; $i -lt 8; $i++) {
+        try {
+            [IO.File]::WriteAllText($tmp, $text, $enc)
+            if (Test-Path -LiteralPath $path) {
+                [IO.File]::Replace($tmp, $path, $null)
+            } else {
+                [IO.File]::Move($tmp, $path)
+            }
+            return
+        } catch {
+            try { if (Test-Path -LiteralPath $tmp) { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue } } catch {}
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+    }
+}
+
+function Test-PageClosed {
+    # 页面每次轮询 /api/status 都会刷新 web-alive.stamp 的修改时间；
+    # 超过阈值没刷新（浏览器标签被关闭/进程被杀）视为用户关闭了安装页面。
+    if ($script:PageClosed) { return $true }
+    try {
+        if (Test-Path -LiteralPath $aliveFile) {
+            $last = [IO.File]::GetLastWriteTimeUtc($aliveFile)
+            if (((Get-Date).ToUniversalTime() - $last).TotalSeconds -gt $pageAliveTimeoutSec) {
+                $script:PageClosed = $true
+                return $true
+            }
+        }
+    } catch {}
+    return $false
 }
 function Add-BootLog([string]$msg) {
     $line = (Get-Date -Format 'HH:mm:ss') + '  ' + $msg
@@ -62,20 +104,34 @@ function Set-BootState([string]$status, [double]$percent, [string]$step, [string
     Write-TextNoBom $statusFile (([PSCustomObject]$script:STATE) | ConvertTo-Json -Depth 8 -Compress)
 }
 
+function Remove-PathRetry([string]$path, [bool]$recurse) {
+    # Windows 上文件可能被刚结束的下载线程/杀毒短暂占用：短暂重试，确保删除成功
+    for ($i = 0; $i -lt 8; $i++) {
+        if (-not (Test-Path -LiteralPath $path)) { return $true }
+        try {
+            if ($recurse) { Remove-Item -Recurse -Force -LiteralPath $path -ErrorAction SilentlyContinue }
+            else { Remove-Item -Force -LiteralPath $path -ErrorAction SilentlyContinue }
+            if (-not (Test-Path -LiteralPath $path)) { return $true }
+        } catch {}
+        Start-Sleep -Milliseconds (120 * ($i + 1))
+    }
+    return (-not (Test-Path -LiteralPath $path))
+}
+
 function Clear-InstallResiduals {
     $removed = @()
     foreach ($pat in @('*.part', '*.part.*', '*.tar.gz')) {
         foreach ($p in @(Get-ChildItem -LiteralPath $boot -Filter $pat -File -ErrorAction SilentlyContinue)) {
-            try { Remove-Item -Force -LiteralPath $p.FullName -ErrorAction SilentlyContinue; $removed += $p.Name } catch {}
+            if (Remove-PathRetry $p.FullName $false) { $removed += $p.Name }
         }
     }
     foreach ($d in @(Get-ChildItem -LiteralPath $boot -Filter 'dl-*' -Directory -ErrorAction SilentlyContinue)) {
-        try { Remove-Item -Recurse -Force -LiteralPath $d.FullName -ErrorAction SilentlyContinue; $removed += $d.Name } catch {}
+        if (Remove-PathRetry $d.FullName $true) { $removed += $d.Name }
     }
     $extract = Join-Path $boot 'extract'
-    if (Test-Path $extract) { try { Remove-Item -Recurse -Force -LiteralPath $extract -ErrorAction SilentlyContinue; $removed += 'extract/' } catch {} }
+    if ((Test-Path $extract) -and (Remove-PathRetry $extract $true)) { $removed += 'extract/' }
     if ((Test-Path $rt) -and -not (Test-Path (Join-Path $rt 'python.exe'))) {
-        try { Remove-Item -Recurse -Force -LiteralPath $rt -ErrorAction SilentlyContinue; $removed += 'runtime/' } catch {}
+        if (Remove-PathRetry $rt $true) { $removed += 'runtime/' }
     }
     return $removed
 }
@@ -157,8 +213,25 @@ public class RSMultiDownloader
             finally { IsDone = true; }
         });
         th.IsBackground = true;
+        runThread = th;
         th.Start();
     }
+
+    public void CancelNow()
+    {
+        // 终止下载并等待各分片线程退出（最多 ~6 秒），确保文件句柄已释放、上层可立即删除残留
+        Cancel = true;
+        try {
+            if (workerThreads != null) {
+                for (int i = 0; i < workerThreads.Length; i++)
+                    if (workerThreads[i] != null) workerThreads[i].Join(1200);
+            }
+        } catch { }
+        try { if (runThread != null) runThread.Join(3000); } catch { }
+        try { IsDone = true; } catch { }
+    }
+    private Thread runThread;
+    private Thread[] workerThreads;
 
     void Run(string url, string dir, string finalPath, int threads)
     {
@@ -195,8 +268,11 @@ public class RSMultiDownloader
                 });
                 th.IsBackground = true;
                 th.Start();
-                ths.Add(th);            }
+                ths.Add(th);
+            }
+            workerThreads = ths.ToArray();
             foreach (var th in ths) th.Join();
+            workerThreads = null;
             if (firstErr != null) throw firstErr;
             if (Cancel) throw new OperationCanceledException();
             using (var fs = new FileStream(finalPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -307,6 +383,54 @@ public class RSMultiDownloader
 
     private long doneField;
     public long DoneBytes { get { return Interlocked.Read(ref doneField); } }
+
+    // 并行探测各下载源：每个源在独立线程读最多 512KB，返回按实测速度降序的索引数组（不可用速度 0）
+    public static int[] RankSources(string[] urls, int sampleBytes)
+    {
+        int n = urls.Length;
+        double[] speeds = new double[n];
+        Thread[] ths = new Thread[n];
+        for (int i = 0; i < n; i++)
+        {
+            int idx = i;
+            ths[i] = new Thread(delegate() {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(urls[idx]);
+                    req.Timeout = 8000; req.ReadWriteTimeout = 8000;
+                    req.UserAgent = "RetroSyn-Node-Bootstrap";
+                    req.AddRange(0, sampleBytes - 1);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var s = resp.GetResponseStream())
+                    {
+                        byte[] buf = new byte[65536];
+                        long got = 0;
+                        int r;
+                        while (got < sampleBytes && (r = s.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            got += r;
+                            if (sw.Elapsed.TotalSeconds > 8.0) break;
+                        }
+                        sw.Stop();
+                        if (got > 0)
+                        {
+                            double sec = Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                            speeds[idx] = got / sec / (1024.0 * 1024.0);
+                        }
+                    }
+                }
+                catch { speeds[idx] = 0; }
+            });
+            ths[i].IsBackground = true;
+            ths[i].Start();
+        }
+        for (int i = 0; i < n; i++) ths[i].Join(12000);
+        int[] order = new int[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        Array.Sort(order, delegate(int a, int b) { return speeds[b].CompareTo(speeds[a]); });
+        return order;
+    }
 }
 '@
 try {
@@ -338,17 +462,23 @@ try {
     }
 } catch {}
 
-# 默认策略：CPU 优先。GPU 版仅作为可选加速，用户可在安装完成后按需在 Web 设置中安装或卸载。
+# 默认策略：按本机配置自动选择 —— 支持 GPU 时把 GPU 设为首选；无可用 GPU 时回退 CPU。
 $canGpu = [bool]($available -and (-not $cuda -or [version]$cuda -ge [version]'12.1'))
-$recommended = 'cpu'
-$torchLabel = 'CPU 版 PyTorch 2.2.2（默认，装完即可运行）'
-$estMb = 295
-$gpuReason = if ($available -and $canGpu) { '检测到 GPU，但默认仍安装 CPU 版；可在 Web 设置中换装 GPU 版加速' } elseif ($available) { '驱动 CUDA 版本低于 12.1，GPU 版不可用（仍可用 CPU 版）' } else { '未识别到可用 GPU，将安装 CPU 版' }
+$recommended = if ($canGpu) { 'gpu' } else { 'cpu' }
+if ($canGpu) {
+    $torchLabel = 'GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，GPU 首选）'
+    $estMb = 2382
+    $gpuReason = '检测到可用 GPU，默认首选 GPU 版（CUDA 12.1）；也可手动改选 CPU 版'
+} else {
+    $torchLabel = 'CPU 版 PyTorch 2.2.2（无可用 GPU 时默认）'
+    $estMb = 295
+    $gpuReason = if ($available) { '驱动 CUDA 版本低于 12.1，GPU 版不可用（将安装 CPU 版）' } else { '未识别到可用 GPU，将安装 CPU 版' }
+}
 
 $script:STATE = [ordered]@{
     status = 'confirm'; percent = 0; step = '等待确认安装'
     detail = '检查完成，点击「确定安装」后才会开始下载与安装'
-    mode = 'auto'; mirror = 'auto'; confirmed = $false; can_cancel = $false; cancelled = $false
+    mode = $recommended; mirror = 'auto'; confirmed = $false; can_cancel = $false; cancelled = $false
     rehearse = $false; models_dir = ''; done = $false
     gpu = [ordered]@{ available = $available; name = $gpuName; vram_gb = $vram; driver = $driver; cuda = $cuda; recommended = $recommended; can_gpu = $canGpu; reason = $gpuReason }
     plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $torchLabel; packages = 39; estimated_mb = $estMb; mirror = 'auto'; effective_mode = $recommended; gpu_optional = $true }
@@ -373,89 +503,139 @@ Write-Host ('[RetroSyn] 安装确认页地址：' + $pageUrl)
 Start-Sleep -Milliseconds 300
 try { Start-Process $pageUrl } catch { Write-Host ('[RetroSyn] 若浏览器未自动打开，请手动访问：' + $pageUrl) }
 
+function Get-DownloadSourceOrder {
+    # 用 .NET 后台线程并行测速（不依赖 ThreadJob 模块），返回按速度降序的源列表
+    try {
+        if ('RSMultiDownloader' -as [type]) {
+            $urls = [string[]]@($dlSources | ForEach-Object { $_.url })
+            $order = [RSMultiDownloader]::RankSources($urls, 524288)
+            $ranked = @()
+            foreach ($i in $order) {
+                $s = $dlSources[$i]
+                $ranked += @{ name = $s.name; url = $s.url; speed = 0.0 }
+            }
+            # 实测速度记录：与 order 对应，仅用于日志
+            $ranked = @($ranked)
+            $desc = ($order | ForEach-Object { $dlSources[$_].name }) -join ' > '
+            Add-BootLog ('Python 下载源测速结果（快→慢）：' + $desc)
+            return $ranked
+        }
+    } catch {
+        Add-BootLog ('下载源测速失败，使用默认顺序：' + $_.Exception.Message)
+    }
+    return @($dlSources | ForEach-Object { @{ name = $_.name; url = $_.url } })
+}
+
 function Invoke-DownloadArchive {
-    # 下载便携 Python 到 $archive；支持多线程分片与断点续传，失败回退单连接
+    # 下载便携 Python 到 $archive；多源测速选最快 + 多线程分片 + 断点续传，失败自动切换下一源
     if ((Test-Path $archive) -and ((Get-Item $archive).Length -gt 0)) {
         Add-BootLog '复用已下载的 Python 压缩包'
         return
     }
-    $dlDir = Join-Path $boot ('dl-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-    if ('RSMultiDownloader' -as [type]) {
-        $dl = New-Object RSMultiDownloader
-        $dl.Start($url, $dlDir, $archive, 6)
-        $t0 = Get-Date
-        $lastReport = [DateTime]::MinValue
-        $loggedThreads = $false
-        while (-not $dl.IsDone) {
-            if ((Test-Path $cancelFlag) -or (Test-Path $cleanupFlag)) {
-                $dl.Cancel = $true
-                while (-not $dl.IsDone) { Start-Sleep -Milliseconds 100 }
-                throw '用户已终止安装'
-            }
-            if (-not $loggedThreads -and $dl.ThreadsUsed -gt 0) {
-                $loggedThreads = $true
-                Add-BootLog ('Python 下载方式：' + $(if ($dl.ThreadsUsed -gt 1) { '多线程分片 ' + $dl.ThreadsUsed + ' 线程' } else { '单连接' }))
-            }
-            $now = Get-Date
-            if (($now - $lastReport).TotalMilliseconds -ge 350) {
-                $lastReport = $now
-                $done = $dl.DoneBytes
-                $total = $dl.Total
-                $sec = [Math]::Max(0.1, ($now - $t0).TotalSeconds)
-                $speed = $done / $sec / 1MB
-                if ($total -gt 0) {
-                    $pct = 2 + 30.0 * $done / $total
-                    $detail = ('{0:N1} / {1:N1} MB · {2:N1} MB/s' -f ($done / 1MB), ($total / 1MB), $speed)
-                } else {
-                    $pct = [Math]::Min(32.0, 2 + $done / (35MB) * 30.0)
-                    $detail = ('{0:N1} MB · {1:N1} MB/s' -f ($done / 1MB), $speed)
-                }
-                Set-BootState 'installing' ([Math]::Round($pct, 1)) '下载便携 Python' $detail
-            }
-            Start-Sleep -Milliseconds 200
-        }
-        if ($dl.Error) { throw $dl.Error }
-        try { Remove-Item -Recurse -Force -LiteralPath $dlDir -ErrorAction SilentlyContinue } catch {}
-        if (-not (Test-Path $archive)) { throw '下载结果缺失' }
-        return
-    }
-    # 回退：PowerShell 单连接下载
-    $req = [System.Net.HttpWebRequest]::Create($url)
-    $req.Timeout = 40000
-    $req.ReadWriteTimeout = 40000
-    $req.UserAgent = 'RetroSyn-Node-Bootstrap'
-    $resp = $req.GetResponse()
-    try {
-        $total = [int64]$resp.ContentLength
-        $stream = $resp.GetResponseStream()
-        $tmp = $archive + '.part'
-        $fs = [IO.File]::Create($tmp)
-        $buf = New-Object byte[] (262144)
-        $done = 0L
-        $t0 = [DateTime]::UtcNow
-        $lastReport = [DateTime]::MinValue
+    $ordered = @(Get-DownloadSourceOrder)
+    $lastErr = ''
+    foreach ($src in $ordered) {
+        if ((Test-Path $cancelFlag) -or (Test-Path $cleanupFlag) -or (Test-PageClosed)) { throw '用户已终止安装' }
+        $url = $src.url
+        Add-BootLog ('尝试下载源 ' + $src.name + '：' + $url)
+        $dlDir = Join-Path $boot ('dl-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
-            while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
-                if ((Test-Path $cancelFlag) -or (Test-Path $cleanupFlag)) { throw '用户已终止安装' }
-                $fs.Write($buf, 0, $n)
-                $done += $n
-                if (((Get-Date) - $lastReport).TotalMilliseconds -ge 350) {
-                    $lastReport = Get-Date
-                    $pct = if ($total -gt 0) { 2 + 30.0 * $done / $total } else { [Math]::Min(32.0, 2 + $done / (35MB) * 30.0) }
-                    $sec = [Math]::Max(0.1, ((Get-Date) - $t0).TotalSeconds)
-                    $speed = $done / $sec / 1MB
-                    $sizeTxt = if ($total -gt 0) { ('{0:N1} / {1:N1} MB' -f ($done / 1MB), ($total / 1MB)) } else { ('{0:N1} MB' -f ($done / 1MB)) }
-                    Set-BootState 'installing' ([Math]::Round($pct, 1)) '下载便携 Python' ($sizeTxt + ' · ' + ('{0:N1}' -f $speed) + ' MB/s')
+            if ('RSMultiDownloader' -as [type]) {
+                $dl = New-Object RSMultiDownloader
+                $dl.Start($url, $dlDir, $archive, 6)
+                $t0 = Get-Date
+                $lastReport = [DateTime]::MinValue
+                $loggedThreads = $false
+                $stallSince = Get-Date
+                $lastDone = -1L
+                while (-not $dl.IsDone) {
+                    if ((Test-Path $cancelFlag) -or (Test-Path $cleanupFlag) -or (Test-PageClosed)) {
+                        # CancelNow 会等待分片线程退出并释放句柄，随后上层才能可靠删除残留
+                        $dl.CancelNow()
+                        throw '用户已终止安装'
+                    }
+                    if (-not $loggedThreads -and $dl.ThreadsUsed -gt 0) {
+                        $loggedThreads = $true
+                        Add-BootLog ('Python 下载方式：' + $(if ($dl.ThreadsUsed -gt 1) { '多线程分片 ' + $dl.ThreadsUsed + ' 线程' } else { '单连接' }) + '（' + $src.name + '）')
+                    }
+                    $now = Get-Date
+                    $curDone = $dl.DoneBytes
+                    if ($curDone -gt $lastDone) { $lastDone = $curDone; $stallSince = $now }
+                    if (($now - $stallSince).TotalSeconds -gt 25) { throw ('下载停滞超过 25 秒（' + $src.name + '）') }
+                    if (($now - $lastReport).TotalMilliseconds -ge 350) {
+                        $lastReport = $now
+                        $done = $dl.DoneBytes
+                        $total = $dl.Total
+                        $sec = [Math]::Max(0.1, ($now - $t0).TotalSeconds)
+                        $speed = $done / $sec / 1MB
+                        if ($total -gt 0) {
+                            $pct = 2 + 30.0 * $done / $total
+                            $detail = ('[{0}] {1:N1} / {2:N1} MB · {3:N1} MB/s' -f $src.name, ($done / 1MB), ($total / 1MB), $speed)
+                        } else {
+                            $pct = [Math]::Min(32.0, 2 + $done / (35MB) * 30.0)
+                            $detail = ('[{0}] {1:N1} MB · {2:N1} MB/s' -f $src.name, ($done / 1MB), $speed)
+                        }
+                        Set-BootState 'installing' ([Math]::Round($pct, 1)) '下载便携 Python' $detail
+                    }
+                    Start-Sleep -Milliseconds 200
                 }
+                if ($dl.Error) { throw $dl.Error }
+                try { Remove-Item -Recurse -Force -LiteralPath $dlDir -ErrorAction SilentlyContinue } catch {}
+                if (-not (Test-Path $archive)) { throw '下载结果缺失' }
+                return
             }
-        } finally {
-            $fs.Close(); $stream.Close()
+            # 回退：PowerShell 单连接下载
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Timeout = 40000
+            $req.ReadWriteTimeout = 40000
+            $req.UserAgent = 'RetroSyn-Node-Bootstrap'
+            $resp = $req.GetResponse()
+            try {
+                $total = [int64]$resp.ContentLength
+                $stream = $resp.GetResponseStream()
+                $tmp = $archive + '.part'
+                $fs = [IO.File]::Create($tmp)
+                $buf = New-Object byte[] (262144)
+                $done = 0L
+                $t0 = [DateTime]::UtcNow
+                $lastReport = [DateTime]::MinValue
+                try {
+                    while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                        if ((Test-Path $cancelFlag) -or (Test-Path $cleanupFlag) -or (Test-PageClosed)) { throw '用户已终止安装' }
+                        $fs.Write($buf, 0, $n)
+                        $done += $n
+                        if (((Get-Date) - $lastReport).TotalMilliseconds -ge 350) {
+                            $lastReport = Get-Date
+                            $pct = if ($total -gt 0) { 2 + 30.0 * $done / $total } else { [Math]::Min(32.0, 2 + $done / (35MB) * 30.0) }
+                            $sec = [Math]::Max(0.1, ((Get-Date) - $t0).TotalSeconds)
+                            $speed = $done / $sec / 1MB
+                            $sizeTxt = if ($total -gt 0) { ('{0:N1} / {1:N1} MB' -f ($done / 1MB), ($total / 1MB)) } else { ('{0:N1} MB' -f ($done / 1MB)) }
+                            Set-BootState 'installing' ([Math]::Round($pct, 1)) '下载便携 Python' ('[' + $src.name + '] ' + $sizeTxt + ' · ' + ('{0:N1}' -f $speed) + ' MB/s')
+                        }
+                    }
+                } finally {
+                    $fs.Close(); $stream.Close()
+                }
+                if ($total -gt 0 -and $done -lt $total) { throw '下载不完整，请重试' }
+                Move-Item -Force $tmp $archive
+                return
+            } finally {
+                $resp.Close()
+            }
+        } catch {
+            $msg = $_.Exception.Message
+            if ($msg -like '*用户已终止安装*') {
+                try { Remove-Item -Recurse -Force -LiteralPath $dlDir -ErrorAction SilentlyContinue } catch {}
+                Remove-Item -Force -ErrorAction SilentlyContinue ($archive + '.part')
+                throw
+            }
+            $lastErr = $msg
+            try { Remove-Item -Recurse -Force -LiteralPath $dlDir -ErrorAction SilentlyContinue } catch {}
+            Remove-Item -Force -ErrorAction SilentlyContinue ($archive + '.part'), $archive
+            Add-BootLog ('下载源 ' + $src.name + ' 失败，切换下一个：' + $msg.Substring(0, [Math]::Min(120, $msg.Length)))
         }
-        if ($total -gt 0 -and $done -lt $total) { throw '下载不完整，请重试' }
-        Move-Item -Force $tmp $archive
-    } finally {
-        $resp.Close()
     }
+    throw ('所有下载源均失败：' + $lastErr)
 }
 
 $deadline = (Get-Date).AddHours(2)
@@ -474,15 +654,24 @@ try {
             Start-Sleep -Milliseconds 300
         }
         Remove-Item -Force -ErrorAction SilentlyContinue $startFlag, $cancelFlag, $cleanupFlag
+        # 重新开始安装：重置页面关闭标记与心跳，避免上次关闭页面的状态误伤新一轮安装
+        $script:PageClosed = $false
+        try { [IO.File]::WriteAllText($aliveFile, [string](Get-Date).Ticks, (New-Object System.Text.UTF8Encoding($false))) } catch {}
         $modelsDir = ''
+        $modeSel = 'auto'
         if (Test-Path $confirmFile) {
             try {
                 $cdata = [IO.File]::ReadAllText($confirmFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
                 if ($cdata.models_dir) { $modelsDir = [string]$cdata.models_dir }
+                if ($cdata.mode) { $modeSel = [string]$cdata.mode }
             } catch {}
         }
-        Set-BootState 'installing' 2 '正在下载便携 Python' '准备连接下载源' @{ confirmed = $true; can_cancel = $true; cancelled = $false; error = ''; models_dir = $modelsDir }
-        Add-BootLog '用户已点击「确定安装」，开始在线下载便携 Python 3.10'
+        # 模式决定口径：auto = 按检测结果（支持 GPU 即 GPU 首选）；gpu = 强制 GPU（不可用则回退 CPU）；cpu = 强制 CPU
+        $planMode = if ($modeSel -eq 'cpu') { 'cpu' } elseif ($modeSel -eq 'gpu') { if ($canGpu) { 'gpu' } else { 'cpu' } } else { $recommended }
+        $planTorch = if ($planMode -eq 'gpu') { 'GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，已选 GPU 方案）' } else { 'CPU 版 PyTorch 2.2.2（装完即可运行）' }
+        $planEst = if ($planMode -eq 'gpu') { 2382 } else { 295 }
+        Set-BootState 'installing' 2 '正在下载便携 Python' '准备连接下载源' @{ confirmed = $true; can_cancel = $true; cancelled = $false; error = ''; models_dir = $modelsDir; mode = $modeSel; effective_mode = $planMode; plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $planTorch; packages = 39; estimated_mb = $planEst; mirror = 'auto'; effective_mode = $planMode; gpu_optional = $true } }
+        Add-BootLog ('用户已点击「确定安装」，开始在线下载便携 Python 3.10（模式=' + $modeSel + '，方案=' + $planMode.ToUpper() + '）')
 
         try {
             Invoke-DownloadArchive
@@ -509,10 +698,11 @@ try {
         } catch {
             $msg = $_.Exception.Message
             $removed = Clear-InstallResiduals
-            Remove-Item -Force -ErrorAction SilentlyContinue $cancelFlag, $cleanupFlag, $confirmFile
+            Remove-Item -Force -ErrorAction SilentlyContinue $cancelFlag, $cleanupFlag, $confirmFile, $aliveFile
             if ($msg -like '*用户已终止安装*') {
+                $reason = if ($script:PageClosed) { '用户关闭安装页面' } else { '用户终止安装' }
                 Set-BootState 'cancelled' 0 '已终止安装' '残留文件已清理，可重新点击「确定安装」' @{ status = 'cancelled'; confirmed = $false; cancelled = $true; can_cancel = $false; error = '' }
-                Add-BootLog ('用户终止安装，已清理残留：' + ($removed -join ', '))
+                Add-BootLog ($reason + '，已清理残留：' + $(if ($removed.Count) { $removed -join ', ' } else { '无' }))
             } else {
                 Set-BootState 'error' 0 '安装失败' $msg @{ status = 'error'; confirmed = $false; can_cancel = $false; error = $msg }
                 Add-BootLog ('安装失败：' + $msg + '；残留已清理：' + ($removed -join ', '))
@@ -533,6 +723,11 @@ try {
 
 if ($handoffToBootstrap) {
     $pyExe = Join-Path $rt 'python.exe'
+    # 把用户选择的模式写回 confirmed，让 bootstrap.py 按同一模式继续（auto 时按配置自动选 GPU/CPU）
+    try {
+        $c = [PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); mode = $modeSel; mirror = 'auto'; models_dir = $modelsDir }
+        Write-TextNoBom $confirmFile ($c | ConvertTo-Json -Compress)
+    } catch {}
     Set-BootState 'installing' 37 '安装依赖' '正在启动依赖安装器…' @{ runtime_python = $pyExe }
     Add-BootLog '交接给 bootstrap.py 继续安装 PyTorch 与全部依赖（浏览器页面无需重新打开）'
     try {
