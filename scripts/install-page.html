@@ -225,7 +225,7 @@ function startAdminWait(port){
     const waited = Math.round((Date.now() - adminWaitStart) / 1000);
     $('okbox').textContent = waited < 8
       ? '环境安装完成，正在启动并连接管理界面…'
-      : '环境安装完成，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请确认 start.bat 窗口仍在运行；' +
+      : '环境安装完成，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请查看右下角托盘图标（左键单击打开管理后台），或重新双击 start.bat；' +
         '也可手动访问 http://127.0.0.1:' + lastPort + '/admin 。';
     tryOpenAdmin(lastPort);
   }, 1500);
