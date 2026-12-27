@@ -175,7 +175,7 @@ def _run_host(open_browser: bool = True) -> int:
                 child = subprocess.Popen(cmd, cwd=str(config.ROOT), env=env, stdout=log_fh,
                                          stderr=subprocess.STDOUT)
             _log("后台服务宿主启动（托盘常驻）")
-            if first_launch and open_browser and os.environ.get("RETROSIN_LAUNCHER") == "1":
+            if first_launch and open_browser:
                 # 首次启动按原有习惯打开一次管理后台；后续自动重启不再弹窗
                 first_launch = False
                 threading.Thread(target=_open_admin_once, args=(port, 45.0), daemon=True).start()
