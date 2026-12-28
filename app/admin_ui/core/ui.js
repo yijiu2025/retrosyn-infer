@@ -4,7 +4,7 @@ import { esc, num, fmtInt, fmtNum, fmtPct, fmtMs, fmtBytes, fmtDuration, fmtAgo,
 export const PAGE_TITLES = {
   overview: '概览', usage: '用量统计', models: '模型管理', jobs: '任务中心',
   account: '账号与同步', provider: '算力共享', access: '接入指南', users: 'Key 管理',
-  docs: '接口文档', logs: '运行日志', settings: '设置与运行环境'
+  docs: '接口文档', logs: '运行日志', settings: '系统设置'
 };
 export const MODEL_STATE = {
   ready: { label: '已就绪', cls: 'green', dot: 'green' },
@@ -101,7 +101,7 @@ export function modelCardHtml(m, opts = {}) {
   if (!m.installed) {
     hint = '<div class="model-phase">未找到权重目录：点本页上方「导入模型」直接导入模型 zip（无需命令行），' +
       '或把模型包解压到 <b class="mono">' + esc(m.dirname) +
-      '</b>（放在「运行环境 · 模型权重目录」下），或在应用目录执行 ' +
+      '</b>（放在「系统设置 · 模型权重目录」下），或在应用目录执行 ' +
       '<span class="mono">python scripts/download_model.py --model ' + esc(m.key) + '</span>；' +
       '导入或放好后刷新本页即可加载。</div>';
   }

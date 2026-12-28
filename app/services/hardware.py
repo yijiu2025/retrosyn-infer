@@ -37,6 +37,25 @@ def _cpu_model() -> str:
             for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
                 if line.lower().startswith("model name"):
                     return line.split(":", 1)[1].strip()
+        if os.name == "nt":
+            # 优先读注册表（零子进程、零耗时），拿不到再用 PROCESSOR_IDENTIFIER 兜底；
+            # 不再调用 platform.processor()/platform.win32_ver()：部分 Python 版本上
+            # 会触发 cmd /c ver 或 wmic 子进程（约 100ms；从 pythonw 调用还可能闪黑窗）。
+            try:
+                import winreg
+
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                ) as key:
+                    name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0] or "").strip()
+                if name:
+                    return name
+            except Exception:  # noqa: BLE001
+                pass
+            ident = str(os.environ.get("PROCESSOR_IDENTIFIER") or "").strip()
+            if ident:
+                return ident
         model = platform.processor()
         if model and model.strip():
             return model.strip()
@@ -83,7 +102,7 @@ def device_info(force_gpu: bool = False) -> Dict[str, Any]:
                 return cached_device
     with _static_lock:
         cached = _static_cache["data"]
-        if cached and now - _static_cache["at"] < 60.0:
+        if cached and now - _static_cache["at"] < 600.0:
             static = cached
         else:
             static = {"cpu_model": _cpu_model(), "cpu_count": runtime_info.cpu_count(), "platform": runtime_info.platform_info()}

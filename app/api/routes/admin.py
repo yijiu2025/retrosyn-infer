@@ -34,6 +34,7 @@ from app.services import (
     runtime_config,
     runtime_info,
     store,
+    torch_probe,
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"], dependencies=[Depends(admin_guard)])
@@ -565,7 +566,8 @@ def put_settings(body: Dict[str, Any]) -> dict:
 @router.get("/settings/boot")
 def get_boot_settings() -> dict:
     """单文件夹便携版启动配置：所有用户设置都可在 Web 修改，无需编辑 .env。"""
-    ep = endpoint_discovery.fetch()
+    # 非阻塞读取：云端地址过期时由后台线程刷新，不让外网慢/断网拖住设置页
+    ep = endpoint_discovery.snapshot()
     return {
         "ok": True,
         "values": boot_config.public_values(),
@@ -1032,7 +1034,7 @@ def update_check(force: bool = False) -> dict:
     """
     from app.services import self_update
 
-    res = endpoint_discovery.fetch(force=force)
+    res = endpoint_discovery.fetch(force=True) if force else endpoint_discovery.snapshot()
     rel = res.get("release") or {}
     latest = str(rel.get("version") or "").strip()
     current = str(config.VERSION)
@@ -1076,30 +1078,19 @@ def environment() -> dict:
     # 之后在设置页离线导入 GPU 包 / 切换变体时 pip 卸载旧 torch 容易因文件被占用而失败
     # 或留下无法删除的残留；同时 import torch 本身要 5 秒以上，会拖慢设置页加载。
     # 这里只用 importlib.metadata 读版本号（约 0.4 秒），CUDA 可用性由子进程探测后缓存。
-    torch_info: Dict[str, Any] = {"installed": False, "variant": "none", "version": "", "cuda": False}
-    try:
-        import importlib.metadata
-        import importlib.util
-
-        if importlib.util.find_spec("torch") is not None:
-            version = ""
-            try:
-                version = str(importlib.metadata.version("torch") or "")
-            except importlib.metadata.PackageNotFoundError:
-                version = ""
-            # 注意：这里是 Python，不是 JS——必须用 str.lower()；以前误写成
-            # version.toLowerCase() 抛 AttributeError 被外层 except 吞掉，
-            # 导致已装 GPU 版 torch 时环境页永远显示「PyTorch 未安装」。
-            variant = "gpu" if "+cu" in version.lower() else "cpu"
-            cuda = _torch_cuda_cached(version) if variant == "gpu" else False
-            torch_info = {
-                "installed": True,
-                "variant": variant,
-                "version": version or "?",
-                "cuda": cuda,
-            }
-    except Exception:  # noqa: BLE001
-        pass
+    mod = torch_probe.torch_module_info()
+    cuda = False
+    cuda_probing = False
+    if mod["installed"] and mod["variant"] == "gpu":
+        # 永不阻塞：有缓存直接返回；否则后台子进程探测（torch import + CUDA 初始化约 2.1 秒）
+        cuda, cuda_probing = torch_probe.cuda_available(mod["version"])
+    torch_info: Dict[str, Any] = {
+        "installed": bool(mod["installed"]),
+        "variant": mod["variant"],
+        "version": mod["version"] or "",
+        "cuda": bool(cuda),
+        "cuda_probing": bool(cuda_probing),
+    }
     # 运行环境完整性（缺失模块 / 是否只装了网关最小依赖），供设置页提示「补装运行环境」
     missing: List[str] = []
     gateway_ok = False
@@ -1193,63 +1184,15 @@ def _read_repair_status() -> Dict[str, Any]:
     return {}
 
 
-_TORCH_CUDA_CACHE: Dict[str, Any] = {"version": "", "cuda": False, "at": 0.0}
-_TORCH_CUDA_LOCK = threading.Lock()
-
-
 def _torch_cuda_cached(torch_version: str = "", max_age: float = 300.0) -> bool:
-    """子进程探测 torch.cuda.is_available()，结果按 torch 版本缓存。
-
-    网关进程不 import torch（避免 DLL 被长期占用导致无法离线换装 GPU 包）；
-    探测失败时返回 False，不阻断环境页展示。
-    """
-    now = time.time()
-    with _TORCH_CUDA_LOCK:
-        if (_TORCH_CUDA_CACHE["version"] == torch_version
-                and now - float(_TORCH_CUDA_CACHE["at"]) < max_age):
-            return bool(_TORCH_CUDA_CACHE["cuda"])
-    cuda = False
-    try:
-        script = config.ROOT / "scripts" / "bootstrap.py"
-        if script.is_file():
-            import subprocess
-
-            code = (
-                "import json\n"
-                "try:\n"
-                "    import torch\n"
-                "    print(json.dumps({'cuda': bool(torch.cuda.is_available())}))\n"
-                "except Exception:\n"
-                "    print(json.dumps({'cuda': False}))\n"
-            )
-            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                               timeout=60, encoding="utf-8", errors="replace", cwd=str(config.ROOT),
-                               **proc.no_window_kwargs())
-            if r.returncode == 0 and (r.stdout or "").strip():
-                cuda = bool(json.loads(r.stdout.strip().splitlines()[-1]).get("cuda"))
-    except Exception:  # noqa: BLE001
-        cuda = False
-    with _TORCH_CUDA_LOCK:
-        _TORCH_CUDA_CACHE.update(version=torch_version, cuda=cuda, at=time.time())
-    return cuda
+    """兼容旧调用：返回已缓存的 CUDA 可用性（不再同步阻塞等待子进程，探测逻辑见 torch_probe）。"""
+    cuda, _ = torch_probe.cuda_available(torch_version, max_age=max_age)
+    return bool(cuda)
 
 
 def _nvidia_cuda_version() -> str:
-    """读取驱动支持的 CUDA 版本（nvidia-smi 首行 "CUDA Version: x.y"）；探测失败返回空。"""
-    import re
-    import shutil
-    import subprocess
-
-    exe = shutil.which("nvidia-smi")
-    if not exe:
-        return ""
-    try:
-        r = subprocess.run([exe], capture_output=True, text=True, timeout=5,
-                           encoding="utf-8", errors="replace", **proc.no_window_kwargs())
-        m = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", (r.stdout or "") + (r.stderr or ""))
-        return m.group(1) if m else ""
-    except Exception:  # noqa: BLE001
-        return ""
+    """读取驱动支持的 CUDA 版本（nvidia-smi 首行 "CUDA Version: x.y"；5 分钟缓存）。"""
+    return torch_probe.nvidia_cuda_version()
 
 
 def _can_install_gpu(gpu: Optional[Dict[str, Any]] = None) -> bool:
@@ -1316,6 +1259,7 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
                                  result="ok" if p.returncode == 0 else "failed",
                                  error="" if p.returncode == 0 else (p.stderr or p.stdout or "")[-300:])
             hardware.invalidate_cache()
+            torch_probe.invalidate()
         except Exception as exc:  # noqa: BLE001
             _TORCH_SWITCH.update(running=False, done_at=time.time(), result="failed",
                                  error=str(exc)[:300])
@@ -1393,6 +1337,7 @@ def start_env_install(body: Optional[Dict[str, Any]] = None) -> dict:
                                timeout=3600, encoding="utf-8", errors="replace", **proc.no_window_kwargs())
             ok = p.returncode == 0
             hardware.invalidate_cache()
+            torch_probe.invalidate()
             _ENV_INSTALL.update(running=False, done_at=time.time(),
                                 result="ok" if ok else "failed",
                                 error="" if ok else ((p.stderr or p.stdout or "")[-300:] or "补装失败"))
@@ -1477,6 +1422,7 @@ def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
                                timeout=3600, encoding="utf-8", errors="replace", **proc.no_window_kwargs())
             ok = p.returncode == 0
             hardware.invalidate_cache()
+            torch_probe.invalidate()
             prog = _read_gpu_pkg_status()
             pstatus = str(prog.get("status") or "")
             if ok:

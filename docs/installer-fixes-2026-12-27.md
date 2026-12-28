@@ -815,3 +815,91 @@ Windows 下 `start.bat` 用 `pythonw.exe -m app.launcher --tray-host` 启动宿�
 4. 文案精简：去掉冗长重复说明，保留关键提示；模型权重与运行环境明确分开，运行环境卡片底部提供一键跳转。
 
 **变更文件**：`app/services/proc.py`（新建）· `app/services/runtime_info.py` · `app/services/hardware.py` · `app/api/routes/admin.py` · `app/tray.py` · `app/services/folder_picker.py` · `app/services/cli_search.py` · `app/launcher.py` · `scripts/bootstrap.py` · `app/admin_ui/pages/settings.js` · `app/admin_ui/core/state.js` · `app/admin_ui/core/ui.js` · `app/admin_ui/index.html` · `README.md` · 本文件 §12。
+
+---
+
+## 13. 设置页加载慢的根因与修复 · 改名「系统设置」· UI 打磨（2026-12-28）
+
+**用户反馈**：「设置与运行环境这个菜单加载实际为什么这么长，半天刷新不出来，这个名字也有点长，里面的布局包括每一行文字，每一个按钮都要精心打磨 ui。」
+
+### 13.1 慢加载到底是什么慢（实测拆解）
+
+分「网络层」与「页面层」两类，叠在一起最坏能到 15~20s，而前端 `core/api.js` 默认 `timeoutMs=12000`，一旦超过就整页报「请求超时」或空白：
+
+| 环节 | 实测耗时（修复前） | 说明 |
+| --- | --- | --- |
+| 前端 `settings.js load()` | 整页等**最慢**接口 | 原实现 `Promise.all([...7 个接口])` 全部返回后才 `renderIfChanged` 首帧 → 页面上什么都不显示直到最慢的接口回来 |
+| `GET /admin/api/environment`（冷启动） | **2.33 ~ 2.47 s** | 同步 `subprocess.run([sys.executable, "-c", "import torch; torch.cuda.is_available()"])` 实测 **~2.1 s**，阻塞请求线程，且只有 300s 内存缓存；`_nvidia_cuda_version()` 每次调用都跑 `nvidia-smi` **~126 ms**；`gpu_info()` 又单独跑一次 `nvidia-smi` **~130 ms**；`runtime_info` / `hardware` 里的 `platform.system()` → `ver` **~83 ms**、`platform.node()` → `win32_ver()` → `_syscmd_ver` **~100 ms**（且未走 `no_window_kwargs()`，`pythonw` 下还会闪黑窗） |
+| `GET /admin/api/settings/boot` | 离线最坏 **18 s**（不在 12s 超时内） | `endpoint_discovery.fetch()`：`with _lock:` 包住 3 个 URL **串行** `urlopen(timeout=6.0)`；期间还和启动线程 `_bootstrap` / `cloud_sync._endpoint_loop` **争同一把锁**，谁先拿到谁阻塞其它 |
+| `GET /admin/api/feedback` | ~85 ms | 含设备码等 |
+| `GET /admin/api/environment/install`、`/environment/gpu-package`、`/models/import/status`、`/models/download/status` | 9.5 ~ 10.7 ms | 本身很快，只被 `Promise.all` 拖住 |
+
+→ 页面「半天刷新不出来」的**主因**：前端整页等最慢接口（`/environment` 冷 2.3s + `/settings/boot` 可能 6~18s）叠加 12s 超时；而 `/environment` 的 2.3s 里有 ~2.1s 是同步 import torch 探测 CUDA、~250ms 是重复 `nvidia-smi` 与平台信息子进程；`/settings/boot` 的云端地址发现既慢又会持锁阻塞其它请求。
+
+### 13.2 后端修复：异步探测 + 异地缓存 + 永不阻塞
+
+1. **`app/services/torch_probe.py`（新建）** —— CUDA 探测彻底异步化、可持久化：
+   - `cuda_available(torch_version) -> (cuda, probing)`：**永不阻塞**。有新鲜缓存（内存 300s / 落盘 SQLite `kv` `cache:torch_cuda` 24h）直接返回 `(值, False)`；过期或无缓存时**立即返回旧值/`False` + `probing=True`**，后台线程用 `proc.no_window_kwargs()` 起子进程探测并写回内存 + `kv`；
+   - `nvidia_cuda_version()`：`nvidia-smi` 正则取 `CUDA Version:`，内存 300s + 落盘 `cache:nvidia_cuda` 6h 缓存；
+   - `torch_module_info()`：只做 `importlib.util.find_spec` + `importlib.metadata.version`，**不 import torch**；
+   - `warm()`：`app/main.py::_bootstrap()` 末尾预热（仅 GPU 变体才起探测线程），首次打开设置页大概率已命中缓存；
+   - `invalidate()`：换装 / 修复 / 导入 GPU 包完成后清内存与落盘缓存，下次重新探测；`admin.py` 三个 `_run()` 里在 `hardware.invalidate_cache()` 后调用。
+2. **`app/api/routes/admin.py`**：
+   - `environment()` 改用 `torch_probe.torch_module_info()` + `torch_probe.cuda_available()`，返回 `torch = {installed, variant, version, cuda, cuda_probing}`（前端对 `cuda_probing=True` 显示「正在探测 CUDA…」，后台探测完成后下一次轮询/刷新即变为确定值）；
+   - 删除原 `_TORCH_CUDA_CACHE` / `_TORCH_CUDA_LOCK` 同步实现，只保留 `_torch_cuda_cached()` 兼容包装（转调 `torch_probe.cuda_available`）与 `_nvidia_cuda_version()`（转调 `torch_probe`）。
+3. **`app/services/endpoint_discovery.py`（重写为 stale-while-revalidate 快照读）**：
+   - 拆锁：`_lock` 只护状态读写、`_net_lock` 只护网络抓取 → 任何读路径都不会等网络；
+   - 新增 `snapshot()`：**永不阻塞**，缓存新鲜直接返回；过期/无缓存则返回现有/本地缓存结果并**起后台线程刷新**（`_async_running` + `_net_lock.locked()` 防重复刷新）；
+   - `HTTP_TIMEOUT_S = 3.5`（原 6.0）；3 个 URL 串行但最坏 10.5s 只发生在后台线程；全失败仍写 `_last_fetch_at` 做 5 分钟退避，避免离线时反复打网；
+   - `fetch(force=True)` 仍同步（「立即刷新」按需强制刷新）；`admin.py` 的 `get_boot_settings()` 改用 `snapshot()`，`update_check` 非 force 时用 `snapshot()`。
+4. **`app/services/runtime_info.py`（重写）与 `app/services/hardware.py`**：去掉标准库 `platform` 触发的隐藏子进程：
+   - `_os_label()` 用 `sys.getwindowsversion()` 推算 `Windows 11`（build≥22000）/`Windows 10`；非 nt 回退 `platform.system()+release`；
+   - `platform_info()` 缓存 600s；`hostname()` 用 `COMPUTERNAME` / `socket.gethostname()` + 缓存（不再走 `platform.node()`）；
+   - `gpu_info()` 解析 `nvidia-smi` 后顺带写 `data["cuda"] = torch_probe.nvidia_cuda_version()`，`_can_install_gpu` 不再单独跑一次 `nvidia-smi`；
+   - `hardware._cpu_model()` 在 Windows 上优先读注册表 `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString` → `PROCESSOR_IDENTIFIER` → `platform.processor()`；`_static_cache` 60s → 600s。
+
+### 13.3 前端：渐进式渲染（先出骨架，再分区落位）
+
+`app/admin_ui/pages/settings.js` 整体重写（~800 行）：
+
+- 进入页面**立即**绘制外壳（标签 + 上次缓存/骨架 `.st-skel`），7 个接口各自 `.then` 局部 `Object.assign(cur, patch)` 并 `commit`（`state.renderIfChanged` 做结构去重），不用等全部返回；`Promise.allSettled` 收尾清 `_loading`；
+- 用 `loadBatch` 计数 + `state.page === 'settings'` 守卫，切走页面或重进时旧请求返回不会再覆盖新数据；
+- 骨架清除：正文重绘后 `releaseSkeleton()` 统一清 `#mdRows/#mdDlStatus/#gpuPkgPanelWrap/#gpuPkgStatus/#envInstalling` 的 `dataset.sig`，再按需 `paintMdDlUi(true)` / `paintGpuPkgUi(false)` / 恢复轮询；
+- 用户正在输入时（`activeElement` 是 input/textarea/select）不重绘正文，避免打断输入；标签切换强制重绘。
+
+### 13.4 菜单改名与 UI 精修（每一行文字、每一个按钮）
+
+1. **改名**：导航与页面标题「设置与运行环境」→ **「系统设置」**（`index.html` 侧栏、`core/ui.js` `PAGE_TITLES.settings`、`pages/models.js` 与 `core/ui.js` 内引用文案、`README.md` 全文）；`state.settingsTab` 默认 `'env'` 不变；静态资源 `?v=0.3.8` → **`?v=0.3.9`**（`index.html` 的 `admin.css`、`core/app.js`）强制浏览器换缓存。
+2. **标签与信息架构**：页内 4 标签 **运行环境 / 模型权重 / 应用设置 / 账号与反馈**（下划线式 `.st-tabs/.st-tab.active`），每页头部不再堆长段落。
+3. **运行环境标签**：
+   - 顶部 `.st-hero`：状态 pill（已就绪 / 待补装 / 处理中）+ 主操作按钮（`校验并修复环境` 或 `补装缺失组件` / `补装运行环境`）；
+   - 三张 `.st-tile` 平铺（Python / PyTorch / 显卡）：主值 + 副说明（CUDA 探测中显示「正在探测 CUDA…」）；不再一长串 key-value；
+   - 换装按钮文案精简：`改回 CPU 版` / `安装 GPU 版（约 2.3GB）`（`toast` 与确认框同步改写）；`导入离线 GPU 包…`（展开后变 `收起`）；进度条集中在 `.st-progress`；
+   - 「模型权重」快捷入口做成 `.st-link-row` 一行 + `管理模型权重 →` 按钮；本机路径用 `.st-kv`（96px 标签列）并对 `ALIAS` 文案做了中文映射（模型目录 + 子进程访问状态）。
+4. **模型权重标签**：4 个模型改为 `.st-item` 行（左侧名称/目录/状态，右侧 `在线下载 / 重新下载 / 下载中…` 与 `选择 zip 安装 / 导入中…`），加载中显示 `.st-skel`×3；下载/导入共用同一个 zip 表单 `.st-panel`（`#mdZipPath/#mdZipPick/#mdZipKey/#mdZipForce/#mdZipGo/#mdZipClose`），取消按钮带 `#mdDlCancel`。
+5. **应用设置标签**：字段分组为 3 张 `.st-group` 卡片（**基础与目录**「端口、模型目录等，修改后需重启」/ **接入与安全**「限流、文档与上报开关，保存即生效」/ **模型与资源**「子进程与缓存参数，默认即可」）；每个字段 `.st-field-head` = 标签 + `.st-tag`（`重启生效` warn / `即时生效`），开关旁 `.switch-text` 写明「开启 / 关闭」，密码框带「生成 / 清空」，目录带「选择目录…」，说明文字统一 `.st-field-desc`；底部 `.st-savebar` 粘性保存条（提示 + `保存设置`）。
+6. **账号与反馈标签**：4 张卡片——云端服务地址（pill 自动获取/使用缓存 + `立即刷新` + kv：当前地址/配置来源/配置更新/本机版本）、管理后台密码（`修改密码`）、问题反馈（pill 已开启/已关闭 + `#fbMessage` + `提交反馈` + 诊断信息 kv：设备码 + `复制`/节点标识/上报地址/存在上报/待发送）、更多设置（ghost 按钮直达模型管理 / 算力共享 / Key 管理）。
+7. **文案与样式**：`boot_config.py` 多处字段说明改写为短句（如 `MODELS_DIR`「留空使用单文件夹内 models/；支持中文路径」、`WORKER_PORT_BASE`「模型 worker 实际占用为『起点 +1 ~ +4』」、`KEY_RATE_PER_MIN`「单 Key 每分钟请求上限」、`AUTO_REPORT`「仅脱敏上报异常明细；关闭后停止一切异常明细上报」）；`admin.css` 新增 `.st-*` 样式约 90 行（卡片 / hero / tile / kv / panel / item / group / savebar / skeleton / tag 等），全部复用既有 CSS 变量（`--panel` / `--border` / `--text-2` / `--primary` / `--green` / `--orange` / `--red` 等），暗色主题自动适配。
+
+### 13.5 实测对比（Windows / 便携 runtime，隔离 FastAPI TestClient，stub 联网与模型池）
+
+| 接口 / 场景 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `GET /admin/api/environment` 冷启动（首帧） | 2 330 ~ 2 470 ms（同步阻塞） | **336.6 ms**（`torch.cuda_probing=True`，不阻塞） |
+| 同上，后台探测完成后 | — | **22 ~ 46 ms**（`cuda=True, cuda_probing=False`；直接调用复测 17.2 ms） |
+| `GET /admin/api/settings/boot` | 正常 ~100 ms，离线最坏 18 s 并阻塞持锁 | 冷 104.3 ms / 热 100.3 ms；**模拟云端地址发现挂起 15 s 时仍 77.7 ms 返回**且后台刷新线程已启动 |
+| `GET /admin/api/feedback` | ~85 ms | 85.1 ms |
+| `/environment/install` / `/environment/gpu-package` / `/models/import/status` / `/models/download/status` | 9.5 ~ 10.7 ms | 9.5 ~ 10.7 ms（不变） |
+| 前端首帧 | 等 7 接口全部返回（≥2.3s，可能 12s 超时） | 进入即出标签 + 骨架/缓存，各分区独立落位 |
+
+其它验证：
+- `platform_info()` → `{'os': 'Windows 11', 'python': '3.10.15', 'cpu_count': 16}`（不再起控制台版本探测子进程）；
+- `./runtime/python.exe -m py_compile`：`app/services/torch_probe.py`、`endpoint_discovery.py`、`runtime_info.py`、`hardware.py`、`boot_config.py`、`app/api/routes/admin.py`、`app/main.py`、`app/admin_ui/pages/models.js` 全部通过；`node --input-type=module --check` 检查 `pages/settings.js`、`core/ui.js` 通过；
+- `/admin` 页面 HTML 含 `系统设置</a>`、**不含**「设置与运行环境」、含 `v=0.3.9`；`admin.css` 含 `.st-card`；`settings.js` 含渐进渲染标记；
+- 隔离冒烟脚本（7 接口 + 挂起场景 + 页面断言）`ALL OK`。
+
+### 13.6 变更文件
+
+- 后端：`app/services/torch_probe.py`（新建）· `app/services/endpoint_discovery.py` · `app/services/runtime_info.py` · `app/services/hardware.py` · `app/services/boot_config.py` · `app/api/routes/admin.py` · `app/main.py`
+- 前端：`app/admin_ui/pages/settings.js`（重写）· `app/admin_ui/admin.css`（`.st-*`）· `app/admin_ui/index.html`（改名 + `?v=0.3.9`）· `app/admin_ui/core/ui.js`（标题与文案）· `app/admin_ui/pages/models.js`（文案）
+- 文档：`README.md`（全文菜单名改「系统设置」+ 性能说明 + 后台菜单表）· 本文件 §13。

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -17,6 +18,9 @@ _gpu_lock = threading.Lock()
 #: nvidia-smi 结果缓存时长：概览页 5 秒轮询 + 算力共享心跳都会读 GPU 信息，
 #: 拉长缓存可减少子进程调用次数（同时所有调用都带 CREATE_NO_WINDOW 不弹窗）。
 _GPU_CACHE_TTL_S = 15.0
+
+_platform_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+_platform_lock = threading.Lock()
 
 
 def invalidate_gpu_cache() -> None:
@@ -110,6 +114,14 @@ def gpu_info(force: bool = False) -> Optional[Dict[str, Any]]:
                         "utilization": int(float(parts[4])),
                         "temperature": int(float(parts[5])),
                     }
+                    # 顺带带上驱动支持的 CUDA 版本（5 分钟内存缓存 + 落盘缓存），
+                    # 避免设置页判断「能否装 GPU 版」时再单独跑一次 nvidia-smi。
+                    try:
+                        from app.services import torch_probe
+
+                        data["cuda"] = torch_probe.nvidia_cuda_version()
+                    except Exception:  # noqa: BLE001
+                        data["cuda"] = ""
         except Exception:  # noqa: BLE001
             data = None
     with _gpu_lock:
@@ -122,13 +134,68 @@ def cpu_count() -> int:
     return os.cpu_count() or 1
 
 
+def _os_label() -> str:
+    """系统版本（Windows 下避免 platform.system() 首次触发控制台版本探测子进程）。
+
+    Python 标准库 platform.system()/release() 在 Windows 上第一次调用会执行一次
+    控制台版本探测（约 80ms；从无控制台的 pythonw 调用且不走我们的 no_window_kwargs
+    时还可能闪一次黑窗）。这里直接用 sys.getwindowsversion() 推算，零子进程。
+    """
+    if os.name == "nt":
+        try:
+            import sys
+
+            if hasattr(sys, "getwindowsversion"):
+                w = sys.getwindowsversion()
+                build = int(getattr(w, "build", 0) or 0)
+                major = int(getattr(w, "major", 0) or 0)
+                minor = int(getattr(w, "minor", 0) or 0)
+                if major >= 10 and build >= 22000:
+                    return "Windows 11"
+                if major >= 10:
+                    return "Windows 10"
+                return f"Windows {major}.{minor}" if minor else f"Windows {major}"
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return f"{platform.system()} {platform.release()}".strip()
+    except Exception:  # noqa: BLE001
+        return "Unknown"
+
+
 def platform_info() -> Dict[str, Any]:
-    return {
-        "os": f"{platform.system()} {platform.release()}",
+    """系统信息（内存缓存 10 分钟，避免重复调用标准库的版本探测子进程）。"""
+    now = time.time()
+    with _platform_lock:
+        cached = _platform_cache["data"]
+        if cached is not None and now - _platform_cache["at"] < 600.0:
+            return cached
+    info = {
+        "os": _os_label(),
         "python": platform.python_version(),
         "cpu_count": cpu_count(),
     }
+    with _platform_lock:
+        _platform_cache["data"] = info
+        _platform_cache["at"] = now
+    return info
+
+
+_hostname_cache = {"value": ""}
 
 
 def hostname() -> str:
-    return platform.node() or "retrosyn-node"
+    """主机名（不用 platform.node()：Windows 下它会触发一次控制台版本探测子进程）。"""
+    if _hostname_cache["value"]:
+        return _hostname_cache["value"]
+    name = ""
+    try:
+        if os.name == "nt":
+            name = str(os.environ.get("COMPUTERNAME") or "").strip()
+        if not name:
+            name = socket.gethostname() or ""
+    except Exception:  # noqa: BLE001
+        name = ""
+    name = name or "retrosyn-node"
+    _hostname_cache["value"] = name
+    return name

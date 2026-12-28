@@ -103,6 +103,13 @@ def _bootstrap() -> None:
         diagnostics.flush_pending()
     except Exception as exc:  # noqa: BLE001
         event_log.log_event("error", "gateway", f"诊断上报初始化异常：{type(exc).__name__}: {exc}")
+    # 预热 PyTorch CUDA 探测（子进程约 2 秒）：放到启动后台线程，打开设置页时直接可用
+    try:
+        from app.services import torch_probe
+
+        torch_probe.warm()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def create_app() -> FastAPI:

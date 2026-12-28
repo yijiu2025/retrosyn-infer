@@ -447,7 +447,7 @@ export function paint(data) {
     $('#content').innerHTML = '<div id="mdRoot"><div id="mdHardware"></div>' +
       '<div class="card" id="mdImportBar"><div class="row-between">' +
       '<div><div class="card-title">安装模型权重（在线下载 / 选择 zip 导入）</div>' +
-      '<div class="card-sub">权重体积大、不随安装器自动下载：可直接在线下载官方模型，也可把浏览器/网盘下好的 zip 导入到模型权重目录；同样支持在「运行环境 → 模型权重」操作</div></div>' +
+      '<div class="card-sub">权重体积大、不随安装器自动下载：可直接在线下载官方模型，也可把浏览器/网盘下好的 zip 导入到模型权重目录；同样支持在「系统设置 → 模型权重」操作</div></div>' +
       '<div class="btn-row"><button class="btn sm" id="mdDlBtn">在线下载</button><button class="btn sm" id="mdImportBtn">选择 zip 导入</button></div></div>' +
       '<div id="mdDownloadPanel" class="hidden" style="margin-top:12px"></div>' +
       '<div id="mdDlStatus" style="margin-top:12px"></div>' +
