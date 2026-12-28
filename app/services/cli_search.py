@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from app import config
 from app.errors import AppError
 from app.services import ascii_path, model_runtime
+from app.services.proc import no_window_kwargs
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "core"
@@ -167,6 +168,9 @@ def run_cli_search(job: Any, params: Dict[str, Any], model_key: str) -> Dict[str
     }
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
+    else:
+        # 网关为 pythonw 无控制台进程，子进程不隐藏控制台会弹出黑窗
+        popen_kwargs["creationflags"] = no_window_kwargs().get("creationflags", 0)
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     t0 = time.time()

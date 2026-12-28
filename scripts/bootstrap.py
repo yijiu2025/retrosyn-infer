@@ -262,7 +262,7 @@ def _kill_proc(proc: subprocess.Popen) -> None:
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, timeout=5)
+                           capture_output=True, timeout=5, **_nowin())
         else:
             import signal
             try:
@@ -281,10 +281,22 @@ def _kill_proc(proc: subprocess.Popen) -> None:
             pass
 
 
-def _subproc_kwargs() -> Dict[str, Any]:
-    """Popen 的平台差异参数：Linux/macOS 用独立进程组，便于终止时连同子进程一起清掉。"""
+def _nowin() -> Dict[str, Any]:
+    """Windows 下隐藏子进程控制台窗口（CREATE_NO_WINDOW），其它平台返回空。"""
     if os.name == "nt":
-        return {}
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _subproc_kwargs() -> Dict[str, Any]:
+    """Popen 的平台差异参数。
+
+    - Windows：传 CREATE_NO_WINDOW，避免管理后台（pythonw 无控制台进程）触发
+      bootstrap 时弹出 cmd 黑窗；pip 输出已通过管道读取，不需要可见控制台。
+    - Linux/macOS：用独立进程组，便于终止时连同子进程一起清掉。
+    """
+    if os.name == "nt":
+        return _nowin()
     return {"start_new_session": True}
 
 
@@ -701,7 +713,7 @@ def detect_gpu() -> Dict[str, Any]:
         info["reason"] = "未检测到 nvidia-smi，将安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
         return info
     try:
-        r = subprocess.run([smi], capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace")
+        r = subprocess.run([smi], capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace", **_nowin())
         text = (r.stdout or "") + (r.stderr or "")
         if r.returncode != 0:
             info["reason"] = "nvidia-smi 不可用，将安装 CPU 版"
@@ -711,7 +723,7 @@ def detect_gpu() -> Dict[str, Any]:
             info["cuda"] = cuda_match.group(1)
         q = subprocess.run(
             [smi, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace",
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace", **_nowin(),
         )
         first = (q.stdout or "").strip().splitlines()[0] if q.stdout.strip() else ""
         parts = [x.strip() for x in first.split(",")]
@@ -758,7 +770,7 @@ def _probe_cuda(py: Path) -> Optional[bool]:
     )
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=120,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **_nowin())
         if r.returncode != 0:
             return None
         data = json.loads((r.stdout or "").strip().splitlines()[-1])
@@ -792,7 +804,7 @@ def check_deps(py: Path) -> Dict[str, Any]:
     )
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=180,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **_nowin())
         if r.returncode != 0:
             return {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES], "cuda": False,
                     "torch": False, "torch_version": "", "python": "", "error": r.stderr[-300:]}
@@ -825,7 +837,7 @@ def check_gateway(py: Optional[Path] = None) -> Dict[str, Any]:
     )
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **_nowin())
         if r.returncode != 0:
             return {"ok": False, "missing": mods, "python": "", "error": r.stderr[-300:]}
         data = json.loads(r.stdout.strip().splitlines()[-1])
@@ -1590,7 +1602,7 @@ def _pip_supports_progress_bar(py: Path) -> bool:
     """判断目标 Python 的 pip 是否支持 `--progress-bar raw`（旧版 pip 只接受 on/off）。"""
     try:
         r = subprocess.run([str(py), "-m", "pip", "install", "--help"], capture_output=True, text=True,
-                           timeout=30, encoding="utf-8", errors="replace")
+                           timeout=30, encoding="utf-8", errors="replace", **_nowin())
         text = (r.stdout or "") + (r.stderr or "")
         # 兼容两种 help 输出：新版列 "on|off|raw"，旧版只列 "on|off"
         return "--progress-bar" in text and "raw" in text
@@ -2551,7 +2563,7 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
         # torch_status 在旧 torch 无法导入时为 none：用版本号兜底判断
         try:
             v = subprocess.run([str(py), "-m", "pip", "show", "torch"], capture_output=True, text=True,
-                               timeout=30, encoding="utf-8", errors="replace")
+                               timeout=30, encoding="utf-8", errors="replace", **_nowin())
             low = (v.stdout or "").lower()
             if "version:" in low:
                 before_variant = "gpu" if ("+cu" in low) else "cpu"
@@ -2931,7 +2943,7 @@ def torch_status(py: Optional[Path] = None) -> Dict[str, Any]:
     )
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=180,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **_nowin())
         if r.returncode != 0:
             return {"installed": False, "variant": "none", "version": "", "cuda": False}
         return json.loads((r.stdout or "").strip().splitlines()[-1])
@@ -3170,7 +3182,7 @@ def _installed_dist_versions(py: Path, names: List[str]) -> Dict[str, str]:
     )
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **_nowin())
         if r.returncode == 0 and (r.stdout or "").strip():
             data = json.loads(r.stdout.strip().splitlines()[-1])
             if isinstance(data, dict):

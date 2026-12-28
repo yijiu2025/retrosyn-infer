@@ -1,4 +1,4 @@
-"""运行时信息：CPU / 内存 / GPU（nvidia-smi，可选，5 秒缓存）。"""
+"""运行时信息：CPU / 内存 / GPU（nvidia-smi，可选，15 秒缓存）。"""
 from __future__ import annotations
 
 import os
@@ -9,8 +9,21 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from app.services.proc import no_window_kwargs
+
 _gpu_cache: Dict[str, Any] = {"at": 0.0, "data": None}
 _gpu_lock = threading.Lock()
+
+#: nvidia-smi 结果缓存时长：概览页 5 秒轮询 + 算力共享心跳都会读 GPU 信息，
+#: 拉长缓存可减少子进程调用次数（同时所有调用都带 CREATE_NO_WINDOW 不弹窗）。
+_GPU_CACHE_TTL_S = 15.0
+
+
+def invalidate_gpu_cache() -> None:
+    """清空 GPU 缓存（安装 GPU 版 PyTorch / 修复环境后让状态立即刷新）。"""
+    with _gpu_lock:
+        _gpu_cache["at"] = 0.0
+        _gpu_cache["data"] = None
 
 
 def memory_info() -> Dict[str, Any]:
@@ -64,12 +77,16 @@ def gpu_info(force: bool = False) -> Optional[Dict[str, Any]]:
     """通过 nvidia-smi 读取 GPU 名称/显存/利用率；无 NVIDIA GPU 返回 None。"""
     now = time.time()
     with _gpu_lock:
-        if not force and _gpu_cache["data"] is not None and now - _gpu_cache["at"] < 5.0:
+        cached_at = float(_gpu_cache["at"] or 0.0)
+        # 注意：即使没有 NVIDIA GPU（data 为 None）也缓存 TTL，避免每 5 秒反复探测
+        if not force and cached_at and now - cached_at < _GPU_CACHE_TTL_S:
             return _gpu_cache["data"]
     data: Optional[Dict[str, Any]] = None
     exe = shutil.which("nvidia-smi")
     if exe:
         try:
+            # 关键：网关运行在 pythonw（无控制台）进程里，不传 CREATE_NO_WINDOW
+            # 会让 Windows 为 nvidia-smi 新建可见控制台窗口 → 页面上看就是 cmd 黑窗一闪。
             out = subprocess.run(
                 [
                     exe,
@@ -79,6 +96,7 @@ def gpu_info(force: bool = False) -> Optional[Dict[str, Any]]:
                 capture_output=True,
                 text=True,
                 timeout=3,
+                **no_window_kwargs(),
             )
             line = (out.stdout or "").strip().splitlines()
             if line:

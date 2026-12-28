@@ -29,6 +29,7 @@ from app.services import (
     model_download,
     model_import,
     model_manager,
+    proc,
     provider_agent,
     runtime_config,
     runtime_info,
@@ -1222,7 +1223,8 @@ def _torch_cuda_cached(torch_version: str = "", max_age: float = 300.0) -> bool:
                 "    print(json.dumps({'cuda': False}))\n"
             )
             r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                               timeout=60, encoding="utf-8", errors="replace", cwd=str(config.ROOT))
+                               timeout=60, encoding="utf-8", errors="replace", cwd=str(config.ROOT),
+                               **proc.no_window_kwargs())
             if r.returncode == 0 and (r.stdout or "").strip():
                 cuda = bool(json.loads(r.stdout.strip().splitlines()[-1]).get("cuda"))
     except Exception:  # noqa: BLE001
@@ -1243,7 +1245,7 @@ def _nvidia_cuda_version() -> str:
         return ""
     try:
         r = subprocess.run([exe], capture_output=True, text=True, timeout=5,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", **proc.no_window_kwargs())
         m = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", (r.stdout or "") + (r.stderr or ""))
         return m.group(1) if m else ""
     except Exception:  # noqa: BLE001
@@ -1308,11 +1310,12 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
             import subprocess
 
             cmd = [sys.executable, str(script), "--switch-torch", variant]
-            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
-                                  timeout=3600, encoding="utf-8", errors="replace")
+            p = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                               timeout=3600, encoding="utf-8", errors="replace", **proc.no_window_kwargs())
             _TORCH_SWITCH.update(running=False, done_at=time.time(),
-                                 result="ok" if proc.returncode == 0 else "failed",
-                                 error="" if proc.returncode == 0 else (proc.stderr or proc.stdout or "")[-300:])
+                                 result="ok" if p.returncode == 0 else "failed",
+                                 error="" if p.returncode == 0 else (p.stderr or p.stdout or "")[-300:])
+            hardware.invalidate_cache()
         except Exception as exc:  # noqa: BLE001
             _TORCH_SWITCH.update(running=False, done_at=time.time(), result="failed",
                                  error=str(exc)[:300])
@@ -1386,12 +1389,13 @@ def start_env_install(body: Optional[Dict[str, Any]] = None) -> dict:
                    "--mode", mode, "--mirror", mirror, "--no-open"]
             if force:
                 cmd.append("--force")
-            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
-                                  timeout=3600, encoding="utf-8", errors="replace")
-            ok = proc.returncode == 0
+            p = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                               timeout=3600, encoding="utf-8", errors="replace", **proc.no_window_kwargs())
+            ok = p.returncode == 0
+            hardware.invalidate_cache()
             _ENV_INSTALL.update(running=False, done_at=time.time(),
                                 result="ok" if ok else "failed",
-                                error="" if ok else ((proc.stderr or proc.stdout or "")[-300:] or "补装失败"))
+                                error="" if ok else ((p.stderr or p.stdout or "")[-300:] or "补装失败"))
             if not ok:
                 prog = _read_repair_status()
                 if prog.get("error"):
@@ -1469,9 +1473,10 @@ def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
             import subprocess
 
             cmd = [sys.executable, str(script), "--install-gpu-package", str(src)]
-            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
-                                  timeout=3600, encoding="utf-8", errors="replace")
-            ok = proc.returncode == 0
+            p = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                               timeout=3600, encoding="utf-8", errors="replace", **proc.no_window_kwargs())
+            ok = p.returncode == 0
+            hardware.invalidate_cache()
             prog = _read_gpu_pkg_status()
             pstatus = str(prog.get("status") or "")
             if ok:
@@ -1483,7 +1488,7 @@ def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
             else:
                 err = str(prog.get("error") or "").strip()
                 if not err:
-                    err = ((proc.stderr or proc.stdout or "")[-300:] or "导入失败").strip()
+                    err = ((p.stderr or p.stdout or "")[-300:] or "导入失败").strip()
                 err = err[:300]
                 _GPU_PKG.update(running=False, done_at=time.time(), result="failed", error=err)
                 event_log.log_event("error", "admin", f"离线导入 GPU 安装包失败：{err[:160]}")

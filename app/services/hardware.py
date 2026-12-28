@@ -60,6 +60,19 @@ def _disk_info() -> Dict[str, Any]:
     return out
 
 
+def invalidate_cache() -> None:
+    """清空整机信息缓存（切换 PyTorch 变体 / 补装环境 / 导入 GPU 包后调用，保证立即看到新状态）。"""
+    with _static_lock:
+        _device_cache["at"] = 0.0
+        _device_cache["data"] = None
+        _static_cache["at"] = 0.0
+        _static_cache["data"] = None
+    try:
+        runtime_info.invalidate_gpu_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def device_info(force_gpu: bool = False) -> Dict[str, Any]:
     """读取内存 / CPU / GPU / 磁盘（整机 2 秒缓存，GPU 5 秒缓存可 force 刷新）。"""
     now = time.time()

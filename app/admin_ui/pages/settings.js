@@ -243,15 +243,6 @@ function startMdImpPoll() {
   mdDlUi.impTimer = setTimeout(tick, 600);
 }
 
-function mdWeightsSectionHtml() {
-  return '<div id="mdWeightsBox" style="margin-top:12px">' +
-    '<div class="row-between" style="margin-bottom:2px"><div class="access-step-title">模型权重（在线下载 / 选择 zip 安装）</div>' +
-    '<button class="btn sm ghost" data-nav="models">到模型管理加载 ' + icon('arrow') + '</button></div>' +
-    '<div class="small muted" style="margin-bottom:6px">模型权重体积较大（单个 0.2～4.4 GB），安装阶段不会自动下载；在这里选择需要的模型在线下载，或导入已有的官方 zip。' +
-    '装好后到「模型管理」点「加载」即可。</div>' +
-    '<div id="mdRows"></div><div id="mdDlStatus"></div><div id="mdZipFormWrap"></div></div>';
-}
-
 /* ---------- 模型权重区块事件处理 ---------- */
 
 export async function load() {
@@ -364,9 +355,10 @@ function stopEnvInstallPoll() {
 
 function pollEnvInstall() {
   if (envInstallTimer) return;
-  const box = $('#envInstalling');
+  // 注意：按标签切换会重绘正文，所以每次轮询都重新取 #envInstalling，不能只抓一次引用
   let tries = 0;
   const render = (running, step, percent, detail, err) => {
+    const box = $('#envInstalling');
     if (!box) return;
     box.style.display = '';
     const pct = percent != null ? ' · ' + Number(percent || 0).toFixed(1) + '%' : '';
@@ -383,17 +375,24 @@ function pollEnvInstall() {
       }
       stopEnvInstallPoll();
       if (out.result === 'ok') {
+        const box = $('#envInstalling');
         if (box) box.style.display = 'none';
         toast('运行环境补装完成，正在刷新环境信息…', 'ok');
+        state.sig.settings = '';
         await load();
       } else {
         const msg = out.error || pr.error || pr.detail || '未知错误';
         render(false, '补装失败', 0, '', msg);
         toast('补装失败：' + msg, 'error');
+        state.sig.settings = '';
         await load();
       }
     } catch (err) {
-      if (tries > 600) { stopEnvInstallPoll(); if (box) box.style.display = 'none'; }
+      if (tries > 600) {
+        stopEnvInstallPoll();
+        const box = $('#envInstalling');
+        if (box) box.style.display = 'none';
+      }
     }
   }, 2000);
 }
@@ -546,8 +545,7 @@ function showIssuedTokens(issued) {
 export function paint(data) {
   const box = $('#content');
   if (!$('#stRoot')) {
-    box.innerHTML = '<div id="stRoot"><div id="stEndpoint"></div><div id="stEnv"></div><div id="stBoot"></div>' +
-      '<div id="stFeedback"></div><div id="stRuntime"></div><div id="stAdmin"></div></div>';
+    box.innerHTML = '<div id="stRoot"><div id="stTabs"></div><div id="stBody"></div></div>';
     $('#stRoot').addEventListener('change', async e => {
       const el = e.target;
       if (el.matches('[data-boot][data-type="bool"]')) {
@@ -564,6 +562,16 @@ export function paint(data) {
       else if (e.target.id === 'mdZipForce') mdDlUi.impForce = !!e.target.checked;
     });
     $('#stRoot').addEventListener('click', async e => {
+      /* ---- 页内分组标签切换 ---- */
+      const stTab = e.target.closest('[data-st-tab]');
+      if (stTab) {
+        const tab = stTab.getAttribute('data-st-tab');
+        if (tab && ST_TABS.some(t => t[0] === tab) && tab !== state.settingsTab) {
+          state.settingsTab = tab;
+          paint(state.data.settings || data || {});
+        }
+        return;
+      }
       /* ---- 模型权重：在线下载 ---- */
       const dlBtn = e.target.closest('[data-md-dl]');
       if (dlBtn) {
@@ -896,7 +904,7 @@ export function paint(data) {
         return;
       }
       if (e.target.closest('#copyDeviceCode')) {
-        const code = (s.feedback || {}).device_code || '';
+        const code = ((state.data.settings || {}).feedback || {}).device_code || '';
         if (!code) { toast('设备码尚未生成', 'error'); return; }
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -931,16 +939,61 @@ export function paint(data) {
     });
   }
 
-  const s = data || {}, ep = s.endpoint || {}, values = s.values || {};
-  paintGpuPkgUi(false);
-  $('#stEndpoint').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">云端服务地址（自动获取）</h3>' +
-    '<button class="btn sm" id="refreshEndpoint">' + icon('refresh') + '立即刷新</button></div>' +
-    '<div class="kv small"><span class="k">当前后端地址</span><span class="mono">' + esc(ep.api_base || '未获取到（使用本地缓存）') + '</span>' +
-    '<span class="k">发现来源</span><span class="mono">' + esc(ep.source || '—') + '</span>' +
-    '<span class="k">更新时间</span><span>' + esc(ep.updated_at || '—') + '</span>' +
-    '<span class="k">版本</span><span>v' + esc(s.version || '') + ' · ' + esc((s.platform || {}).os || '') + ' · Python ' + esc((s.platform || {}).python || '') + ' · CPU ' + num((s.platform || {}).cpu_count) + ' 核</span></div>' +
-    '<div class="sep"></div><div class="small muted">云端地址来自固定 GitHub <code>endpoint.json</code>（GitHub Pages / raw / jsDelivr 多源回退），服务器更换地址后本机无需改配置，自动跟随。</div></div>';
+  const s = data || {};
+  if (!ST_TABS.some(t => t[0] === state.settingsTab)) state.settingsTab = 'env';
+  const tabsEl = $('#stTabs');
+  if (tabsEl) {
+    const tabsHtml = '<div class="doc-tabs" style="margin-bottom:var(--sp-3)">' + stTabsHtml() + '</div>';
+    const sig = hashStr(tabsHtml);
+    if (tabsEl.dataset.sig !== sig) { tabsEl.innerHTML = tabsHtml; tabsEl.dataset.sig = sig; }
+  }
+  const envInstall = (s.environment || {}).install || {};
+  if (envInstall.running) pollEnvInstall();
+  let bodyHtml = '';
+  if (state.settingsTab === 'weights') bodyHtml = weightsTabHtml();
+  else if (state.settingsTab === 'app') bodyHtml = appTabHtml(s);
+  else if (state.settingsTab === 'account') bodyHtml = accountTabHtml(s);
+  else bodyHtml = envTabHtml(s);
+  const bodyEl = $('#stBody');
+  if (bodyEl) {
+    // 注意：必须按标签分别记录签名——切回某标签时正文可能没变，但 DOM 已被其它标签覆盖
+    const tab = state.settingsTab;
+    const sig = tab + '|' + hashStr(bodyHtml);
+    if (bodyEl.dataset.sig !== sig) {
+      bodyEl.innerHTML = bodyHtml;
+      bodyEl.dataset.sig = sig;
+    }
+  }
+  if (state.settingsTab === 'env') {
+    paintGpuPkgUi(false);
+  }
+  if ($('#mdRows')) paintMdDlUi(true);
+}
 
+/* ---------- 页内标签：运行环境 / 模型权重 / 应用设置 / 账号与反馈 ---------- */
+const ST_TABS = [
+  ['env', '运行环境'],
+  ['weights', '模型权重'],
+  ['app', '应用设置'],
+  ['account', '账号与反馈'],
+];
+
+function stTabsHtml() {
+  const cur = state.settingsTab || 'env';
+  return ST_TABS.map(t =>
+    '<button class="doc-tab' + (t[0] === cur ? ' active' : '') + '" data-st-tab="' + t[0] + '">' + t[1] + '</button>'
+  ).join('');
+}
+
+function weightsTabHtml() {
+  return '<div class="card"><div class="card-head"><h3 class="card-title">模型权重（在线下载 / 选择 zip 安装）</h3>' +
+    '<button class="btn sm ghost" data-nav="models">到模型管理加载 ' + icon('arrow') + '</button></div>' +
+    '<div class="small muted" style="margin-bottom:6px">模型权重体积较大（单个 0.2～4.4 GB），安装阶段不会自动下载；' +
+    '可在线下载需要的模型，或选择已有的官方 zip 导入。装好后到「模型管理」点「加载」即可。</div>' +
+    '<div id="mdRows"></div><div id="mdDlStatus"></div><div id="mdZipFormWrap"></div></div>';
+}
+
+function envTabHtml(s) {
   const env = s.environment || {};
   const gpu = env.gpu || {};
   const paths = env.paths || {};
@@ -950,14 +1003,13 @@ export function paint(data) {
   const torchVariant = tc.variant || 'none';
   const torchLabel = torchVariant === 'gpu' ? 'GPU 版（CUDA）' : torchVariant === 'cpu' ? 'CPU 版' : '未安装';
   const canGpu = !!env.can_install_gpu;
-  const envInstall = (s.environment || {}).install || {};
+  const envInstall = env.install || {};
   const gpuPkg = env.gpuPackage || gpuPkgUi.last || {};
   const gpuPkgRunning = !!gpuPkg.running;
-  const envOtherBusy = !!envInstall.running;   // 补装 / 切换 torch 在跑（不含 GPU 安装包导入）
   const skipped = !!env.skipped_install;
   const missingMods = Array.isArray(env.missing) ? env.missing : [];
   const envBusy = !!envInstall.running || !!envInstall.gpu_package_running || !!env.install_running;
-  if (envInstall.running) pollEnvInstall();
+  const envOtherBusy = !!envInstall.running;   // 补装 / 切换 torch 在跑（不含 GPU 安装包导入）
   const needsRepair = skipped || missingMods.length > 0;
   const envInstallState = {
     running: envBusy,
@@ -970,10 +1022,10 @@ export function paint(data) {
   };
   window.RS_ENV_INSTALL = envInstallState;
   const titleHint = skipped
-    ? '当前为「跳过完整安装」模式：仅装了管理后台最小依赖，推理 / 模型功能需要补装完整环境后才能使用'
-    : (missingMods.length ? '检测到缺失模块：' + missingMods.join(', ') : '运行环境已就绪；如需修复可点「修复 / 重新安装运行环境」，GPU 版按需安装或卸载回 CPU');
+    ? '当前为「跳过完整安装」模式：仅装了管理后台最小依赖，推理 / 模型功能需补装完整环境'
+    : (missingMods.length ? '检测到缺失模块：' + missingMods.join(', ') : '运行环境已就绪；可修复 / 重装运行环境，或按需切换 GPU 版 PyTorch');
   const installedAny = torchVariant !== 'none';
-  $('#stEnv').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">本机运行环境</h3>' +
+  return '<div class="card"><div class="card-head"><h3 class="card-title">本机运行环境</h3>' +
     '<span class="card-sub">' + esc(titleHint) + '</span></div>' +
     '<div class="kv small">' +
     '<span class="k">Python</span><span class="mono">' + esc(env.python || (s.platform || {}).python || '—') + ' · ' + esc(env.portable_runtime ? '便携 runtime/' : '系统 Python') + '</span>' +
@@ -994,18 +1046,21 @@ export function paint(data) {
     '<span class="small muted">用离线 zip / wheel 目录导入 GPU 版 PyTorch，不联网</span></div></div>' +
     '<div id="gpuPkgPanelWrap">' + (gpuPkgUi.open ? gpuPkgPanelHtml(!!gpuPkgRunning) : '') + '</div>' +
     '<div id="gpuPkgStatus">' + gpuPkgStatusHtml(gpuPkgUi.last) + '</div>' +
-    mdWeightsSectionHtml() +
+    '<div class="btn-row" style="margin-top:12px"><button class="btn sm" data-st-tab="weights">' + icon('models') + ' 去安装 / 下载模型权重</button>' +
+    '<span class="small muted">模型权重与运行环境分开管理，点击切换到「模型权重」</span></div>' +
     '<div class="kv small" style="margin-top:10px">' +
     '<span class="k">中文路径兼容</span><span>' + esc(aliasText(paths.root_alias)) + ' · UTF-8 模式 ' + (env.utf8_mode ? '已开启' : '子进程已开启') + '</span>' +
     '<span class="k">设备码</span><span class="mono">' + esc((s.feedback || {}).device_code || '—') + '</span>' +
     '<button class="btn sm" id="copyDeviceCode">复制设备码</button>' +
     '<span class="k">模型目录</span><span class="mono">' + esc(paths.models || '—') + '</span>' +
     (paths.models_alias && paths.models_alias !== 'none' ? '<span class="k">子进程访问</span><span class="mono">' + esc(paths.models_native || '') + '（' + esc(aliasText(paths.models_alias)) + '）</span>' : '') +
-    '</div><div class="sep"></div><div class="small muted">模型权重可放在含中文的路径，启动时自动建立 ASCII 安全入口（不复制权重）。设备码为每台设备永久标识，出问题发给开发者即可检索该设备的报错日志。环境装好后此页显示实际 PyTorch 变体与 CUDA 状态；「修复 / 重新安装运行环境」用于补装缺失模块或恢复损坏的依赖，不会重复安装已就绪的组件。若环境异常，重新双击 <code>start.bat</code> / <code>start.sh</code> 也会自动检查并修复。</div></div>';
-  // 模型权重区块依赖卡片渲染完成后再填充（避免 innerHTML 覆盖）
-  paintMdDlUi(true);
+    '</div><div class="sep"></div><div class="small muted">「修复 / 重新安装运行环境」用于补装缺失模块或恢复损坏的依赖，已就绪组件会跳过；' +
+    '若环境异常，重新双击 <code>start.bat</code> / <code>start.sh</code> 也会自动检查并修复。设备码为每台设备的永久标识。</div></div>';
+}
 
-  $('#stBoot').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">应用设置</h3>' +
+function appTabHtml(s) {
+  const values = s.values || {};
+  return '<div class="card"><div class="card-head"><h3 class="card-title">应用设置</h3>' +
     '<span class="card-sub">保存即写入本机 data/infer.sqlite3，无需编辑任何环境变量</span></div>' +
     '<div id="stRestart" class="banner warn hidden">部分设置需重启生效：' +
     (s.launcher_managed
@@ -1019,10 +1074,23 @@ export function paint(data) {
         '<div class="boot-grid">' + fields + '</div></div>';
     }).join('') +
     '<div class="sep"></div><div class="btn-row"><button class="btn primary" id="saveBoot">保存设置</button></div></div>';
+}
 
+function accountTabHtml(s) {
+  const ep = s.endpoint || {};
   const fb = s.feedback || {};
   const devCode = fb.device_code || '—';
-  $('#stFeedback').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">问题反馈与上报</h3>' +
+  const endpointCard = '<div class="card"><div class="card-head"><h3 class="card-title">云端服务地址（自动获取）</h3>' +
+    '<button class="btn sm" id="refreshEndpoint">' + icon('refresh') + '立即刷新</button></div>' +
+    '<div class="kv small"><span class="k">当前后端地址</span><span class="mono">' + esc(ep.api_base || '未获取到（使用本地缓存）') + '</span>' +
+    '<span class="k">发现来源</span><span class="mono">' + esc(ep.source || '—') + '</span>' +
+    '<span class="k">更新时间</span><span>' + esc(ep.updated_at || '—') + '</span>' +
+    '<span class="k">版本</span><span>v' + esc(s.version || '') + ' · ' + esc((s.platform || {}).os || '') + ' · Python ' + esc((s.platform || {}).python || '') + ' · CPU ' + num((s.platform || {}).cpu_count) + ' 核</span></div>' +
+    '<div class="sep"></div><div class="small muted">云端地址来自固定 GitHub <code>endpoint.json</code>（GitHub Pages / raw / jsDelivr 多源回退），服务器更换地址后本机自动跟随。</div></div>';
+  const adminCard = '<div class="card"><div class="card-head"><h3 class="card-title">后台管理密码</h3>' +
+    '<button class="btn sm" id="changeAdminPwd">修改管理密码</button></div>' +
+    '<div class="small muted">修改后旧会话立即失效，其它标签页需重新输入新密码。</div></div>';
+  const feedbackCard = '<div class="card"><div class="card-head"><h3 class="card-title">问题反馈与上报</h3>' +
     '<span class="card-sub">' + (fb.enabled ? '匿名异常明细自动上报已开启' : '异常明细上报已关闭') + ' · 无需登录云端账号</span></div>' +
     '<div class="field"><label for="fbMessage">描述遇到的问题（自动附带脱敏运行环境与最近错误日志；允许匿名上报）</label>' +
     '<textarea id="fbMessage" rows="3" placeholder="例如：加载模型时提示内存不足，或某次请求报错"></textarea></div>' +
@@ -1033,15 +1101,12 @@ export function paint(data) {
     '<span class="k">匿名存在上报</span><span>' + (fb.presence_enabled ? '已开启（仅节点计数）' : '已关闭') + '</span>' +
     '<span class="k">待发送</span><span>' + num(fb.pending || 0) + ' 条</span>' +
     '<span class="k">节点标识</span><span class="mono">' + esc(fb.node_id || '—') + '</span></div>' +
-    '<div class="small muted">每台设备首次启动自动生成永久设备码，所有上报请求都会携带。把设备码发给开发者即可检索该设备的报错日志。服务端按「设备码 + 错误指纹」去重，同一设备同一错误只记录一次，并每天清理过期记录，防止持续报错打满服务器。「匿名节点存在上报」与「异常与 Bug 自动上报」均在上方「应用设置 · 接入与安全」中配置；匿名提供算力也无需登录，但不会记入任何用户积分。</div></div>';
-
-  $('#stRuntime').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">更多设置</h3><span class="card-sub">模型加载、共享算力与 API Key</span></div>' +
+    '<div class="small muted">把设备码发给开发者即可检索该设备的报错日志；同一设备同一错误只记录一次。' +
+    '「匿名存在上报」与「异常自动上报」可在「应用设置 · 接入与安全」中调整。</div></div>';
+  const runtimeCard = '<div class="card"><div class="card-head"><h3 class="card-title">更多设置</h3><span class="card-sub">模型加载、共享算力与 API Key</span></div>' +
     '<div class="btn-row">' +
     '<button class="btn sm ghost" data-nav="models">模型配置 ' + icon('arrow') + '</button>' +
     '<button class="btn sm ghost" data-nav="provider">共享配置 ' + icon('arrow') + '</button>' +
     '<button class="btn sm ghost" data-nav="users">Key 管理中心 ' + icon('arrow') + '</button></div></div>';
-
-  $('#stAdmin').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">后台管理密码</h3>' +
-    '<button class="btn sm" id="changeAdminPwd">修改管理密码</button></div>' +
-    '<div class="small muted">修改后旧会话立即失效，其它标签页需重新输入新密码。</div></div>';
+  return endpointCard + adminCard + feedbackCard + runtimeCard;
 }

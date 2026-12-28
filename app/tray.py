@@ -19,6 +19,7 @@ import webbrowser
 from typing import Any, Callable, Optional
 
 from app import config
+from app.services.proc import no_window_kwargs
 
 TRAY_TITLE = "RetroSyn 模型服务（运行中）"
 
@@ -51,8 +52,9 @@ def _copy_text(text: str) -> bool:
     if os.name != "nt":
         return False
     try:
+        # 托盘线程运行在 pythonw（无控制台）进程里，不传 CREATE_NO_WINDOW 会闪一下 cmd 黑窗
         proc = subprocess.run(["cmd", "/c", "clip"], input=text.encode("ascii", "ignore"),
-                              capture_output=True, timeout=5)
+                              capture_output=True, timeout=5, **no_window_kwargs())
         return proc.returncode == 0
     except Exception:  # noqa: BLE001
         return False

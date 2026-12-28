@@ -31,6 +31,7 @@ from typing import List, Optional
 import uvicorn
 
 from app import config
+from app.services.proc import no_window_kwargs
 
 # 中文路径/日志兼容：网关及后续所有子进程统一 UTF-8
 os.environ.setdefault("PYTHONUTF8", "1")
@@ -172,8 +173,9 @@ def _run_host(open_browser: bool = True) -> int:
             started = time.time()
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
             with LOG_FILE.open("ab") as log_fh:
+                # CREATE_NO_WINDOW：即使宿主被 python.exe（带控制台）启动，子进程也不弹新黑窗
                 child = subprocess.Popen(cmd, cwd=str(config.ROOT), env=env, stdout=log_fh,
-                                         stderr=subprocess.STDOUT)
+                                         stderr=subprocess.STDOUT, **no_window_kwargs())
             _log("后台服务宿主启动（托盘常驻）")
             if first_launch and open_browser:
                 # 首次启动按原有习惯打开一次管理后台；后续自动重启不再弹窗

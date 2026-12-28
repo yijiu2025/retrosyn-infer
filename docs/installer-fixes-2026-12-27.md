@@ -737,3 +737,81 @@ pip 安装带 `console_scripts` 入口的包（sympy、numpy、torch、uvicorn�
 | `app/admin_ui/pages/settings.js` | 新增「模型权重（在线下载 / 选择 zip 安装）」区块及其状态机、轮询、事件；PyTorch 变体行与 CUDA pill；按钮文案改为「修复 / 重新安装运行环境」、已装 GPU 版时不显示「安装 GPU 版」 |
 | `app/admin_ui/pages/models.js` | 模型管理页新增「在线下载」面板（每模型下载/重新下载/取消 + 进度日志），与 zip 导入并列入口 |
 | `README.md` | 补充 Linux 下 `.exe` 与 `runtime/bin` 说明、模型在管理后台的在线下载 / zip 直接安装入口（设置 → 运行环境 → 模型权重） |
+
+## 12. 本轮修复（2026-12-28 晚）：启动后「一直弹 cmd 黑窗又关闭」· 运行环境页/菜单重整理
+
+用户反馈：启动服务后桌面**一直弹出黑色 cmd 窗口又立刻关闭**；并要求把「运行环境」菜单/页面优化、重新归拢。
+
+### 12.1 根因：无控制台进程启动控制台程序未传 `CREATE_NO_WINDOW`
+
+Windows 下 `start.bat` 用 `pythonw.exe -m app.launcher --tray-host` 启动宿主，宿主再拉起 `pythonw.exe -m app.launcher --tray`。
+`pythonw.exe` 是 **GUI 子系统程序（没有控制台）**。这种进程通过 `subprocess` 启动「控制台子系统」子程序（`nvidia-smi.exe`、`powershell.exe`、`cmd.exe`、`taskkill.exe`、`pip` 等）时，
+若未指定 `creationflags=CREATE_NO_WINDOW`，Windows 会为子进程**新建一个可见的 conhost 控制台窗口**，程序结束窗口随即关闭——
+表现为屏幕上「不断弹出一个黑窗又马上消失」。
+
+高频触发点（每 5 秒一次，正好对应「一直弹」）：
+
+| 位置 | 子进程 | 触发频率 |
+| --- | --- | --- |
+| `app/services/runtime_info.py` `gpu_info()` | `nvidia-smi --query-gpu=...` | 原 5 秒缓存 + 概览页每 5 秒轮询 `/admin/api/overview` + 算力共享心跳 10 秒；**每 5 秒闪一次** |
+| `app/api/routes/admin.py` `_nvidia_cuda_version()` | `nvidia-smi` | `/admin/api/environment`、切换/补装/导入 GPU 包的按钮可用性判断 |
+| `app/tray.py` `_copy_text()` | `cmd /c clip` | 托盘右键「复制管理地址」 |
+| `app/services/folder_picker.py` `_run_pick()` | `powershell -STA ...`（WinForms 对话框） | 设置页「选择目录 / 选择 zip 文件…」 |
+| `app/services/cli_search.py` `run_cli_search()` | 上游 CLI 子进程 | `search_backend="cli"` |
+| `scripts/bootstrap.py` | `nvidia-smi`、`py -c`、`pip`（多线程安装/卸载/报告）、`taskkill` | 安装、补装、切 torch、导入 GPU 包期间 |
+| `app/api/routes/admin.py` 切换/补装/GPU 包三处 | `python scripts/bootstrap.py ...` | 环境任务期间 |
+| `app/launcher.py` `_run_host()` | `pythonw -m app.launcher --tray` | 宿主每次拉起服务（兜底：即使宿主被 `python.exe` 启动也不闪窗） |
+
+### 12.2 修复：统一 `no_window_kwargs()` + 降低 `nvidia-smi` 调用频率
+
+1. **新建 `app/services/proc.py`**：
+   ```python
+   def no_window_kwargs() -> Dict[str, Any]:
+       if os.name == "nt":
+           return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+       return {}
+   ```
+   Windows 下所有子进程调用统一 `**no_window_kwargs()`（或 `creationflags`）；Linux/macOS 不受影响。
+2. **`app/services/runtime_info.py`**：`gpu_info()` 的 `nvidia-smi` 调用加 `no_window_kwargs()`；缓存从 5 秒延长到 **15 秒**（`_GPU_CACHE_TTL_S`），且**无 GPU 时也缓存**（原逻辑 `data is not None` 时才缓存，没有 NVIDIA GPU 的机器反而每 5 秒反复 `shutil.which` + 探测）；新增 `invalidate_gpu_cache()`。
+3. **`app/services/hardware.py`**：新增 `invalidate_cache()`（清设备/静态/GPU 缓存）。
+4. **`app/api/routes/admin.py`**：
+   - `_torch_cuda_cached()`（`python -c`）、`_nvidia_cuda_version()`（`nvidia-smi`）、三处 `subprocess.run(bootstrap.py ...)`（切 torch / 补装 / 导入 GPU 包）全部加 `**proc.no_window_kwargs()`；
+   - 三个环境任务完成后调用 `hardware.invalidate_cache()`，使环境页切换后立即看到新 PyTorch 变体（不再等缓存过期）。
+5. **`app/tray.py`**：`cmd /c clip` 加 `no_window_kwargs()`（托盘「复制管理地址」不再闪窗）。
+6. **`app/services/folder_picker.py`**：`powershell -STA` 加 `no_window_kwargs()`；`CREATE_NO_WINDOW` 只隐藏 PowerShell 自己的控制台，WinForms `FolderBrowserDialog` / `OpenFileDialog` 仍正常弹出。
+7. **`app/services/cli_search.py`**：`Popen` 在 Windows 下加 `creationflags=CREATE_NO_WINDOW`（非 Windows 仍 `start_new_session=True`）。
+8. **`app/launcher.py`**：`_run_host()` 拉起 `--tray` 子进程加 `**no_window_kwargs()`。
+9. **`scripts/bootstrap.py`**：新增 `_nowin()`；`_subproc_kwargs()` 在 Windows 下返回 `{"creationflags": CREATE_NO_WINDOW}`（覆盖 `_pip_install_stream`、`_pkg_report_simple`、`_pkg_report`、`_pip_run` 全部 `Popen`）；`_kill_proc`（`taskkill`）、`nvidia-smi`（2 处）、`py -c`（5 处）、`pip install --help`、`pip show torch` 全部加 `**_nowin()`。
+
+**已审计**：`app/`、`scripts/` 下所有 `subprocess.run / Popen / call / check_output` 均已带 `creationflags`/`no_window_kwargs`/`_nowin`/`_subproc_kwargs`；`model_manager.py` 原本已正确（worker `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`、`taskkill` 带 `CREATE_NO_WINDOW`）。
+
+### 12.3 实测验证（Windows / `pythonw.exe` 无控制台宿主）
+
+在 `runtime/pythonw.exe`（`GetConsoleWindow()==0`）下启动子进程并枚举**可见顶层窗口**对比：
+
+| 方式 | 新增可见窗口 |
+| --- | --- |
+| `subprocess.Popen(["ping", "-n", "3", ...])` 不传 flags（修复前） | `["CASCADIA_HOSTING_WINDOW_CLASS", "C:\\WINDOWS\\SYSTEM32\\ping.exe", pid]` + `PseudoConsoleWindow` —— **黑窗弹出** |
+| 同上 + `creationflags=CREATE_NO_WINDOW` / `**no_window_kwargs()`（修复后） | `[]` —— **无任何新窗口** |
+
+其它验证：
+- `runtime/python.exe -m py_compile`：`app/services/proc.py`、`runtime_info.py`、`hardware.py`、`folder_picker.py`、`cli_search.py`、`tray.py`、`launcher.py`、`app/api/routes/admin.py`、`scripts/bootstrap.py` 全部通过；
+- `gpu_info()` 第二次调用缓存命中耗时 `0.0000s`（首调 `0.11s`），`invalidate_cache()` 后重新探测一致；
+- `admin._nvidia_cuda_version()` 在当前 runtime 下正常返回（无窗口）；`/admin/api/overview` 返回 `NVIDIA GeForce RTX 4070`；
+- 隔离 FastAPI TestClient 冒烟（临时 `data_dir/models_dir`、stub 联网与模型池）：`/admin/api/environment`、`/admin/api/settings/boot`、`/admin/api/models/download/status`、`/admin/api/models/import/status`、`/admin/api/feedback`、`/admin/api/overview` 全部 200；`/admin` 200 且含 `tokenGate`、`v=0.3.8`、「设置与运行环境」；静态 `settings.js` 含 `ST_TABS`/`data-st-tab`；`/admin/api/environment` 返回 `torch={installed: True, variant: 'gpu', version: '2.2.2+cu121', cuda: True}`、`can_install_gpu=True`。
+
+### 12.4 运行环境菜单 / 页面重整理
+
+**问题**：原「运行环境」页把 6 张大卡片（云端地址、本机运行环境+模型权重+GPU 包、应用设置、问题反馈、更多设置、管理密码）全部纵向平铺，页面极长、滚动查找困难；运行环境与模型权重、应用设置混在一起；且 `#stEnv` 与 `#stFeedback` 两处重复 `id="copyDeviceCode"`（`getElementById` 只能取到第一个）；切页/刷新时整块 `innerHTML` 重绘。
+
+**调整**：
+1. **导航与标题改名**：`index.html` 侧栏「系统维护 → 运行环境」改为 **「设置与运行环境」**；`core/ui.js` `PAGE_TITLES.settings = '设置与运行环境'`；静态资源版本号 `?v=0.3.7` → `?v=0.3.8`（避免旧 JS 缓存）。
+2. **页内 4 个标签**（复用 `.doc-tabs / .doc-tab` 样式，`state.settingsTab` 默认 `'env'`，写入 `core/state.js`）：
+   - **运行环境**（默认）：Python / PyTorch（含 GPU 版 · CUDA 可用性 pill）/ GPU / 缺失模块 + 按钮「修复 / 重新安装运行环境」（缺模块或跳过安装时显示「补装 / 修复运行环境（推荐）」）、「安装 GPU 版（CUDA 12.1，约 2.3GB）」或「卸载 GPU 版并回到 CPU 版」、**导入 GPU 安装包（离线）** 面板、路径/中文路径兼容/设备码，以及「去安装 / 下载模型权重」快捷按钮（切到「模型权重」标签）。
+   - **模型权重**：`#mdRows`（4 个模型：已安装/未安装、在线下载安装/重新下载、选择 zip 安装）、下载/导入进度与日志、取消、zip 表单。
+   - **应用设置**：`#stRestart`（重启提示 + 「立即重启服务」）、`GROUPS`（基础与目录 / 接入与安全 / 模型与资源）全部字段、保存设置。
+   - **账号与反馈**：云端服务地址（「立即刷新」）、后台管理密码（「修改管理密码」）、问题反馈与上报（设备码/上报地址/待发送/节点标识、「上报问题」）、更多设置（模型配置 / 共享配置 / Key 管理中心）。
+3. **修复点**：`#copyDeviceCode` 现仅在「运行环境」与「账号与反馈」各出现一次（不再同屏重复，点击处理改为从 `state.data.settings.feedback` 取设备码，不再依赖 `paint` 的闭包变量）；正文 `#stBody` 用 `tab + '|' + hash(html)` 作为签名，切换标签即使正文相同也会重绘；`pollEnvInstall()` 每次轮询重新取 `#envInstalling`（切标签重绘后仍能更新）；环境任务完成 / 失败后清 `state.sig.settings` 强制刷新；`gpuPkgBtn` 保留原「仅其它环境任务进行中才禁用」逻辑；删除不再使用的 `mdWeightsSectionHtml()`。
+4. 文案精简：去掉冗长重复说明，保留关键提示；模型权重与运行环境明确分开，运行环境卡片底部提供一键跳转。
+
+**变更文件**：`app/services/proc.py`（新建）· `app/services/runtime_info.py` · `app/services/hardware.py` · `app/api/routes/admin.py` · `app/tray.py` · `app/services/folder_picker.py` · `app/services/cli_search.py` · `app/launcher.py` · `scripts/bootstrap.py` · `app/admin_ui/pages/settings.js` · `app/admin_ui/core/state.js` · `app/admin_ui/core/ui.js` · `app/admin_ui/index.html` · `README.md` · 本文件 §12。

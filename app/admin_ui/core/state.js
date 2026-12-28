@@ -22,6 +22,7 @@ export const state = {
   logsLevel: '',
   logsQuery: '',
   logsPaused: false,
+  settingsTab: 'env',
   docsTab: 'models',
   docsMode: 'search',
   _revealedKey: ''

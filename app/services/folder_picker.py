@@ -19,6 +19,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict
 
+from app.services.proc import no_window_kwargs
+
 _PS = r'''
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -88,12 +90,14 @@ def _run_pick(encoded: str, env_extra: Dict[str, str], timeout: int) -> Dict[str
         env["RS_PICK_OUTFILE"] = tmp
         env["RS_PICK_ERRFILE"] = err_tmp
         try:
+            # CREATE_NO_WINDOW：隐藏 powershell 自身的控制台窗口（WinForms 对话框仍正常弹出）
             subprocess.run(
                 ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
                 env=env,
                 capture_output=True,
                 timeout=timeout,
                 check=False,
+                **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired:
             return {"ok": False, "path": "", "reason": "timeout", "cancelled": False}

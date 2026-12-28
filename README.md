@@ -5,7 +5,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 - 逆合成单步预测、多步路线搜索、正向可行性、独立正向预测、RDKit 化学工具
 - 唯一对外接口：**`POST http://127.0.0.1:8001/`**，通过 `action` 参数区分服务（`/v1/*` 仅作内部兼容保留）
 - 网关 `:8001` 秒起（不 `import torch`），模型常驻在独立 worker 子进程（`127.0.0.1:8111~8114`）
-- 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 运行环境 / 日志等）
+- 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 设置与运行环境 / 日志等）
 - 权重不入库：仓库约 300 个源码文件，**不含 `runtime/`、`data/`、`models/`**，这三项首次使用时自动生成或由你放入
 
 > 版本口径：服务版本 **0.3.7**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
@@ -88,7 +88,7 @@ cd retrosyn-infer
 
 安装页会实时显示进度（已下载/总大小、速度、当前包名）。期间**可以随时终止并清理残留**，也可以直接关掉页面后重新双击 `start.bat`。装好后会自动跳转到管理后台 `http://127.0.0.1:8001/admin`。
 
-> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，安装完成后在管理后台「**设置 → 本机运行环境 → 模型权重**」里**在线下载**或**选择 zip 安装包安装**（模型管理页也有同样的入口），装好后到「模型管理」点「加载」。详见第 5 节。
+> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，安装完成后在管理后台「**设置与运行环境 → 模型权重**」里**在线下载**或**选择 zip 安装包安装**（模型管理页也有同样的入口），装好后到「模型管理」点「加载」。详见第 5 节。
 
 **第 4 步：后台常驻 + 右下角托盘**
 
@@ -98,6 +98,7 @@ cd retrosyn-infer
 - **左键单击托盘图标** → 打开管理后台
 - 右键菜单：`打开管理后台` / `复制管理地址` / `重启服务` / `退出服务`
 - 关掉浏览器或终端窗口**不会**停止服务
+- 后台常驻（`pythonw` 无控制台）模式下，网关调用 `nvidia-smi` / 文件选择框 / `pip` 等子进程均带 `CREATE_NO_WINDOW`，**不会弹出黑色 cmd 窗口**（旧版每 5 秒检测 GPU 时闪一次窗口的问题已修复）
 
 **已在运行时再次双击 `start.bat`**：不会重复启动，会直接打开管理后台并提示「服务已在后台运行，已打开管理后台。」
 
@@ -183,7 +184,7 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 
 **方式一（推荐，不熟命令行）：管理后台一键安装——在线下载 或 选择 zip 安装包**
 
-打开管理后台 → **设置 → 本机运行环境** → **「模型权重（在线下载 / 选择 zip 安装）」区块**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
+打开管理后台 → 左侧 **设置与运行环境** → 顶部标签 **「模型权重」** → **「模型权重（在线下载 / 选择 zip 安装）」**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
 
 - **在线下载安装**：点对应模型的「在线下载安装」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。已安装的模型按钮变为「重新下载」。
 - **选择 zip 安装**：点对应模型的「选择 zip 安装」→ 用「选择 zip 文件…」弹本机原生文件框（或手动填路径）→ 型号默认「自动识别」（三个逆向模型的压缩包内容相同，文件名不含型号时请手动选 `uspto50k` / `pistachio` / `uspto_full`；正向模型会自动识别）→ 可选「覆盖已安装模型」→「开始导入 zip」。面板显示解压进度与日志、可取消；先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
@@ -259,7 +260,7 @@ python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochi
 
 未安装时，模型卡片会直接显示提示：
 
-> 未找到权重目录：点本页上方「在线下载」或「选择 zip 导入」（无需命令行；也可在「设置 → 运行环境 → 模型权重」操作），或把模型包解压到 `retrochimera_uspto50k`（放在「运行环境 · 模型权重目录」下），或在应用目录执行 `python scripts/download_model.py --model uspto50k`；导入或放好后刷新本页即可加载。
+> 未找到权重目录：点本页上方「在线下载」或「选择 zip 导入」（无需命令行；也可在「设置与运行环境 → 模型权重」操作），或把模型包解压到 `retrochimera_uspto50k`（放在「运行环境 · 模型权重目录」下），或在应用目录执行 `python scripts/download_model.py --model uspto50k`；导入或放好后刷新本页即可加载。
 
 ---
 
@@ -393,9 +394,9 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 ## 8. GPU 加速：按需换装
 
 首次安装默认按本机配置自动选择：检测到可用 NVIDIA GPU（驱动 CUDA ≥ 12.1）时**首选 GPU 版 PyTorch**（约 2347 MB），无可用 GPU 时自动安装 **CPU 版 PyTorch**（约 193 MB，装完即可运行）。
-也可随时在「运行环境」中换装（不用重装整个环境）：
+也可随时在「设置与运行环境」中换装（不用重装整个环境）：
 
-- 入口：管理后台左侧 **「运行环境」** 页 → 「本机运行环境」卡片
+- 入口：管理后台左侧 **「设置与运行环境」** 页 → 默认标签 **「运行环境」** → 「本机运行环境」卡片
 - 按钮文案：**「安装 GPU 版（CUDA 12.1，约 2.3GB）」**（无可用 NVIDIA GPU 时按钮置灰并提示未检测到可用显卡）
 - 反向操作：**「卸载 GPU 版并回到 CPU 版」**（释放约 2.3GB 磁盘）
 
@@ -408,7 +409,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 参考：本机已装 CPU 版后 `runtime/` 目录实测约 **1.97 GB**（其中 torch 约 1.11 GB、scipy 116 MB、numpy 29 MB、rdkit 27 MB）。
 
-换装过程由 `bootstrap.py --switch-torch cpu|gpu` 执行：先卸载现有 torch 系包，再安装目标 torch 与对应的 PyG 预编译扩展，**耗时数分钟**，期间不要关闭服务与安装进程。装完刷新「运行环境」页即可看到新变体。
+换装过程由 `bootstrap.py --switch-torch cpu|gpu` 执行：先卸载现有 torch 系包，再安装目标 torch 与对应的 PyG 预编译扩展，**耗时数分钟**，期间不要关闭服务与安装进程。装完刷新「设置与运行环境 → 运行环境」标签即可看到新变体。
 
 > 首次安装页默认 `自动选择`：检测到可用 NVIDIA GPU 时直接一步装好 GPU 版（CUDA 12.1）；无可用 GPU 时自动装 CPU 版。若 GPU 换装后加载模型仍走 CPU，请确认驱动/显存满足要求（RTX 4070 实测 `template_localization` 权重占约 3.7 GB 显存）。
 
@@ -416,7 +417,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 机器不能联网、已有打包好的 GPU wheel 时，可在管理后台离线安装：
 
-- 入口：**运行环境** → 「本机运行环境」卡片 → **「导入 GPU 安装包（离线）」**
+- 入口：**设置与运行环境** → **「运行环境」** 标签 → 「本机运行环境」卡片 → **「导入 GPU 安装包（离线）」**
 - 操作：选择本机 GPU 包（`.zip` 或 wheel 所在目录）→ 「开始离线导入」（会二次确认）；面板显示下载/解压/卸载/安装进度与日志，可取消；完成后自动刷新 PyTorch 信息
 - 导入前**请先卸载正在运行的模型**（接口会在有模型已加载/加载中时拦截并返回 `409 MODELS_RUNNING`），导入期间不要关闭服务
 - 导入过程中**完全离线**：`pip` 使用 `--no-index --only-binary=:all: --find-links <wheel 目录>`，不访问任何索引
@@ -472,9 +473,9 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
 | 接口文档 | 实时生成的完整参数、返回格式、错误码与可复制示例 |
 | 运行日志 | 实时事件日志（加载、调用、错误） |
-| 运行环境 | 本机运行环境（Python / torch / 设备 / 设备码）、模型权重目录与 GPU 换装、**导入 GPU 安装包（离线）**、应用设置（监听地址、端口、安全参数、上报开关）、管理密码、问题反馈 |
+| 设置与运行环境 | 页内 4 个标签：**运行环境**（Python / torch / 设备 / 设备码、GPU 换装、**导入 GPU 安装包（离线）**）、**模型权重**（在线下载 / 选择 zip 安装）、**应用设置**（监听地址、端口、安全参数、上报开关等，保存即生效）、**账号与反馈**（云端地址、管理密码、问题反馈与上报、更多设置入口） |
 
-**零 `.env`、零用户环境变量**：所有用户可见配置都在「运行环境 / 应用设置」与「模型管理」里修改并保存到 `data/infer.sqlite3` 的 `kv` 表。
+**零 `.env`、零用户环境变量**：所有用户可见配置都在「设置与运行环境」与「模型管理」里修改并保存到 `data/infer.sqlite3` 的 `kv` 表。
 
 ---
 
@@ -490,13 +491,13 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 确认终端窗口还在（`bootstrap.ps1` 用 TcpListener 临时服务 8001）。若被终止，重新双击 `start.bat` 会重新展示进度并自动续装；下载分片与 wheel 缓存在 `data/bootstrap/` 下。
 
 **Q4：模型管理里全显示「未安装」？**
-权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「模型管理」点「在线下载 / 选择 zip 导入」（或「设置 → 运行环境 → 模型权重」，见 5.2）；`python scripts/download_model.py --list` 可以直接看到安装状态。
+权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「模型管理」点「在线下载 / 选择 zip 导入」（或「设置与运行环境 → 模型权重」，见 5.2）；`python scripts/download_model.py --list` 可以直接看到安装状态。
 
 **Q5：`download_model.py` 下载报 `HTTP 202` / `HTTP 403`？**
 `figshare.com/ndownloader/...` 这个网页入口会被 WAF 挑战（202 空响应）。新版脚本已默认改用
 `ndownloader.figshare.com` 并自动在三个官方源间切换，正常不会再遇到；
 若三个官方源都失败，脚本会打印提示，此时按提示用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再
-`python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入（或在「模型管理」/「设置 → 运行环境 → 模型权重」选 zip 导入或在线下载）；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
+`python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入（或在「模型管理」/「设置与运行环境 → 模型权重」选 zip 导入或在线下载）；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
 
 **Q6：请求返回 `403 MODEL_NOT_READY`？**
 请求了未启动的模型。先在「模型管理」点该模型卡片的「加载」，再用 `action=models/available` 确认它出现在 `models` 列表里。默认不会自动加载（`lazy_load=false`）。
@@ -505,7 +506,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 内存守卫拦下了。关闭其他占用内存的程序，或改用更小的模型（`uspto50k` 只要约 2.6 GB 内存），或在「模型管理」里调整内存守卫 / 规则子进程数。GPU 推理需先装 GPU 版（第 8 节）。
 
 **Q8：本机已装 CPU 版，换 GPU 版要重新下载多少？**
-只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「运行环境」一键换装，不用重装整个环境。不能联网时用「运行环境 → 导入 GPU 安装包（离线）」，提供 5 个 cp310 wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、torch_scatter/torch_sparse/torch_cluster +pt22cu121）即可，见 8.1。
+只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「设置与运行环境 → 运行环境」一键换装，不用重装整个环境。不能联网时用「设置与运行环境 → 运行环境 → 导入 GPU 安装包（离线）」，提供 5 个 cp310 wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、torch_scatter/torch_sparse/torch_cluster +pt22cu121）即可，见 8.1。
 
 **Q9：管理密码忘了？**
 本地执行 `python scripts/reset-admin-password.py --new-password 新密码`（或 `--reset` 清除后重新设置），无需旧密码、不重启网关、不影响 API Key 与用量数据。
@@ -526,8 +527,11 @@ scripts/test-install.bat            # 或 Linux: scripts/test-install.sh
 **Q13：服务返回 404 / 打不开后台？**
 确认服务在跑（`curl http://127.0.0.1:8001/v1/health` 或 `POST /` `{"action":"health"}`）。后台默认访问地址是 `http://127.0.0.1:8001/admin`；网关日志在 `data/gateway.log`，worker 日志在 `data/logs/worker-*.log`。
 
+**Q13：启动后桌面总弹出黑色 cmd 窗口又立刻消失？**
+旧版在后台常驻（`pythonw` 无控制台）模式下探测 GPU / 调 `nvidia-smi` / 文件选择框等子进程时未传 `CREATE_NO_WINDOW`，Windows 会为子进程新建可见控制台窗口；新版已给全部子进程加 `CREATE_NO_WINDOW` 并把 GPU 信息缓存延长到 15 秒。请更新到最新代码并重启服务（`git pull` 后重新双击 `start.bat`）。
+
 **Q14：如何把服务开放给局域网 / 公网？**
-在「运行环境 · 应用设置」改「监听地址」为 `0.0.0.0`（或指定内网 IP）；公网请置于 TLS 反向代理后并限制来源 IP，不要直接把 `:8001` 暴露公网。`/docs` 与 `/openapi.json` 默认关闭（可开「公开 OpenAPI 文档」动态开启，无需重启）。
+在「设置与运行环境 → 应用设置」改「监听地址」为 `0.0.0.0`（或指定内网 IP）；公网请置于 TLS 反向代理后并限制来源 IP，不要直接把 `:8001` 暴露公网。`/docs` 与 `/openapi.json` 默认关闭（可开「公开 OpenAPI 文档」动态开启，无需重启）。
 
 ---
 
@@ -670,9 +674,9 @@ Other actions: `models`, `hardware`, `health`, `me`, `jobs` / `job` / `job/cance
 
 #### 6. GPU on demand
 
-The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). With an NVIDIA GPU (driver supporting CUDA ≥ 12.1) go to **Runtime** (`运行环境`) in the admin UI and click **Install GPU build (CUDA 12.1, ~2.3 GB)**; you can switch back to CPU at any time. You can also choose the GPU build during the first install. The switch replaces torch/torchvision and the matching PyG extensions and takes a few minutes.
+The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). With an NVIDIA GPU (driver supporting CUDA ≥ 12.1) go to **Settings & Runtime** (`设置与运行环境`) → **Runtime** (`运行环境`) tab in the admin UI and click **Install GPU build (CUDA 12.1, ~2.3 GB)**; you can switch back to CPU at any time. You can also choose the GPU build during the first install. The switch replaces torch/torchvision and the matching PyG extensions and takes a few minutes.
 
-**Offline GPU package (no internet)**: in **Runtime** (`运行环境`) click **Import GPU package (offline)** (`导入 GPU 安装包（离线）`) and pick a local `.zip` (or a folder of wheels). The package must contain cp310 / win_amd64 wheels: `torch-2.2.2+cu121`, `torchvision-0.17.2+cu121` and — unless matching GPU PyG (`+pt22cu121`) is already installed — `torch_scatter` / `torch_sparse` / `torch_cluster` with the `+pt22cu121` suffix. The install runs fully offline (`pip --no-index --find-links`), unload running models first, and cp39 packages from the old `F:/retrochimera` `gpu-pkgs.zip` are not compatible (the importer rejects them with a clear message).
+**Offline GPU package (no internet)**: in **Settings & Runtime** (`设置与运行环境`) → **Runtime** (`运行环境`) click **Import GPU package (offline)** (`导入 GPU 安装包（离线）`) and pick a local `.zip` (or a folder of wheels). The package must contain cp310 / win_amd64 wheels: `torch-2.2.2+cu121`, `torchvision-0.17.2+cu121` and — unless matching GPU PyG (`+pt22cu121`) is already installed — `torch_scatter` / `torch_sparse` / `torch_cluster` with the `+pt22cu121` suffix. The install runs fully offline (`pip --no-index --find-links`), unload running models first, and cp39 packages from the old `F:/retrochimera` `gpu-pkgs.zip` are not compatible (the importer rejects them with a clear message).
 
 #### 7. Configuration
 
