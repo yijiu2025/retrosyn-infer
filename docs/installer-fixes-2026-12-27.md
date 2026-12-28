@@ -903,3 +903,81 @@ Windows 下 `start.bat` 用 `pythonw.exe -m app.launcher --tray-host` 启动宿�
 - 后端：`app/services/torch_probe.py`（新建）· `app/services/endpoint_discovery.py` · `app/services/runtime_info.py` · `app/services/hardware.py` · `app/services/boot_config.py` · `app/api/routes/admin.py` · `app/main.py`
 - 前端：`app/admin_ui/pages/settings.js`（重写）· `app/admin_ui/admin.css`（`.st-*`）· `app/admin_ui/index.html`（改名 + `?v=0.3.9`）· `app/admin_ui/core/ui.js`（标题与文案）· `app/admin_ui/pages/models.js`（文案）
 - 文档：`README.md`（全文菜单名改「系统设置」+ 性能说明 + 后台菜单表）· 本文件 §13。
+
+---
+
+## 14. 「选择文件…」点了没反应：切页后设置页事件全部失效 · 原生对话框自动置前（2026-12-28）
+
+**用户反馈**：系统设置 → 运行环境 → 展开「导入离线 GPU 安装包」→ 点「选择文件…」没有任何反应（截图里按钮高亮着，既没有弹窗也没有报错）。
+
+### 14.1 根因一（主因）：切到别的菜单再回来，设置页 `#stRoot` 上的事件一个都没绑
+
+`app/admin_ui/pages/settings.js` 的 `ensureShell()` 用了一个**模块级**的布尔量做「只绑一次」的判重：
+
+```js
+let rootBound = false;
+function ensureShell() {
+  if ($('#stRoot')) return;
+  box.innerHTML = '<div id="stRoot">…</div>';
+  if (rootBound) return;   // ← 问题在这
+  rootBound = true;
+  $('#stRoot').addEventListener('click', onRootClick);   // change / input 同理
+}
+```
+
+而其它页面（`overview.js`、`models.js`、`jobs.js`、`provider.js` 等）每次 `paint()` 都会 `$('#content').innerHTML = …` **整块替换**内容，`state.js` 的 `navigate()/loadPage()` 也不会保留 DOM。于是：
+
+1. 首次进「系统设置」：`#stRoot` 新建，`rootBound=false → true`，事件绑在**这一个** `#stRoot` DOM 节点上，一切正常；
+2. 切到「概览 / 模型管理」：`#content` 被整块换掉，`#stRoot` 连同它身上的监听器一起被丢弃（模块里的 `rootBound` 仍是 `true`）；
+3. 再切回「系统设置」：`#stRoot` 重建，但 `if (rootBound) return;` 直接跳过绑定 → **整页所有按钮/开关/输入框全部失效**（不光「选择文件…」，标签切换、保存设置、生成、改回 CPU 版、在线下载……全部无响应），只有纯链接跳转还能用。
+
+其它页面没这个问题，是因为它们用 `root.dataset.bound` 标记在**节点自身**上，重建后标记自然为空 → 会重新绑定；只有设置页用了跨页面存活的模块变量。
+
+**修复**：删除 `rootBound` 判重，改为每次 `ensureShell()` 重建 `#stRoot` 就重新绑定 `change / input / click`（注释说明原因）。
+
+**复现与验证**（8123 隔离服务 + 无头 Chrome + 手写 CDP 客户端，脚本 `rs_cdp_test2.mjs`）：依次执行「进系统设置 → 切概览 → 切回系统设置 → 点 `#gpuPkgBtn`（导入离线 GPU 安装包）→ 查 `#gpuPkgPick` 是否出现 → 点它并监听 `Fetch` 网络请求」：
+
+| 步骤 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 点「导入离线 GPU 安装包…」后面板是否展开 | `panel: false`（按钮无反应） | `panel: true` |
+| 面板内 `#gpuPkgPick`（选择文件…）是否存在 | 不存在（`pick missing`） | `pick: true, pickDisabled: false` |
+| 点「选择文件…」是否发出请求 | 无任何请求 | `POST /admin/api/pick-file` |
+
+另用脚本模拟 `ensureShell()` 的调用序列核对绑定次数：修复前 1 次（且是绑在已丢弃的旧节点上）→ 修复后 2 次（每次新建都绑）。
+
+### 14.2 根因二：后台 `pythonw` 弹的原生文件对话框不抢前台，被浏览器盖住
+
+即使事件绑定正常，现场还有第二层「看起来没反应」：网关是托盘常驻的 `pythonw.exe`（无控制台、非前台进程），`app/services/folder_picker.py` 用 PowerShell + WinForms 弹 `OpenFileDialog / FolderBrowserDialog` 时**没有 owner 窗体**，`ShowDialog()` 不会把窗口拉到最前。实测（关掉 Chrome 与其它窗口后复测）：对话框窗口确实创建了（`#32770`，标题与 `title` 一致），但 `GetForegroundWindow()` 仍是 `RetroSyn 模型服务 · 管理后台 - Google Chrome` —— 浏览器把弹窗整个盖住，用户以为按钮没反应；关掉浏览器再看任务栏才发现它一直挂在那。
+
+**修复**（`app/services/folder_picker.py`）：
+
+1. `_run_pick()` 由 `subprocess.run(..., timeout=)` 改为 `subprocess.Popen(...)`（`stdout/stderr=DEVNULL` + `no_window_kwargs()`，不再 `capture_output`），返回值语义不变（`{ok, path, reason, cancelled}`）；
+2. 新增 `_raise_dialog_when_ready(title, proc, max_wait=15.0)`：后台守护线程 `pick-dialog-raise` 每 0.12s 用 ctypes `EnumWindows` 找窗口，条件 = `IsWindowVisible` + `GetWindowThreadProcessId == proc.pid` + `GetClassNameW == "#32770"` + 标题包含 `title`；命中后 `AttachThreadInput(cur, fg_tid)` + `AttachThreadInput(cur, dlg_tid)` → `ShowWindow(SW_SHOW)` → `SetForegroundWindow` → `BringWindowToTop` → `SetFocus` → 解除 attach；每个句柄只置前一次；所有异常静默，失败不影响正常选择；
+3. `_PS` / `_PS_FILE` 两段 PowerShell 脚本里 `ShowDialog()` 改为 `ShowDialog($owner)`，`$owner` 是一个 `TopMost = $true`、`ShowInTaskbar = $false`、`Opacity = 0`、`StartPosition = 'CenterScreen'` 的不可见 `Form`，`finally` 中 `Close()/Dispose()`；
+4. `pick_folder()` / `pick_file()` 把 `title` 透传给 `_run_pick(..., title=t)` 供窗口标题匹配。
+
+**实测**（便携 `runtime/python.exe`，用后台 `pythonw` 方式调用，不复用 8123 旧进程内存）：
+
+| 场景 | 结果 |
+| --- | --- |
+| `pick_file(title="端到端验证")` 端到端（`pythonw`） | 对话框窗口出现（`#32770`，标题 `端到端验证`），`GetForegroundWindow()` = `端到端验证` ✅（修复前为 Chrome 标题） |
+| `_raise_dialog_when_ready("置前函数验证", p, 8)` 单测 | `foreground after helper: '置前函数验证'` ✅ |
+| `pythonw` 下 `pick_file` 找不到窗口时等待 | 文档轮询（窗口轮询）首次命中窗口约 1.74s（含 PowerShell 启动）；超时/取消返回 `{'ok': False, 'path': '', 'reason': 'cancelled', 'cancelled': True}` 语义不变 |
+
+> 注意：测试期间曾出现「点完立刻返回 `cancelled`」的假象，排查后确认是上一次测试遗留的模态对话框（`#32770`）仍占着焦点，新的 `ShowDialog` 被它挡住；结束残留进程/发 `WM_CLOSE` 后一切正常。测试脚本已全部清理。
+
+### 14.3 验证与变更文件
+
+- `./runtime/python.exe -m py_compile app/services/folder_picker.py` 通过；`node --input-type=module --check < app/admin_ui/pages/settings.js` 通过；
+- CDP 复测（见 §14.1 表格）：切页回来后按钮恢复，`POST /admin/api/pick-file` 正常发出；
+- 无头 Chrome / 测试服务 / 残留对话框进程均已清理；
+- 变更文件：
+  - `app/admin_ui/pages/settings.js`（删除 `rootBound` 判重，每次重建 `#stRoot` 都重新绑定事件）；
+  - `app/services/folder_picker.py`（`Popen` + `_raise_dialog_when_ready` 置前 + PowerShell 脚本 TopMost owner 窗体 + `title` 透传）；
+  - 本文件 §14。
+
+### 14.4 现场更新提示
+
+1. `git pull` 后**重启网关/托盘进程**（`folder_picker.py` 是后端模块，旧进程内存里还是旧代码；`settings.js` 是静态文件随取随新，`/admin` 的静态资源已带 `Cache-Control: no-store`，普通刷新即可）；
+2. 浏览器 `Ctrl+F5` 强刷一次，再进「系统设置」→ 运行环境 → 导入离线 GPU 安装包 → 选择文件…，对话框会自动弹到最前；
+3. 若某次仍看不到弹窗，先按 `Alt+Tab` 或看任务栏是否有「选择文件」对话框（说明置前被系统前台锁拒绝了，重新点一次即可）。

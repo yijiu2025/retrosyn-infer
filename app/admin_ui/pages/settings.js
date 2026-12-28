@@ -260,15 +260,15 @@ function startMdImpPoll() {
 
 /* ---------- 渐进加载 ---------- */
 let loadBatch = 0;
-let rootBound = false;
 
 function ensureShell() {
   if ($('#stRoot')) return;
   const box = $('#content');
   if (!box) return;
   box.innerHTML = '<div id="stRoot"><div id="stTabs"></div><div id="stBody"></div></div>';
-  if (rootBound) return;
-  rootBound = true;
+  // 每次 shell 重建都必须重新绑定：切到其它页面时 #content 被整块换掉，
+  // #stRoot 已不在文档中；若再用模块级 rootBound 判重会跳过绑定，
+  // 回来后所有按钮（选择文件 / 保存 / 标签切换…）都无响应。
   const root = $('#stRoot');
   root.addEventListener('change', e => {
     const el = e.target;
@@ -331,7 +331,6 @@ export async function load() {
       });
     })
     .catch(err => { if (live() && !cur.values) commit({ ...cur, _loading: false, _bootError: err.message || '加载失败' }); });
-
   const pFeedback = api('/admin/api/feedback')
     .then(fb => done({ feedback: fb }))
     .catch(() => {});
