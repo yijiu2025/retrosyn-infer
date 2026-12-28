@@ -150,12 +150,17 @@ def _worker(key: str, force: bool) -> None:
     dm = model_import._download_module()
     t0 = time.time()
     last_emit = [0.0]
+    proxy_used = [""]  # 从 "[代理] 使用出口：xxx" 行解析，用于在下载进度里显示当前出口
 
     def _log_fn(msg: str) -> None:
         _log(str(msg).rstrip())
         low = str(msg).strip()
         if low.startswith("[来源]"):
             _set(detail="下载源：" + low[len("[来源]"):].strip()[:160])
+        elif low.startswith("[代理]"):
+            _set(detail=low[:160])
+            if "使用出口：" in low:
+                proxy_used[0] = low.split("使用出口：", 1)[1].split("；", 1)[0].strip()
         elif low.startswith("[解压]"):
             _set(phase="extracting", percent=93.0, detail=low)
         elif low.startswith("[完成]"):
@@ -180,9 +185,10 @@ def _worker(key: str, force: bool) -> None:
                 detail_s = f"已下载 {done_b / 1073741824:.2f} GB / 共 {total_seen / 1073741824:.2f} GB"
             else:
                 detail_s = f"已下载 {done_b / 1048576.0:.1f} MB / 共 {total_seen / 1048576.0:.1f} MB"
+            outlet = f" · 经 {proxy_used[0]}" if proxy_used[0] and proxy_used[0] != "直连" else ""
             _set(phase="downloading", percent=round(min(90.0, pct), 1), bytes_done=int(done_b),
                  bytes_total=int(total_seen), speed_bps=round(speed, 0),
-                 detail=detail_s + (f" · {speed / 1048576.0:.1f} MB/s" if speed else ""))
+                 detail=detail_s + (f" · {speed / 1048576.0:.1f} MB/s" if speed else "") + outlet)
         elif phase == "extracting":
             done_b, total_b = float(done or 0), float(total or 0)
             now = time.time()
@@ -215,6 +221,9 @@ def _worker(key: str, force: bool) -> None:
             threads=6, force=force,
             log=_log_fn, on_progress=_on_progress, cancel=_CANCEL.is_set,
         )
+        if _CANCEL.is_set():
+            # 取消请求到达时恰好收尾：按取消处理，不把结果标成成功/失败
+            raise getattr(dm, "_Cancelled", RuntimeError)()
         elapsed = time.time() - t0
         if out.get("ok") == "skipped":
             _log(f"{key} 已安装，无需重复下载：{out.get('target')}")
@@ -235,6 +244,6 @@ def _worker(key: str, force: bool) -> None:
     except Exception as exc:  # noqa: BLE001
         msg = (getattr(exc, "message", None) or str(exc) or type(exc).__name__).strip()
         _log("下载失败：" + msg[:400])
-        _set(running=False, phase="error", result="failed", error=msg[:500],
+        _set(running=False, phase="error", result="failed", error=msg[:900],
              done_at=time.time(), detail="下载失败：" + msg[:200])
         _invalidate(key)

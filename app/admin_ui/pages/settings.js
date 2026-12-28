@@ -124,7 +124,8 @@ function mdStatusHtml() {
       (dl.result === 'skipped' ? '模型 ' + esc(dl.key || '') + ' 已安装，无需重复下载。'
         : '模型 ' + esc(dl.label || dl.key || '') + ' 下载并安装完成：' + esc(dl.detail || '') + '。可到「模型管理」加载。') + '</div>';
   } else if (dl.result === 'failed') {
-    html += '<div class="banner err" style="display:block;margin:12px 0 0">下载失败：' + esc(dl.error || dl.detail || '未知错误') +
+    html += '<div class="banner err" style="display:block;margin:12px 0 0"><div style="white-space:pre-wrap;word-break:break-word">下载失败：' +
+      esc(dl.error || dl.detail || '未知错误') + '</div>' +
       '<div class="small" style="margin-top:4px">可重试「在线下载」（已下载分片会续传），或用「选择 zip 安装」导入离线压缩包。</div></div>';
   } else if (dl.result === 'cancelled') {
     html += '<div class="banner warn" style="display:block;margin:12px 0 0">已取消下载，分片已保留，可随时重试续传。</div>';

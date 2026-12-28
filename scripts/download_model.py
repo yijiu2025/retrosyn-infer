@@ -5,12 +5,15 @@
 模型权重体积在 272MB ~ 4.3GB 之间，不随 git 仓库分发（`.gitignore` 已忽略 models/）。
 本脚本提供两条路：
 
-  1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（自动在可用源间切换，
-     优先 ndownloader.figshare.com；被 WAF 拦截的 figshare.com 入口会自动跳过）；
+  1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（自动在可用源与网络出口间切换，
+     优先 ndownloader.figshare.com；figshare 会按来源 IP 直接拒绝（HTTP 403），
+     脚本会自动尝试环境变量代理、Windows 系统代理设置、本机常见代理端口与直连）；
   2) 已有压缩包时直接从本地 zip 导入（--from-zip），适合用浏览器/网盘下好的情况。
 
 自建镜像/分发给其他用户：设环境变量 RETROSIN_MODEL_MIRROR="https://your-host/{name}"
 （占位符 {key} {fid} {name}，多个用分号分隔），或 --url <地址> 指定单次下载源。
+指定网络出口：--proxy http://127.0.0.1:7897 或环境变量 RETROSIN_MODEL_PROXY（多个用分号分隔）；
+--no-proxy 强制直连。
 
 用法（在 model-backend 目录下执行）：
 
@@ -27,14 +30,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -100,6 +106,11 @@ FIGSHARE_URL = FIGSHARE_HOSTS[0]  # 兼容旧引用
 #: 自建镜像模板（可选）。设置后优先于官方源；支持 {key} / {fid} / {name} 占位符，
 #: 例如 https://models.example.com/retrosyn/{name} 或 http://1.2.3.4/files/{fid}。
 MIRROR_ENV = "RETROSIN_MODEL_MIRROR"
+#: 指定下载代理（可选，优先于自动探测）：http://host:port，多个用分号分隔；设为 direct/none 强制直连。
+PROXY_ENV = "RETROSIN_MODEL_PROXY"
+_DIRECT_ALIASES = {"direct", "none", "off", "no", "-"}
+#: 自动探测本机代理端口（Clash / V2Ray / 其他常见 HTTP 代理端口）
+AUTO_PROXY_PORTS: Tuple[int, ...] = (7897, 7890, 7891, 10809, 1080, 2080, 8118)
 MD5_CHUNK = 4 * 1024 * 1024
 
 
@@ -169,13 +180,274 @@ class _Progress:
         sys.stdout.flush()
 
 
-def _open_range(url: str, start: int, end: int, timeout: float = 30.0):
+# --------------------------------------------------------------------------- 网络出口（代理 / 直连）
+# 背景（2026-12 实测）：figshare 会按来源 IP 直接返回 HTTP 403（Server: awselb/2.0，无 WAF 挑战页），
+# 同一台机器上「开系统代理」能下、「关掉系统代理」就 403。urllib 只吃 HTTP_PROXY/HTTPS_PROXY 环境变量，
+# 不会读 Windows「系统代理」设置，也不会自动发现本机正在运行的代理，所以这里统一做出口解析：
+#   显式 --proxy / RETROSIN_MODEL_PROXY > 环境变量代理 > 注册表 ProxyServer > 本机常见代理端口 > 直连。
+# 得到的出口一律是「完整代理 URL」，直连用 "direct" 表示（不走系统代理）。
+_PROXY_CTX = threading.local()      # 当前线程使用的出口（供 _open_range / _download_single 等读取）
+_PROXY_CACHE: Dict[str, Dict[str, object]] = {}
+_PROXY_LOCK = threading.Lock()
+_DIRECT = "direct"
+_PROXY_PROBE_URL = "https://ndownloader.figshare.com/files/59511926"
+
+
+def _norm_proxy(raw: object, default_scheme: str = "http") -> str:
+    """把 host:port / http://host:port 等归一化成「代理 URL」；空值或 direct 返回 ""。"""
+    s = str(raw or "").strip()
+    if not s or s.lower() in _DIRECT_ALIASES:
+        return ""
+    if "://" not in s:
+        s = ("socks5h://" if default_scheme == "socks5" else "http://") + s
+    try:
+        parts = urllib.parse.urlsplit(s)
+        if not parts.hostname or not parts.port:
+            return ""
+    except ValueError:
+        return ""
+    return s
+
+
+def _split_proxy_spec(raw: str) -> List[str]:
+    out: List[str] = []
+    for item in str(raw or "").split(";"):
+        item = item.strip()
+        if item:
+            out.append(item)
+    return out
+
+
+def _env_proxy_values() -> List[str]:
+    """环境变量里的代理（优先）；设置 RETROSIN_MODEL_PROXY=direct 时由调用方短路。"""
+    try:
+        g = urllib.request.getproxies()
+    except Exception:  # noqa: BLE001
+        g = {}
+    vals: List[str] = []
+    for scheme in ("https", "http"):
+        v = g.get(scheme)
+        if v:
+            v = str(v)
+            vals.append(v if "://" in v else "http://" + v)
+    return vals
+
+
+def _registry_proxy_values(include_disabled: bool = True) -> List[str]:
+    """Windows「系统代理」注册表设置里的 ProxyServer（ProxyEnable=0 时仅作候选，默认不算数）。"""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg  # type: ignore[import-not-found]
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        try:
+            try:
+                enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
+            except OSError:
+                enabled = 0
+            if not enabled and not include_disabled:
+                return []
+            try:
+                raw = str(winreg.QueryValueEx(key, "ProxyServer")[0])
+            except OSError:
+                return []
+        finally:
+            winreg.CloseKey(key)
+    except Exception:  # noqa: BLE001
+        return []
+    out: List[str] = []
+    for item in raw.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            scheme, addr = item.split("=", 1)
+            scheme = scheme.strip().lower()
+            out.append(_norm_proxy(addr.strip(), "socks5" if scheme in ("socks", "socks5") else "http"))
+        else:
+            out.append(_norm_proxy(item))
+    return [p for p in out if p]
+
+
+def _tcp_to_http_proxy(proxy: str) -> str:
+    """不可用出口的兄弟候选（socks5h://127.0.0.1:7897 探测失败时可再试 http://127.0.0.1:7897）。"""
+    try:
+        p = urllib.parse.urlsplit(proxy)
+    except ValueError:
+        return ""
+    if p.scheme in ("socks5h", "socks5") and p.hostname and p.port:
+        return f"http://{p.hostname}:{p.port}"
+    return ""
+
+
+def _local_proxy_candidates() -> List[str]:
+    """本机常见代理端口的候选（http 优先，再 socks5h；只要端口在监听就当作候选）。"""
+    out: List[str] = []
+    for port in AUTO_PROXY_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+                pass
+        except OSError:
+            continue
+        # 先 http：探测更快，且多数本地代理软件（Clash / mihomo / v2rayN 等）都直接监听 HTTP
+        out.append(f"http://127.0.0.1:{port}")
+        out.append(f"socks5h://127.0.0.1:{port}")
+    return out
+
+
+def _probe_proxy(proxy: str, url: str, timeout: float = 8.0) -> bool:
+    """用一次极小的 Range 请求验证「该出口」能否拿到 figshare 数据（206/200 即视为可用）。"""
+    if not proxy or proxy == _DIRECT:
+        return False
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept": "*/*", "Range": "bytes=0-0",
+    })
+    try:
+        with _proxy_opener(proxy).open(req, timeout=timeout) as resp:
+            return resp.status in (200, 206)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _probe_direct(url: str, timeout: float = 8.0) -> bool:
+    """直连探测（绕开一切环境变量代理）：能拿到 200/206 才算可用。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept": "*/*", "Range": "bytes=0-0",
+    })
+    try:
+        with _direct_opener().open(req, timeout=timeout) as resp:
+            return resp.status in (200, 206)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _proxy_for_url(proxy: str, url: str) -> str:
+    """本地 / 内网 / loopback 目标不走代理（与 NO_PROXY 语义一致，也避免把本地镜像绕进代理）。"""
+    if not proxy or proxy == _DIRECT:
+        return ""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if host in ("localhost", "localhost.") or host.endswith(".local"):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return ""
+    except ValueError:
+        pass
+    return proxy
+
+
+def _direct_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _proxy_opener(proxy: str) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+
+
+def resolve_proxies(proxy_spec: str = "", url: str = _PROXY_PROBE_URL,
+                    use_cache: bool = True, first_only: bool = False) -> List[str]:
+    """解析并实测可用的网络出口，返回「可用出口列表」（第一项优先；元素是代理 URL 或 "direct"）。
+
+    顺序：显式 proxy_spec / RETROSIN_MODEL_PROXY > 环境变量代理 > 注册表 ProxyServer（即使 ProxyEnable=0 也作候选）
+          > 本机常见代理端口（仅监听中的） > direct。
+    每个候选都会用一次 Range: bytes=0-0 探测目标地址；能拿到 206/200 的才算可用。
+    first_only=True 时找到第一个可用出口就立即返回（启动下载/给出错误提示时用，避免不必要的串行探测）。
+    全部都不通时仍返回 ["direct"]（由调用方报错并给出可操作提示）。
+    """
+    raw = str(proxy_spec or "").strip()
+    if not raw:
+        raw = (os.environ.get(PROXY_ENV) or "").strip()
+    force_direct = raw.lower() in _DIRECT_ALIASES
+    cache_key = f"{raw}\n{url}"
+    if use_cache:
+        with _PROXY_LOCK:
+            hit = _PROXY_CACHE.get(cache_key)
+        if hit is not None:
+            return list(hit["list"])  # type: ignore[arg-type]
+    cands: List[str] = []
+
+    def _add(cand: str) -> None:
+        if cand and cand not in cands:
+            cands.append(cand)
+
+    if force_direct:
+        cands = [_DIRECT]
+    else:
+        for item in _split_proxy_spec(raw):
+            _add(_norm_proxy(item))
+        for item in _env_proxy_values():
+            _add(_norm_proxy(item))
+        for item in _registry_proxy_values(include_disabled=True):
+            _add(item)
+        for item in _local_proxy_candidates():
+            _add(item)
+        _add(_DIRECT)
+    usable: List[str] = []
+    for c in cands:
+        if c == _DIRECT:
+            ok = _probe_direct(url, timeout=10.0) or _probe_direct(url, timeout=12.0)
+            if ok:
+                usable.append(_DIRECT)
+                if first_only:
+                    break
+            continue
+        ok = _probe_proxy(c, url, timeout=10.0) or _probe_proxy(c, url, timeout=12.0)
+        if not ok:
+            alt = _tcp_to_http_proxy(c)
+            if alt and alt not in cands and (_probe_proxy(alt, url, timeout=10.0) or _probe_proxy(alt, url, timeout=12.0)):
+                c = alt
+                ok = True
+        if ok:
+            usable.append(c)
+            if first_only:
+                break
+    if not usable:
+        usable = [_DIRECT]
+    if use_cache:
+        with _PROXY_LOCK:
+            _PROXY_CACHE[cache_key] = {"list": usable, "t": time.time()}
+    return list(usable)
+
+def _clear_proxy_cache() -> None:
+    with _PROXY_LOCK:
+        _PROXY_CACHE.clear()
+
+
+def _use_proxy(proxy: str) -> None:
+    _PROXY_CTX.proxy = str(proxy or "")
+
+
+def current_proxy() -> str:
+    """当前线程正在使用的出口（"" 表示直连）。"""
+    return str(getattr(_PROXY_CTX, "proxy", "") or "")
+
+
+def _opener(url: str, proxy: Optional[str] = None) -> urllib.request.OpenerDirector:
+    p = current_proxy() if proxy is None else str(proxy or "")
+    p = _proxy_for_url(p, url)
+    return _proxy_opener(p) if p else _direct_opener()
+
+
+def _proxy_label(proxy: str) -> str:
+    return "直连" if not proxy or proxy == _DIRECT else proxy
+
+
+def _open_range(url: str, start: int, end: int, timeout: float = 30.0,
+                proxy: Optional[str] = None):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
         "Accept": "*/*",
         "Range": f"bytes={start}-{end}",
     })
-    return urllib.request.urlopen(req, timeout=timeout)
+    return _opener(url, proxy).open(req, timeout=timeout)
+
 
 
 def candidate_urls(meta: Dict[str, object], override: str = "") -> List[str]:
@@ -210,36 +482,62 @@ def candidate_urls(meta: Dict[str, object], override: str = "") -> List[str]:
     return out
 
 
-def _pick_source(urls: List[str], expected_mb: float = 0.0) -> Tuple[str, int, bool]:
-    """依次探测候选地址：返回第一个可下载（Range 206 或 200 且非 WAF 空响应）的源。
+def _pick_source(urls: List[str], expected_mb: float = 0.0,
+                 proxy: Optional[str] = None) -> Tuple[str, int, bool]:
+    """依次探测候选地址：返回第一个可下载（Range 206/200，且不是区域/风控拦截页）的源。
 
     全部失败时抛出最后一个可读错误。
     """
     last_err: Optional[Exception] = None
     for i, url in enumerate(urls):
         try:
-            total, range_ok = probe_total(url)
+            total, range_ok = probe_total(url, proxy=proxy)
             if total <= 0 and not range_ok:
-                raise RuntimeError("返回空响应（可能是 WAF 拦截）")
+                raise RuntimeError("返回空响应（可能被下载站风控拦截）")
             if i > 0:
                 print(f"[下载源] 官方源不可用，已切换到备选：{url}")
             return url, total, range_ok
         except Exception as exc:  # noqa: BLE001
             last_err = exc
-            print(f"[下载源] 探测失败：{url} → {exc}")
+            first = str(exc).splitlines()[0].strip() if str(exc).strip() else type(exc).__name__
+            print(f"[下载源] 探测失败：{url} → {first}")
     assert last_err is not None
     raise last_err
 
 
-def probe_total(url: str) -> Tuple[int, bool]:
-    """探测总大小与是否支持 Range。返回 (total, range_ok)。
-
-    注意：figshare 的 WAF 用 HTTP **202 Accepted** + 空 body 作为人机校验/拦截响应，
-    此时不能当成「空文件」继续下载（否则会得到 0 字节 zip），直接给出可操作提示。
-    """
+def _proxy_advice_text() -> str:
+    """给用户的代理设置建议：先说明当前出口，再给出可操作步骤。"""
+    cur = current_proxy()
+    lines: List[str] = []
+    if cur and cur != _DIRECT:
+        lines.append(f"当前使用的网络出口：{cur}（仍失败可换一个代理重试，或加 --no-proxy 直连）")
+    else:
+        lines.append("当前为直连（未使用代理）")
+    usable: List[str] = []
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", "Range": "bytes=0-0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        # 复用本轮 install_model 开始时清空、随后探测填充的缓存，避免每条失败信息都重新扫一遍本机端口
+        usable = [p for p in resolve_proxies(first_only=True) if p != _DIRECT]
+    except Exception:  # noqa: BLE001
+        usable = []
+    if usable:
+        lines.append(f"· 已探测到本机可用代理：{usable[0]}")
+        lines.append(f"    重新执行并加 --proxy {usable[0]}，或设环境变量 {PROXY_ENV}={usable[0]}，管理后台网关进程也会自动探测")
+    else:
+        lines.append(f"· 未探测到本机可用代理：请先启动代理软件（如 Clash / mihomo），或用 --proxy http://127.0.0.1:7897 指定代理地址")
+    return "\n".join(lines)
+
+
+def probe_total(url: str, proxy: Optional[str] = None, timeout: float = 30.0) -> Tuple[int, bool]:
+    """探测总大小与是否支持 Range。返回 (total, range_ok)。
+    注意：
+    - figshare 会按来源 IP 直接返回 HTTP **403**（Server: awselb/2.0；不是风控挑战，换 UA/Range 都无效），
+      此时需要换一个网络出口（--proxy / RETROSIN_MODEL_PROXY / 镜像 / 浏览器下载）；
+    - figshare 的网页入口偶尔会返回 HTTP **202 Accepted** + 空 body（人机校验/拦截响应），
+      此时不能当成「空文件」继续下载（否则会得到 0 字节 zip），直接给出可操作提示。
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", "Range": "bytes=0-0"})
+    try:
+        with _opener(url, proxy).open(req, timeout=timeout) as resp:
             if resp.status == 202:
                 raise RuntimeError(_waf_hint(202, url))
             if resp.status == 206:
@@ -258,12 +556,24 @@ def probe_total(url: str) -> Tuple[int, bool]:
 
 
 def _waf_hint(code: int, url: str) -> str:
+    """202（风控挑战页）/ 403（按来源 IP 的地域封锁）时的可操作提示。"""
+    if code == 403:
+        return (
+            "下载源返回 HTTP 403（figshare 按来源 IP 限制访问，不是压缩包问题；"
+            "直连被拒、开代理通常可下）。已尝试全部官方地址。\n"
+            f"  {_proxy_advice_text()}\n"
+            "  或改用浏览器打开下面地址下载 zip 后再导入：\n"
+            f"    https://ndownloader.figshare.com/files/<fid>  （原始地址：{url}）\n"
+            "    python scripts/download_model.py --model <key> --from-zip <zip路径>\n"
+            f"  或自建镜像：设环境变量 {MIRROR_ENV}=<你的镜像地址模板>，或 --url <地址>"
+        )
     return (
-        f"下载源返回 HTTP {code}（figshare 的 WAF 拦截了脚本直连）。"
-        "已尝试全部官方地址；请改用浏览器打开下面地址下载 zip，再执行："
+        f"下载源返回 HTTP {code}（下载站风控/人机校验拦截了脚本请求）。"
+        "已尝试全部官方地址；可换一个网络出口重试，或改用浏览器打开下面地址下载 zip，再执行："
         f"\n    python scripts/download_model.py --model <key> --from-zip <zip路径>"
         f"\n  可用下载地址：https://ndownloader.figshare.com/files/<fid>"
         f"\n  或自建镜像：设置环境变量 {MIRROR_ENV}=<你的镜像地址模板>，或 --url <地址>"
+        f"\n  {_proxy_advice_text()}"
         f"\n  原始地址：{url}"
     )
 
@@ -280,7 +590,7 @@ class _Cancelled(Exception):
 
 
 def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress,
-                    cancel=None) -> None:
+                    cancel=None, proxy: Optional[str] = None) -> None:
     expected = end - start + 1
     for attempt in range(RETRIES):
         have = path.stat().st_size if path.is_file() else 0
@@ -289,7 +599,7 @@ def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress,
         if have > 0 and attempt == 0:
             prog.add(have)  # 续传：把已落盘的部分计入进度
         try:
-            with _open_range(url, start + have, end) as resp:
+            with _open_range(url, start + have, end, proxy=proxy) as resp:
                 if resp.status != 206:
                     raise RuntimeError(f"服务器未按分片返回（HTTP {resp.status}），无法断点续传")
                 with path.open("ab" if have else "wb") as fh:
@@ -316,7 +626,8 @@ def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress,
             time.sleep(1.5 * (attempt + 1))
 
 
-def _download_single(url: str, path: Path, prog: _Progress, cancel=None) -> None:
+def _download_single(url: str, path: Path, prog: _Progress, cancel=None,
+                     proxy: Optional[str] = None) -> None:
     for attempt in range(RETRIES):
         have = path.stat().st_size if path.is_file() else 0
         headers = {"User-Agent": UA, "Accept": "*/*"}
@@ -324,7 +635,7 @@ def _download_single(url: str, path: Path, prog: _Progress, cancel=None) -> None
             headers["Range"] = f"bytes={have}-"
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _opener(url, proxy).open(req, timeout=60) as resp:
                 if getattr(resp, "status", 200) in (202, 403):
                     raise RuntimeError(_waf_hint(resp.status, url))
                 if have and resp.status != 206:
@@ -352,11 +663,26 @@ def _download_single(url: str, path: Path, prog: _Progress, cancel=None) -> None
             time.sleep(1.5 * (attempt + 1))
 
 
+def _overall_timeout(total: float, done: int, speed: float) -> float:
+    """根据剩余量与当前速度估算下载总时限：正常 6 线程给 1.6 倍余量；慢速代理给足时间。
+
+    下限 12 分钟（覆盖 272MB / 0.38MB/s ≈ 12 分钟），上限 24 小时；速度为 0 时按 ~15KB/s 估。
+    """
+    bytes_left = max(0.0, total - done)
+    est = bytes_left / max(speed, 15728.64)  # 1.5 KB/s 下限，避免除零/极小值
+    return max(720.0, min(86400.0, est * 1.6))
+
+
 def download(url: str, dest: Path, threads: int, label: str,
-             on_progress=None, cancel=None) -> None:
-    """下载到 dest。on_progress("downloading", done, total, speed_bps) / cancel()->bool 可选（管理后台用）。"""
+             on_progress=None, cancel=None, proxy: Optional[str] = None) -> None:
+    """下载到 dest。on_progress("downloading", done, total, speed_bps) / cancel()->bool 可选（管理后台用）。
+
+    proxy 为空时使用当前线程已选定的出口（current_proxy()）；"direct" 表示强制直连。
+    支持断点续传（分片保留在 <dest>.parts/），总时限按当前速度与剩余量动态计算。
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    total, range_ok = probe_total(url)
+    eff_proxy = current_proxy() if proxy is None else str(proxy or "")
+    total, range_ok = probe_total(url, proxy=eff_proxy)
     prog = _Progress(total, label)
     if on_progress is not None:
         orig_add = prog.add
@@ -371,14 +697,14 @@ def download(url: str, dest: Path, threads: int, label: str,
         if on_progress is not None:
             on_progress("downloading", prog.done, prog.total, prog.done / max(0.1, time.time() - prog._t0))
 
-    if total <= 0 or not range_ok or threads <= 1 or total < 2 * CHUNK:
+    n = max(1, min(threads, 8))
+    if total <= 0 or not range_ok or n <= 1 or total < 2 * CHUNK:
         prog.render()
-        _download_single(url, dest, prog, cancel=cancel)
+        _download_single(url, dest, prog, cancel=cancel, proxy=eff_proxy)
         prog.render()
         _noop_prog()
         sys.stdout.write("\n")
         return
-    n = max(2, min(threads, 8))
     chunk = (total + n - 1) // n
     parts = dest.parent / (dest.name + ".parts")
     parts.mkdir(parents=True, exist_ok=True)
@@ -390,9 +716,25 @@ def download(url: str, dest: Path, threads: int, label: str,
             break
         jobs.append((parts / f"part-{i:02d}", s, e))
     prog.render()
+    t0 = time.time()
     try:
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            futures = [pool.submit(_download_range, url, p, s, e, prog, cancel) for p, s, e in jobs]
+            futures = [pool.submit(_download_range, url, p, s, e, prog, cancel, eff_proxy) for p, s, e in jobs]
+            while True:
+                if all(f.done() for f in futures):
+                    break
+                if cancel is not None and cancel():
+                    raise _Cancelled()
+                speed = prog.done / max(1e-6, time.time() - t0)
+                budget = _overall_timeout(total, prog.done, speed)
+                if time.time() - t0 > budget:
+                    for f in futures:
+                        f.cancel()
+                    raise RuntimeError(
+                        f"下载超时：已下载 {prog.done / 1048576:.1f} / {total / 1048576:.1f} MB，"
+                        f"最近速度 {speed / 1048576:.2f} MB/s（分片已保留，可重试续传；"
+                        f"若经代理过慢，建议改用镜像或浏览器下载 zip 后导入）")
+                time.sleep(0.25)
             for fut in futures:
                 fut.result()
     except _Cancelled:
@@ -503,7 +845,7 @@ class _NullLogger:
 
 def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = "",
                   threads: int = DEFAULT_THREADS, force: bool = False, keep_zip: bool = False,
-                  no_checksum: bool = False, check: bool = False,
+                  no_checksum: bool = False, check: bool = False, proxy: str = "",
                   log: Optional[Any] = None, on_progress: Optional[Any] = None,
                   cancel: Optional[Any] = None) -> Dict[str, Any]:
     """单模型安装（下载 → 校验 → 解压 → 校验权重），供脚本与 Web 管理后台共用。
@@ -511,6 +853,8 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
     返回 {"key", "ok" ("ok"|"skipped"|"error"), "target", "zip_path", "error"}。
     log(msg) 写日志；on_progress(phase, done, total, detail) 汇报阶段进度；
     cancel()->bool 返回 True 时中止（下载/解压/校验均会尽快退出）。
+    proxy: 显式代理（如 http://127.0.0.1:7897，多个用 ; 分隔；direct/none 强制直连）；
+           为空时自动解析（RETROSIN_MODEL_PROXY > 环境变量 > 系统代理设置 > 本机常见代理端口 > 直连）。
     取消时抛 _Cancelled；其他失败抛 RuntimeError/ValueError（消息为中文可读文本）。
     """
     emit = log if log is not None else _NullLogger()
@@ -545,13 +889,45 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
         zip_path = DL_DIR / f"{dirname}.zip"
         if force and zip_path.exists():
             zip_path.unlink()
+        # ---- 网络出口解析：显式 --proxy / RETROSIN_MODEL_PROXY / 环境变量 / 系统代理 / 本机代理端口 / 直连
+        try:
+            _clear_proxy_cache()
+            usable = resolve_proxies(proxy, first_only=True)
+        except Exception:  # noqa: BLE001
+            usable = [_DIRECT]
+        chosen = usable[0] if usable else _DIRECT
+        _use_proxy(chosen)
+        emit(f"[代理] 使用出口：{_proxy_label(chosen)}")
         emit(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{threads} 线程，共 {len(urls)} 个候选源）")
         prog("probing", 0, int(meta.get("zip_bytes") or 0), "正在探测可用下载源…")
-        url_sel, total, _range_ok = _pick_source(urls)
+        try:
+            url_sel, total, _range_ok = _pick_source(urls)
+        except Exception as first_exc:  # noqa: BLE001
+            # 当前出口失败（例如直连被 figshare 403）时，再探测本机是否有可用代理，有就换过去重试一次
+            alt = ""
+            try:
+                _clear_proxy_cache()
+                for cand in resolve_proxies(proxy, url=urls[0], first_only=True):
+                    if cand != chosen and cand not in ("", _DIRECT):
+                        alt = cand
+                        break
+                    if cand == _DIRECT and chosen != _DIRECT:
+                        alt = _DIRECT
+                        break
+            except Exception:  # noqa: BLE001
+                alt = ""
+            if alt:
+                emit(f"[代理] 当前出口（{_proxy_label(chosen)}）不可用，改用：{_proxy_label(alt)}")
+                _use_proxy(alt)
+                chosen = alt
+                url_sel, total, _range_ok = _pick_source(urls)
+            else:
+                raise first_exc
         if total and int(meta["zip_bytes"]) and total != int(meta["zip_bytes"]):
             emit(f"[提示] 源报告大小 {total} 与官方 {meta['zip_bytes']} 不一致，仍继续下载并做 MD5 校验")
         emit(f"[来源] {url_sel}")
-        prog("downloading", 0, total or int(meta.get("zip_bytes") or 0), f"正在下载（{threads} 线程）：{url_sel}")
+        prog("downloading", 0, total or int(meta.get("zip_bytes") or 0),
+             f"正在下载（{threads} 线程，{_proxy_label(chosen)}）：{url_sel}")
         download(url_sel, zip_path, threads, label, on_progress=on_progress, cancel=cancel)
         if cancelled():
             raise _Cancelled()
@@ -590,6 +966,7 @@ def install_one(key: str, models_dir: Path, args: argparse.Namespace) -> int:
             keep_zip=args.keep_zip,
             no_checksum=args.no_checksum,
             check=args.check,
+            proxy=getattr(args, "proxy", "") or "",
             log=print,
         )
         return 0
@@ -618,6 +995,10 @@ def main() -> int:
     ap.add_argument("--models-dir", default="", help="模型权重目录（默认取 Web 设置 / <应用目录>/models）")
     ap.add_argument("--from-zip", default="", help="从本地 zip 导入（不联网下载）")
     ap.add_argument("--url", default="", help="自定义下载地址（覆盖官方自动选源）")
+    ap.add_argument("--no-proxy", dest="proxy", action="store_const", const="direct", default="",
+                    help="强制直连（不走任何代理；默认会自动尝试本机代理）")
+    ap.add_argument("--proxy", dest="proxy", default="",
+                    help="指定下载代理，如 http://127.0.0.1:7897（多个用 ; 分隔；设为 direct 等同 --no-proxy）")
     ap.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="分片下载线程数（默认 6）")
     ap.add_argument("--force", action="store_true", help="已安装也重新下载/解压")
     ap.add_argument("--keep-zip", action="store_true", help="下载后保留压缩包")
@@ -637,6 +1018,13 @@ def main() -> int:
             for u in candidate_urls({**meta, "key": key}, args.url):
                 print(f"  {u}")
             print()
+        print("网络出口（探测可用后按优先顺序使用；--proxy / --no-proxy 可强制指定）：")
+        try:
+            _clear_proxy_cache()
+            for p in resolve_proxies(args.proxy or ""):
+                print(f"  {_proxy_label(p)}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  探测失败：{exc}")
         return 0
 
     keys: List[str] = []

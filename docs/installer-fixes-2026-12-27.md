@@ -1085,3 +1085,94 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 1. `git pull` 后**重启网关/托盘进程**（`bootstrap.py`、`model_import.py`、`admin.py`、`torch_probe.py` 都是后端模块，旧进程内存里还是旧代码）；
 2. 浏览器 `Ctrl+F5` 强刷一次（静态资源版本已升到 `0.4.0`）；
 3. 进「系统设置 → 运行环境」，点 PyTorch 版本切换器的另一态，会先显示设备/环境逐项检查结果，通过后再确认切换；模型 zip 导入（两处入口）选完文件会自动预检。
+
+---
+
+## 16. figshare 403（按来源 IP 的地域限制）与下载自动选代理（2026-12-28）
+
+### 16.1 现象与根因（实测证据）
+
+用户反馈「开了美国梯子才可以正常下载，不然就报错：下载源返回 HTTP 403（figshare 的 WAF 拦截了脚本直连）」，关梯子后要求修复并实测。逐项排查结论：
+
+| 检查项 | 结果 |
+| --- | --- |
+| 直连 `ndownloader.figshare.com / api.figshare.com / figshare.com` 全部分解 IP | 一律 `HTTP 403`，响应头 `Server: awselb/2.0`、`Content-Length: 118`，body 为 `<html><head><title>403 Forbidden</title></head>…` |
+| 换 UA（Chrome）、换 Range（`bytes=0-0`）、改 HEAD/GET、带 Referer | 仍 403 → **与 UA / Range 无关，不是 WAF 挑战**（原提示文案归因错误） |
+| `curl --noproxy '*'`（Windows Schannel） | 同样 403；偶发 TLS handshake / read timeout |
+| 本机 `verge-mihomo.exe`（Clash Verge / mihomo 内核） | **仍在监听 `127.0.0.1:7897`**；Windows 注册表 `ProxyEnable=0`（系统代理开关已关）、`ProxyServer=127.0.0.1:7897` |
+| 走 `http://127.0.0.1:7897` 探测 | `Range: bytes=0-0` → `206`，`Content-Range: bytes 0-0/284852815` |
+| 走会话内环境变量 `HTTP(S)_PROXY=http://127.0.0.1:64830`（沙箱代理） | 对 figshare 也是 403（但对 `api.github.com` 正常） |
+| `figshare` 真实存储 | 302 跳转 Cloudflare R2 预签名 URL（`X-Amz-Expires=10`，10 秒过期；无签名直连 R2 → `400 InvalidArgument`） |
+| 速度实测（经 7897） | 0.06 ~ 0.38 MB/s；4 路并行反而更慢；272 MB 单连接约 15~25 分钟 |
+| 国内可达性（直连、无代理） | `hf-mirror.com` 200、`modelscope.cn` 200，但均无官方 zip 镜像（社区 safetensors 包与加载器不兼容）；GitHub Releases 无 assets |
+
+**结论**：figshare 对部分来源 IP 直接 403（AWS ELB 边缘直接拒绝）；用户「开梯子」= 打开 Windows 系统代理，`urllib` 走 7897 就能下；「关梯子」= `ProxyEnable=0`，而 `scripts/download_model.py` 三处 `urllib.request.urlopen`（`_open_range` / `probe_total` / `_download_single`）**只读 `HTTP(S)_PROXY` 环境变量**，不会读 Windows 注册表代理设置、也不会自动发现本机正在跑的代理，于是必走直连 → 403。
+
+### 16.2 修复：下载脚本统一网络出口（`scripts/download_model.py`）
+
+新增「出口解析」层，所有探测与下载请求都改走选定出口的 opener：
+
+- **出口候选顺序**（去重保序）：
+  1. 显式 `--proxy <url>` / 环境变量 `RETROSIN_MODEL_PROXY`（多个用 `;` 分隔；`direct`/`none`/`off`/`-` 表示强制直连）——优先级最高；
+  2. `HTTP_PROXY / HTTPS_PROXY` 环境变量（沿用旧行为）；
+  3. Windows 注册表 `HKCU\...\Internet Settings\ProxyServer`（**`ProxyEnable=0` 时也作为候选**，解决「关系统代理但代理软件还在跑」的典型场景）；
+  4. 本机常见代理端口（`7897, 7890, 7891, 10809, 1080, 2080, 8118`，端口在监听才探测；http 优先、socks5h 兜底）；
+  5. 直连。
+- **每个候选都实测**：用一次 `Range: bytes=0-0` 请求探测 figshare，拿到 `206/200` 才算可用；找到第一个可用即返回（`first_only=True`），失败结果不缓存错误结论。
+- **`--no-proxy`** 等价于 `--proxy direct`；`RETROSIN_MODEL_PROXY=direct` 同理。
+- **选源失败自动换出口**：当前出口三个官方源都失败时，重新探测一次本机可用出口并改用它重试（直连 403 → 自动改走 `http://127.0.0.1:7897`）。
+- **`install_model(..., proxy="")`** 新参数透传给 `download()` / `_download_range` / `_download_single`（CLI 与后台共用）；`download()` 内下载线程也按选定出口执行；本地/内网/loopback 目标不走代理（与 `NO_PROXY` 语义一致，本地镜像不受影响）。
+- **日志**：`[代理] 使用出口：http://127.0.0.1:7897`，`[下载] …`，`[来源] …`；`_pick_source` 的失败行只打印首行摘要，完整指引放在最终错误里。
+- **下载总时限**：原来没有总时限（只有单次读超时），现在按「剩余量 ÷ 当前速度 × 1.6」动态计算（下限 12 分钟，上限 24 小时），慢速代理/网络卡死时会给出可读超时报错并保留分片，避免无限挂起。
+
+### 16.3 失败提示改写（403 / 202 分开，给出可操作步骤）
+
+- **403** 文案改为：「下载源返回 HTTP 403（figshare 按来源 IP 限制访问，不是压缩包问题；直连被拒、开代理通常可下）。已尝试全部官方地址。」
+  后接：当前出口说明、实测到的本机可用代理（如 `http://127.0.0.1:7897`）及 `--proxy` / `RETROSIN_MODEL_PROXY` 用法、浏览器下载 + `--from-zip`、自建镜像 `RETROSIN_MODEL_MIRROR` / `--url` 四条路径。
+- **202** 文案保留「风控/人机校验」表述，并同样附上出口建议。
+- 无任何可用代理时明说「未探测到本机可用代理：请先启动代理软件（如 Clash / mihomo），或用 --proxy http://127.0.0.1:7897 指定」。
+- `--urls` 末尾新增「网络出口（探测可用后按优先顺序使用）」一节。
+
+### 16.4 管理后台（`app/services/model_download.py` + 两处前端）
+
+- `_log_fn` 识别 `[代理]` 行写入 `detail`；从 `[代理] 使用出口：xxx` 解析出当前出口，下载进度里追加 `· 经 http://127.0.0.1:7897`。
+- 取消竞态：`install_model` 返回后若 `_CANCEL.is_set()` 则按取消处理，不把结果误标成功。
+- 失败 `error` 截断上限 500 → 900 字符（容纳多行提示）；`models.js` / `settings.js` 的失败 banner 改为 `white-space:pre-wrap;word-break:break-word`，多行提示可读。
+
+### 16.5 验证记录（Windows / 便携 runtime；**清空 `HTTP(S)_PROXY/NO_PROXY` 模拟用户关梯子**，保留 mihomo 7897）
+
+| 项 | 结果 |
+| --- | --- |
+| `./runtime/python.exe -m py_compile scripts/download_model.py app/services/model_download.py` | 通过 |
+| `node --input-type=module --check` `settings.js` / `models.js` | 通过 |
+| 关梯子：`resolve_proxies(first_only=True)` | `['http://127.0.0.1:7897']`（约 5.7 s；`ProxyEnable=0` 的注册表值也参与候选） |
+| 关梯子：`probe_total(ndownloader…/59511926)` | `284852815, True`（206，约 3.1 s） |
+| 关梯子：`_pick_source` 三个官方源 | 选中 `https://ndownloader.figshare.com/files/59511926`（3 源均通过） |
+| 关梯子：`_download_range` 实际下载 128 KB | 131072 字节，开头 `PK\x03\x04`（真实 zip 字节；经 7897 约 20 KB/s 波动） |
+| `--no-proxy` / `RETROSIN_MODEL_PROXY=direct` | 出口 `direct`；403 文案含「已探测到本机可用代理：http://127.0.0.1:7897」与 `--proxy` / `--from-zip` / `RETROSIN_MODEL_MIRROR` |
+| 彻底无代理（屏蔽端口与注册表） | 出口 `direct`；403 文案含「未探测到本机可用代理…」 |
+| 错误显式代理 `http://127.0.0.1:1` | 自动跳过并回退到 `http://127.0.0.1:7897` |
+| `RETROSIN_MODEL_PROXY=http://127.0.0.1:7897` / `--proxy http://127.0.0.1:7897` | 直接选中该代理，不额外探测 |
+| `install_model`（download 打桩）关梯子 | 日志 `[代理] 使用出口：http://127.0.0.1:7897` → `[来源] https://ndownloader.figshare.com/files/59511926` |
+| 隔离 FastAPI TestClient `POST /admin/api/models/download`（关梯子、download 打桩） | 200 → 日志 `[代理]`/`[来源]`；`detail` 含 `经 http://127.0.0.1:7897`；取消后 `result=cancelled` |
+| 实跑 CLI `--model uspto50k --no-proxy --models-dir <空目录>` | 退出码 1，403 多行提示（首行 + 代理建议 + 三条替代路径） |
+| 下载总时限预算 `_overall_timeout` | 0 MB/s → 8.0 h；0.3 MB/s → 24.1 min；0.02 MB/s → 6.0 h |
+| `--urls` 输出 | 4 个模型 × 3 源 + 网络出口两行 |
+
+说明：实测经 7897 的速度为 0.06~0.38 MB/s，272 MB 约 15~25 分钟；若用户彻底退出 mihomo（本机无任何可用代理），只能走「自建镜像」或「浏览器/网盘下 zip + 选择 zip 安装」。
+
+### 16.6 变更文件
+
+- `scripts/download_model.py`（出口解析/探测/回退、`--proxy` / `--no-proxy` / `RETROSIN_MODEL_PROXY`、`install_model(proxy=)`、403/202 提示改写、`--urls` 出口段、下载总时限）
+- `app/services/model_download.py`（`[代理]` 日志与出口进 detail、取消竞态、`error` 900 字符）
+- `app/admin_ui/pages/models.js`、`app/admin_ui/pages/settings.js`（失败 banner 支持多行）
+- `README.md`（5.2 / 5.3 / Q5 / 英文版代理说明）
+- 本文件 §16。
+
+### 16.7 现场更新提示
+
+1. `git pull` 后**重启网关/托盘进程**（`model_download.py` 是网关进程内模块；`scripts/download_model.py` 是脚本，调用时即生效）；
+2. 浏览器 `Ctrl+F5` 强刷一次，让两处失败 banner 的多行样式生效；
+3. 关掉 Windows 系统代理（梯子）但 mihomo / Clash 仍在运行时，直接点「在线下载」即可：会打印 `[代理] 使用出口：http://127.0.0.1:7897`，进度里显示 `经 http://127.0.0.1:7897`；已下载分片 `data/bootstrap/models_dl/retrochimera_uspto50k.zip.parts/` 自动续传；
+4. 如需指定其它代理：命令行 `--proxy http://127.0.0.1:7890` 或环境变量 `RETROSIN_MODEL_PROXY`（对网关进程设置后重启）；彻底不用代理：`--no-proxy`；
+5. 如果完全退出代理软件，只能：浏览器打开 `https://ndownloader.figshare.com/files/59511926` 下 zip 后「选择 zip 安装」/ `--from-zip`，或自建镜像 `RETROSIN_MODEL_MIRROR`。

@@ -155,7 +155,8 @@ function dlStatusHtml() {
         : '模型 ' + esc(st.label || st.key || '') + ' 在线下载并安装完成：' + esc(st.detail || '') + '。模型卡片已刷新，可直接点击「加载」。') + '</div>';
   }
   if (st.result === 'failed') {
-    return '<div class="banner err">模型下载失败：' + esc(st.error || st.detail || '未知错误') + '</div>';
+    return '<div class="banner err" style="display:block"><div style="white-space:pre-wrap;word-break:break-word">模型下载失败：' +
+      esc(st.error || st.detail || '未知错误') + '</div></div>';
   }
   if (st.result === 'cancelled') {
     return '<div class="banner warn">已取消下载，分片已保留，可随时重试续传。</div>';
