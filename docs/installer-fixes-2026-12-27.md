@@ -330,3 +330,58 @@ chmod +x start.sh scripts/*.sh
 | `app/api/routes/admin.py` | `/environment` 增 `missing/gateway_ok/skipped_install/install_running`；新增 `GET/POST /environment/install` |
 | `app/admin_ui/pages/settings.js` | 补装按钮、缺失模块展示、进度轮询 `pollEnvInstall` |
 | `app/admin_ui/core/api.js` / `app.js` | 首次设置门 `isGateSetup()` 分支修复，不再误走登录 |
+
+---
+
+## 7. 本轮修复（2026-12-28 15:25 日志）：PyTorch「多线程下载」后长时间无输出
+
+### 7.1 现象与现场
+
+用户 15:25 的安装日志停在：
+
+```
+15:25:14  安装 GPU 版 PyTorch 使用索引：https://mirror.sjtu.edu.cn/pytorch-wheels/cu121
+15:25:14  安装 GPU 版 PyTorch（多线程下载）：torch==2.2.2+cu121 torchvision==0.17.2+cu121 --index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cu121 --extra-index-url https://pypi.org/simple
+15:29:53  安装 GPU 版 PyTorch：已按索引页直接锁定 torch-2.2.2+cu121-cp310-cp310-win_amd64.whl、torchvision-0.17.2+cu121-cp310-cp310-win_amd64.whl 与 10 个普通依赖，跳过整包下载轮子元数据
+```
+
+即从「多线程下载」到「已按索引页直接锁定」之间**静默 4 分 39 秒**，页面上 detail 一直是「正在解析 PyTorch 轮子清单…」不变，看起来像卡死。现场目录 `F:\aaa\retrosyn-infer`（同一提交 `0d55ee9`）的日志确认了上述时间线；终止时无残留目录（`report-simple-*.json` 在 finally 中清理）。
+
+### 7.2 根因（三处叠加）
+
+1. **`_pkg_report_simple` 用 `--quiet` 静默消费 pip 输出**：`_resolve_torch_fast` 解析 torch/torchvision 之外的 8 个普通依赖（filelock/sympy/networkx/jinja2/fsspec/numpy/pillow 等）时调用 `pip --dry-run --quiet --report`，循环里只有 `_check_cancel()`，**没有任何日志/进度/心跳**；慢镜像下这段可以持续数分钟，页面上完全不可见。
+2. **盲信 `--extra-index-url`**：镜像测速 `pypi=0.28MB/s` 排第一后，`--extra-index-url` 被固定成 `https://pypi.org/simple`，`_resolve_torch_fast` 直接拿它去解析普通依赖。实测同一个空 venv（pip 23.0.1）解析这 8 个包：**pypi.org 耗时 237 秒**，而中科大镜像只要 **8.4 秒**、清华 13.3 秒（同一批包版本完全一致）。现场 4 分 39 秒即 pypi.org 慢解析所致。
+3. **超时形同虚设 + 回退会整包下载**：`_pkg_report_simple` 的 `proc.wait(timeout=300)` 在 `for raw in proc.stdout` 之后才执行——pip 阻塞在连接超时/重试时管道无数据，`for` 永远卡住，300 秒超时根本走不到（用本地黑洞端口实测：超时设 9 秒仍跑满 100 秒）；且快速锁定失败时静默回退到 `_pkg_report`（带 torch 规格跑 `pip --dry-run`，在无 PEP 658 元数据的 PyTorch 索引上会整包下载 2.4GB 轮子），又回到上一轮修掉的「卡几分钟无反馈」。
+
+### 7.3 修复（`scripts/bootstrap.py`）
+
+- **`_run_with_watchdog(proc, prefix, timeout, on_line)`**：后台线程逐行读 stdout 放入队列，主线程按 deadline 轮询；到时限直接 `taskkill /T` 并返回 `-9`。超时不再依赖「管道有输出」才能触发。
+- **`_pkg_report_simple`**：去掉 `--quiet`；新增 `log_label` 参数，实时解析 `Collecting / Downloading / Using cached / ERROR` 行写日志与 `set_state(detail=…)`（含已读取文件数、耗时）；每 5 秒无新输出刷新「已等待 N 秒（镜像可能较慢；超时 90 秒后自动换源）」；单镜像总时限 `PKG_REPORT_SIMPLE_TIMEOUT=90s`；超时/失败返回 `None` 交由下一个镜像。
+- **`_pypi_index_candidates(preferred)`**：普通依赖解析按「测速最快的非官方镜像 → 传入的 preferred（官方 pypi 除外）→ 官方 pypi 兜底」排序；无测速缓存时先测一次。**官方 pypi.org 永远放最后**（实测慢 20~30 倍）。`_resolve_torch_fast` 依次尝试候选镜像，日志写明最终使用的镜像；`_install_torch`、`_ensure_cuda_torch`、`switch_torch` 的 `--extra-index-url` 也统一走 `pick_mirror_index()`（同上策略）。
+- **`_resolve_torch_fast`**：两个目标轮子并行查找（`ThreadPoolExecutor(2)`，各 45s 上限），失败时记录具体原因（哪个包/哪个索引/异常）写入日志；不再要求 `extra_index` 非空；`_find_torch_wheel_url` 逻辑不变（SJTU `torch/` 子页 44KB、目标链接在 30KB 处，远小于 4MB 上限）。
+- **`pkg_thread_download`**：进入解析前先 `log("…正在读取 PyTorch 索引页并锁定轮子（…）…")`；`_resolve_torch_fast` 返回 `None` 时**不再静默回退 `_pkg_report`**，而是明确写日志并 `return []`，由 `pip_install` 回退到「pip 直连安装」（`_pip_install_stream` 有 raw 进度条、`Downloading …` 与 8 秒一次进度日志，完全可见）。
+- **`_pkg_report`**（PyG 扩展/网关依赖走这里）：同样改用 `_run_with_watchdog`（超时强杀 + 心跳 + 进度），`finally` 中只要子进程仍存活就 `_kill_proc`（此前仅在 `CANCEL` 时杀，异常/超时会留下后台 pip）。
+- **旧 pip 兼容**：`_pkg_report_simple` 与 `_pkg_report` 的 `--progress-bar raw` 先经 `_pip_supports_progress_bar(py)` 判断，旧版 pip（23.x 只接受 on/off）自动省略该参数，不再退出码 2。
+- 顺手：`TORCH_INDEX` 在文件中两处重复定义（内容相同）保持原样未动，避免无谓 diff。
+
+### 7.4 验证记录（本机 RTX 4070 / Windows，2026-12-28 15:4x）
+
+| 验证项 | 结果 |
+| --- | --- |
+| `py_compile scripts/bootstrap.py` | 通过 |
+| 空 venv（pip 23.0.1）`_resolve_torch_fast`（SJTU cu121 + extra=pypi.org，无测速缓存） | **13.6 秒**返回 12 项（torch/torchvision + 10 个普通依赖，均带 sha256）；日志依次出现「正在解析普通依赖」「pip: Collecting …」「普通依赖解析使用 https://pypi.mirrors.ustc.edu.cn/simple」「已按索引页直接锁定 …」 |
+| 同上，测速缓存里 ustc=0.7MB/s、pypi=0.3MB/s（复现 15:25 场景） | **6.9 秒**完成，选中 ustc（不再用 pypi.org） |
+| 对照：同批 8 个依赖直接 `pip --dry-run` | pypi.org 237 秒 vs ustc 8.4 秒 vs 清华 13.3 秒（版本一致） |
+| 黑洞端口（accept 不响应）`_pkg_report_simple`，时限设 9 秒 | 11.0 秒返回 `None`；detail 出现「已等待 8 秒…超时 9 秒后自动换源」；日志「解析普通依赖超时（>9 秒）」 |
+| 黑洞端口 `_pkg_report`，时限 8 秒 | 9.6 秒抛「解析依赖清单超时（>8 秒）」；无残留 pip 进程 |
+| `_pkg_report`（空 venv，ustc，`six`） | 3.1 秒返回 1 项，sha256 有值；`解析依赖：读取 six-1.17.0…` 日志正常 |
+| 旧 pip 兼容：`--progress-bar raw` 自动省略（venv pip 23.0.1） | 通过（不再 rc=2） |
+| `bootstrap.py --help` / `--check` | 通过（`ready: true`、`torch_version 2.2.2+cu121`、`cuda: true`） |
+| 快速锁定失败路径 | 代码路径为日志 + `return []` → `pip_install` 走 `_pip_install_stream`（raw 进度可见）；未在真实 2.4GB 下载上重跑 |
+
+### 7.5 变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `scripts/bootstrap.py` | 新增 `_run_with_watchdog`、`_pypi_index_candidates`；`_pkg_report_simple` 可见化 + 90s 超时；`_resolve_torch_fast` 并行查轮子 + 选快镜像解析普通依赖 + 失败原因日志；`pkg_thread_download` 不再静默回退整包 dry-run；`_pkg_report` 看门狗；`_install_torch`/`_ensure_cuda_torch`/`pick_mirror_index` 统一快镜像；旧 pip `--progress-bar` 兼容 |
+| `docs/installer-fixes-2026-12-27.md` | 新增第 7 节（现象、三处根因、修复、验证记录） |

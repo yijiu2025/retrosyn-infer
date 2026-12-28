@@ -113,6 +113,7 @@ INDEX_PAGE_PROBE_BYTES = 4 * 1024 * 1024  # 索引子页读取上限 4MB（torch
 SPEED_TEST_DEADLINE = 12.0   # 全部候选源测速的总等待上限，避免单个慢源把安装页拖成「卡住」
 GOOD_PROBE_SPEED = 100 * 1024  # 实测达到该速度（字节/秒）即认可该源，可提前结束其余探测
 AUTO_MIRROR_CACHE_SECONDS = 6 * 3600  # 自动测速结果在进程内复用的时长
+PKG_REPORT_SIMPLE_TIMEOUT = 90.0  # 解析普通 PyPI 依赖的单个镜像总时限（秒），超时自动换下一个镜像
 
 # 下载线程数：GitHub 直连单连接较慢，多线程分片下载显著提速
 DL_THREADS = 6
@@ -536,6 +537,74 @@ def set_state(**kwargs: Any) -> None:
     _write_status_file()
 
 
+def _run_with_watchdog(proc: subprocess.Popen, prefix: str, timeout: float,
+                       on_line: Optional[Any] = None) -> int:
+    """读取子进程输出直到退出；超过 timeout 秒未退出则强杀并返回 -9。
+
+    不用 `for raw in proc.stdout` 直接读：当子进程阻塞在连接超时/重试时，管道里
+    没有数据，`for` 会一直卡住，导致外层 wait(timeout=...) 永远执行不到（实测黑洞
+    索引 100 秒仍不返回）。这里用后台线程逐行读取 + 主线程按 deadline 轮询。
+    """
+    import queue as _queue
+
+    q: "_queue.Queue[Any]" = _queue.Queue()
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                q.put(raw)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    t0 = time.time()
+    last_activity = t0
+    while True:
+        try:
+            item = q.get(timeout=0.3)
+        except _queue.Empty:
+            item = "__empty__"
+        now = time.time()
+        if item == "__empty__":
+            if now - t0 >= timeout:
+                try:
+                    _kill_proc(proc)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+                return -9
+            if now - last_activity >= 5.0:
+                try:
+                    set_state(detail=f"{prefix} · 已等待 {int(now - t0)} 秒"
+                                     f"（暂无新输出，镜像可能较慢；超时 {int(timeout)} 秒后自动换源）")
+                except Exception:  # noqa: BLE001
+                    pass
+            continue
+        if item is None:
+            break
+        _check_cancel()
+        last_activity = now
+        if on_line is not None:
+            try:
+                on_line(str(item).rstrip("\r\n"), now)
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        return proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            _kill_proc(proc)
+        except Exception:  # noqa: BLE001
+            pass
+        return -9
+
+
 def _kv_setting(con: Any, name: str) -> str:
     """读取 Web 设置（rs:<NAME>），兼容旧版 env:RETROSIN_<NAME>。"""
     for key in ("rs:" + name, "env:RETROSIN_" + name):
@@ -892,6 +961,34 @@ def pick_mirror(prefer: str = "auto", log_result: bool = True) -> str:
         if r["speed"] > 0 and r["name"] in MIRRORS:
             return r["name"]
     return "pypi"
+
+
+def _pypi_index_candidates(preferred: str = "") -> List[str]:
+    """解析普通 PyPI 依赖时可用的索引顺序：测速最快镜像优先，其次用户传入的索引与官方源。
+
+    安装主流程的 index 由 pick_mirror 选出，正常就是测速最快的那个；但用户显式指定
+    --mirror 或测速被缓存/失败时，index 可能不是最快的（例如 pypi.org 0.06MB/s）。
+    这里重新按缓存/测速结果排序，把最快的放前面，并保留 preferred 与 pypi 作为兜底。
+    没有测速缓存时（例如 --repair 之外的单独调用）主动测一次，避免盲选慢源。
+    官方 pypi.org 放最后：实测它解析同样的 8 个依赖可能耗 4 分钟（其他镜像 8~13 秒）。
+    """
+    out: List[str] = []
+    if not _MIRROR_CACHE.get("data"):
+        try:
+            speed_test_mirrors()
+        except Exception:  # noqa: BLE001
+            pass
+    if _MIRROR_CACHE.get("data"):
+        for r in _MIRROR_CACHE["data"]:
+            if r.get("speed", 0) > 0 and r.get("name") in MIRRORS and r.get("name") != "pypi":
+                url = MIRRORS[r["name"]]
+                if url not in out:
+                    out.append(url)
+    if preferred and preferred not in out and preferred != MIRRORS["pypi"]:
+        out.append(preferred)
+    if MIRRORS["pypi"] not in out:
+        out.append(MIRRORS["pypi"])
+    return out
 
 
 # PyTorch 轮子索引候选（按速度自动选择）：
@@ -1683,7 +1780,8 @@ def _resolve_torch_fast(py: Path, specs: List[str], index_url: str,
                         extra_index: str = "", log_label: str = "") -> Optional[List[Dict[str, Any]]]:
     """为带本地版本号的 torch/torchvision 安装快速构造下载清单，绕开整包下载元数据。
 
-    只在目标索引确实能找到当前 Python 的轮子时生效；否则返回 None，交由 pip dry-run 常规解析。
+    只在目标索引确实能找到当前 Python 的轮子时生效；否则返回 None，由调用方决定回退策略
+    （pkg_thread_download 会直接走 pip 直连，不再静默回退到会整包下载 2.4GB 轮子的 dry-run）。
     返回项与 _pkg_report 的输出格式一致（name/version/url/filename/sha256）。
     """
     want: List[Tuple[str, str, str]] = []
@@ -1699,26 +1797,59 @@ def _resolve_torch_fast(py: Path, specs: List[str], index_url: str,
         return None
     if any(k not in ("cpu", "cu121") for _n, _v, k in want):
         return None
-    if not extra_index:
-        return None
+    # 不再要求 extra_index 非空：PyPI 镜像（或用户配置）缺失时仍可用默认源解析普通依赖
     items: List[Dict[str, Any]] = []
-    for name, ver, k in want:
-        found = _find_torch_wheel_url(index_url, name, ver + "+" + k)
-        if not found:
-            return None
-        url, sha = found
-        fn = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
-        items.append({"name": name, "version": ver + "+" + k, "url": url,
-                      "filename": fn, "sha256": sha})
+    # 读索引子页要快：两个目标轮子并行查找；任何一步失败都返回原因，便于调用方决定回退策略
+    fail_reason = ""
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(_find_torch_wheel_url, index_url, name, ver + "+" + k)
+                    for name, ver, k in want]
+            found_list = []
+            for fut in futs:
+                try:
+                    found_list.append(fut.result(timeout=45.0))
+                except Exception:  # noqa: BLE001
+                    found_list.append(None)
+        for (name, ver, k), found in zip(want, found_list):
+            if not found:
+                fail_reason = ("索引页未找到 " + name + "==" + ver + "+" + k + " 的当前平台轮子"
+                               "（" + index_url + "）")
+                break
+            url, sha = found
+            fn = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+            items.append({"name": name, "version": ver + "+" + k, "url": url,
+                          "filename": fn, "sha256": sha})
+    except Exception as exc:  # noqa: BLE001
+        fail_reason = "读取 PyTorch 索引页失败：" + str(exc)[:160]
+    if not items or len(items) != len(want):
+        if log_label:
+            log(log_label + "：快速锁定轮子不可用（" + (fail_reason or "未知原因") + "）")
+        return None
     # torch 运行时依赖（Linux CUDA 还需 nvidia-* 库）；torchvision 依赖 numpy + pillow
     deps: List[str] = list(_TORCH_COMMON_DEPS)
     if any(k == "cu121" for _n, _v, k in want) and sys.platform.startswith("linux"):
         deps += _NVIDIA_DEPS
     deps += _TORCHVISION_DEPS
     dep_args = list(dict.fromkeys(deps))
-    dep_items = _pkg_report_simple(py, dep_args, extra_index)
+    # 普通依赖走最快 PyPI 镜像（此前盲信 --extra-index-url，pypi.org 慢时会卡住数分钟）；
+    # 这里按测速选最快镜像，失败再退回传入的 extra_index。
+    dep_index = ""
+    if log_label:
+        log(log_label + "：正在解析普通依赖（" + " / ".join(dep_args) + "）")
+    set_state(detail="正在解析普通依赖清单（" + str(len(dep_args)) + " 个包）")
+    dep_items: Optional[List[Dict[str, Any]]] = None
+    for cand in _pypi_index_candidates(extra_index):
+        dep_items = _pkg_report_simple(py, dep_args, cand, log_label)
+        if dep_items is not None:
+            dep_index = cand
+            break
     if dep_items is None:
+        if log_label:
+            log(log_label + "：普通依赖解析失败（镜像不可用或超时），回退 pip 直连安装")
         return None
+    if log_label and dep_index:
+        log(log_label + "：普通依赖解析使用 " + dep_index)
     all_items = items + dep_items
     seen = set()
     out: List[Dict[str, Any]] = []
@@ -1734,27 +1865,73 @@ def _resolve_torch_fast(py: Path, specs: List[str], index_url: str,
     return out
 
 
-def _pkg_report_simple(py: Path, specs: List[str], index_url: str) -> Optional[List[Dict[str, Any]]]:
-    """只解析普通 PyPI 包（有 PEP 658 元数据，无需整包下载）的依赖清单。"""
+def _pkg_report_simple(py: Path, specs: List[str], index_url: str,
+                       log_label: str = "") -> Optional[List[Dict[str, Any]]]:
+    """只解析普通 PyPI 包（有 PEP 658 元数据，无需整包下载）的依赖清单。
+
+    关键：不能加 ``--quiet``。此前静默消费 pip 输出、且无任何超时/心跳，遇到慢镜像
+    （pypi.org 0.06MB/s）时用户会看到「多线程下载」这一行后长时间毫无反馈（实测 4.5 分钟）。
+    现在把 pip 的输出实时映射到页面 detail 与日志，并加总超时（默认 90 秒）与每 5 秒心跳。
+    """
     if not specs:
         return []
     report = BOOT_DIR / ("report-simple-" + str(os.getpid()) + ".json")
-    cmd = [str(py), "-m", "pip", "install", "--dry-run", "--quiet",
-           "--disable-pip-version-check", "--report", str(report),
+    bar_args = ["--progress-bar", "raw"] if _pip_supports_progress_bar(py) else []
+    cmd = [str(py), "-m", "pip", "install", "--dry-run",
+           "--disable-pip-version-check"] + bar_args + ["--report", str(report),
            "-i", index_url] + specs
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    label = log_label or "依赖解析"
+    t0 = time.time()
+    last_log = 0.0
+    last_report = 0.0
+    tail: List[str] = []
+    files_seen = 0
+    bytes_seen = 0.0
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                             errors="replace", bufsize=1, env=env, **_subproc_kwargs())
     ACTIVE_PROCS.append(proc)
+    timeout = PKG_REPORT_SIMPLE_TIMEOUT
+
+    def _on_line(line: str, now: float) -> None:
+        nonlocal last_log, last_report, files_seen, bytes_seen
+        if not line.strip():
+            return
+        tail.append(line[:240])
+        if len(tail) > 12:
+            del tail[:-12]
+        m = re.search(r"(?:Downloading|Using cached)\s+(\S+)\s+\(([0-9.,]+\s*[KMGT]?i?B)\)", line, re.I)
+        if m:
+            fname = urllib.parse.unquote(m.group(1).split("?")[0].rstrip("/").split("/")[-1]) or m.group(1)
+            size = _parse_size_text(m.group(2))
+            files_seen += 1
+            bytes_seen += size
+            if now - last_log >= 1.0:
+                last_log = now
+                log("  解析普通依赖（" + label + "）：" + fname + "（" + _fmt_size(size) + "）")
+        elif any(k in line for k in ("Collecting ", "ERROR:", "WARNING:", "Successfully installed",
+                                     "Requirement already satisfied")):
+            if "ERROR:" in line or "WARNING:" in line or line.strip().startswith("Collecting "):
+                if now - last_log >= 0.8 or "ERROR:" in line:
+                    last_log = now
+                    log("  pip: " + line.strip()[:200])
+        if now - last_report >= 0.4:
+            last_report = now
+            set_state(detail=("正在解析普通依赖清单（" + label + "）：已读取 " +
+                              str(int(files_seen)) + " 个文件" +
+                              ("（" + _fmt_size(bytes_seen) + "）" if bytes_seen > 0 else "") +
+                              " · " + str(int(now - t0)) + " 秒"))
+
     try:
-        assert proc.stdout is not None
-        for _raw in proc.stdout:
-            _check_cancel()
-        rc = proc.wait(timeout=300)
+        rc = _run_with_watchdog(proc, "正在解析普通依赖清单（" + label + "）", timeout, _on_line)
+        if rc == -9:
+            log("  解析普通依赖超时（>" + str(int(timeout)) + " 秒）：" + index_url)
+            return None
         if rc != 0:
+            log("  解析普通依赖失败（pip 退出码 " + str(rc) + "）：" + " | ".join(tail[-2:])[:200])
             return None
         data = json.loads(report.read_text(encoding="utf-8"))
         out: List[Dict[str, Any]] = []
@@ -1778,11 +1955,20 @@ def _pkg_report_simple(py: Path, specs: List[str], index_url: str) -> Optional[L
         return out
     except InstallCancelled:
         raise
+    except subprocess.TimeoutExpired:
+        log("  解析普通依赖超时（>" + str(int(timeout)) + " 秒）：" + index_url)
+        return None
     except Exception:  # noqa: BLE001
         return None
     finally:
         if proc.poll() is None and CANCEL.is_set():
             _kill_proc(proc)
+        elif proc.poll() is None:
+            # 超时/异常返回时 pip 可能仍在后台下载，必须连同子进程一起结束，避免残留占用
+            try:
+                _kill_proc(proc)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             ACTIVE_PROCS.remove(proc)
         except ValueError:
@@ -1807,8 +1993,9 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     set_state(step="安装依赖", detail="正在解析依赖清单（首次需读取 PyTorch 轮子元数据，可能需要数分钟）",
               download=None)
     log("正在解析依赖清单（pip --dry-run）…")
+    bar_args = ["--progress-bar", "raw"] if _pip_supports_progress_bar(py) else []
     cmd = [str(py), "-m", "pip", "install", "--dry-run",
-           "--disable-pip-version-check", "--progress-bar", "raw", "--report", str(report)] + args
+           "--disable-pip-version-check"] + bar_args + ["--report", str(report)] + args
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -1823,72 +2010,77 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     progress: Dict[str, float] = {"done": 0.0, "total": 0.0, "files": 0.0,
                                   "file_bytes_done": 0.0, "file_bytes_total": 0.0}
     t0 = time.time()
-    try:
-        assert proc.stdout is not None
-        for raw in proc.stdout:
-            _check_cancel()
-            line = raw.rstrip("\r\n")
-            if not line.strip():
-                continue
-            tail.append(line[:300])
-            if len(tail) > 20:
-                del tail[:-20]
-            now = time.time()
-            # 1) 新文件开始下载 / 使用缓存
-            m = re.search(r"(?:Downloading|Using cached)\s+(\S+)\s+\(([0-9.,]+\s*[KMGT]?i?B)\)", line, re.I)
-            if m:
-                raw_name, size_txt = m.group(1), m.group(2)
-                fname = urllib.parse.unquote(raw_name.split("?")[0].rstrip("/").split("/")[-1]) or raw_name
-                size = _parse_size_text(size_txt)
-                if not fname.endswith(".metadata"):
-                    progress["files"] += 1
-                    progress["total"] += size
-                progress["file_bytes_done"] = 0.0
-                progress["file_bytes_total"] = size
-                if now - last_log >= 6.0 or progress["files"] <= 3:
-                    last_log = now
-                    log("  解析依赖：" + ("下载元数据 " if fname.endswith(".metadata") else "读取 ") +
-                        fname + "（" + _fmt_size(size) + "）")
-            # 2) raw 进度 "Progress <done> of <total>"
-            pm = re.match(r"^\s*Progress\s+(\d+)\s+of\s+(\d+)", line)
-            if pm:
-                cur, tot = float(pm.group(1)), float(pm.group(2))
-                inc = max(0.0, cur - progress["file_bytes_done"])
-                progress["file_bytes_done"] = cur
-                if tot > 0 and not progress["file_bytes_total"]:
-                    progress["file_bytes_total"] = tot
-                progress["done"] += inc
-                if now - last_report >= 0.35:
-                    last_report = now
-                    pct = (min(99.0, progress["done"] / progress["total"] * 100.0)
-                           if progress["total"] > 0 else 0.0)
-                    detail = ("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
-                              (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
-                              f"（{int(progress['files'])} 个文件 · {pct:.0f}%）")
-                    set_state(detail=detail)
-                continue
-            # 3) 其他关键行：收集/已安装/安装中/错误
-            if any(k in line for k in ("Collecting ", "ERROR:", "WARNING:", "Installing collected",
-                                       "Successfully installed")):
-                if now - last_log >= 1.5 or "ERROR:" in line or "WARNING:" in line:
-                    last_log = now
-                    log("  pip: " + line.strip()[:200])
-            if now - last_report >= 0.35 and progress["done"] > 0:
+
+    def _on_line(line: str, now: float) -> None:
+        nonlocal last_log, last_report
+        if not line.strip():
+            return
+        tail.append(line[:300])
+        if len(tail) > 20:
+            del tail[:-20]
+        # 1) 新文件开始下载 / 使用缓存
+        m = re.search(r"(?:Downloading|Using cached)\s+(\S+)\s+\(([0-9.,]+\s*[KMGT]?i?B)\)", line, re.I)
+        if m:
+            raw_name, size_txt = m.group(1), m.group(2)
+            fname = urllib.parse.unquote(raw_name.split("?")[0].rstrip("/").split("/")[-1]) or raw_name
+            size = _parse_size_text(size_txt)
+            if not fname.endswith(".metadata"):
+                progress["files"] += 1
+                progress["total"] += size
+            progress["file_bytes_done"] = 0.0
+            progress["file_bytes_total"] = size
+            if now - last_log >= 6.0 or progress["files"] <= 3:
+                last_log = now
+                log("  解析依赖：" + ("下载元数据 " if fname.endswith(".metadata") else "读取 ") +
+                    fname + "（" + _fmt_size(size) + "）")
+        # 2) raw 进度 "Progress <done> of <total>"
+        pm = re.match(r"^\s*Progress\s+(\d+)\s+of\s+(\d+)", line)
+        if pm:
+            cur, tot = float(pm.group(1)), float(pm.group(2))
+            inc = max(0.0, cur - progress["file_bytes_done"])
+            progress["file_bytes_done"] = cur
+            if tot > 0 and not progress["file_bytes_total"]:
+                progress["file_bytes_total"] = tot
+            progress["done"] += inc
+            if now - last_report >= 0.35:
                 last_report = now
                 pct = (min(99.0, progress["done"] / progress["total"] * 100.0)
                        if progress["total"] > 0 else 0.0)
-                set_state(detail=("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
-                                  (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
-                                  f"（{int(progress['files'])} 个文件 · {pct:.0f}%）"))
-        rc = proc.wait(timeout=timeout)
+                detail = ("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
+                          (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
+                          f"（{int(progress['files'])} 个文件 · {pct:.0f}%）")
+                set_state(detail=detail)
+            return
+        # 3) 其他关键行：收集/已安装/安装中/错误
+        if any(k in line for k in ("Collecting ", "ERROR:", "WARNING:", "Installing collected",
+                                   "Successfully installed")):
+            if now - last_log >= 1.5 or "ERROR:" in line or "WARNING:" in line:
+                last_log = now
+                log("  pip: " + line.strip()[:200])
+        if now - last_report >= 0.35 and progress["done"] > 0:
+            last_report = now
+            pct = (min(99.0, progress["done"] / progress["total"] * 100.0)
+                   if progress["total"] > 0 else 0.0)
+            set_state(detail=("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
+                              (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
+                              f"（{int(progress['files'])} 个文件 · {pct:.0f}%）"))
+
+    try:
+        rc = _run_with_watchdog(proc, "正在解析依赖清单（pip --dry-run）", timeout, _on_line)
+        if rc == -9:
+            raise RuntimeError("解析依赖清单超时（>" + str(int(timeout)) + " 秒）：网络可能较慢或被阻断")
         _check_cancel()
         if rc != 0:
             raise RuntimeError("解析依赖清单失败（pip 退出码 " + str(rc) + "）：" + " | ".join(tail[-3:])[:200])
         set_state(detail="依赖清单解析完成，开始多线程下载")
         log("依赖清单解析完成，用时 " + str(round(time.time() - t0, 1)) + " 秒")
     finally:
-        if proc.poll() is None and CANCEL.is_set():
-            _kill_proc(proc)
+        if proc.poll() is None:
+            # 异常/超时退出时 pip 可能仍在后台下载，必须连同子进程一起结束，避免残留占用
+            try:
+                _kill_proc(proc)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             ACTIVE_PROCS.remove(proc)
         except ValueError:
@@ -2053,7 +2245,15 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
     if pkgs and idx_url:
         set_state(step=STATE.get("step") or "安装依赖",
                   detail="正在解析 PyTorch 轮子清单（直接读取索引页，无需整包下载）")
+        log(label + "：正在读取 PyTorch 索引页并锁定轮子（" + idx_url + "）…")
         items = _resolve_torch_fast(py, pkgs, idx_url, extra_idx or idx_url, label)
+        if items is None:
+            # 快速锁定失败时不要静默回退到 _pkg_report：后者带 torch 规格跑 pip --dry-run，
+            # 在没有 PEP 658 元数据的 PyTorch 索引上会整包下载 2.4GB 轮子，页面上看起来
+            # 就是「卡住几分钟无反馈」。这里改为显式日志 + 直接走 pip 直连（进度条实时可见）。
+            log(label + "：快速锁定不可用，改用 pip 直连安装（进度条实时可见）")
+            set_state(detail=label + "：快速锁定不可用，改用 pip 直连安装（进度条实时可见）")
+            return []
     if items is None:
         report = BOOT_DIR / ("report-" + str(os.getpid()) + ".json")
         try:
@@ -2196,12 +2396,22 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
         set_state(detail="正在选择 PyTorch 轮子索引（" + ("CUDA 12.1" if kind == "gpu" else "CPU") + " 版）")
         src = pick_torch_index(kind)
         log(label + " 使用索引：" + src)
+        # 普通依赖（filelock/sympy/numpy 等）不依赖 CUDA 索引，用测速最快的 PyPI 镜像；
+        # 此前这里直接用主流程 index，pypi.org 偶尔测速排第一但解析极慢（实测 4 分钟），
+        # 会让安装页停在「多线程下载」这一行毫无反馈。这里统一改走测速最快的非官方镜像。
+        dep_idx = index
+        try:
+            cands = _pypi_index_candidates(index)
+            if cands:
+                dep_idx = cands[0]
+        except Exception:  # noqa: BLE001
+            pass
         if kind == "gpu":
             args = ["torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
-                    "--index-url", src, "--extra-index-url", index]
+                    "--index-url", src, "--extra-index-url", dep_idx]
         else:
             args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu",
-                    "--index-url", src, "--extra-index-url", index]
+                    "--index-url", src, "--extra-index-url", dep_idx]
         pip_install(py, args, 46.0, 74.0, label)
 
     # 默认 auto：支持 GPU 时首选 CUDA 版；显式 cpu 时才装 CPU 版
@@ -2255,7 +2465,7 @@ def _ensure_cuda_torch(py: Path, mode: str, gpu: Dict[str, Any], mirror: str) ->
     src = pick_torch_index("gpu")
     pip_install(py, [
         "torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
-        "--index-url", src, "--extra-index-url", MIRRORS.get(pick_mirror(mirror), MIRRORS["pypi"]),
+        "--index-url", src, "--extra-index-url", pick_mirror_index(),
     ], 80.0, 95.0, "重装 GPU 版 PyTorch")
     try:
         if _probe_cuda(py) is True:
@@ -2613,6 +2823,13 @@ def switch_torch(variant: str) -> int:
 
 
 def pick_mirror_index() -> str:
+    """返回给 --extra-index-url 用的 PyPI 镜像地址：优先测速最快镜像，官方 pypi 最后兜底。"""
+    try:
+        cands = _pypi_index_candidates("")
+        if cands:
+            return cands[0]
+    except Exception:  # noqa: BLE001
+        pass
     return MIRRORS.get(pick_mirror("auto", log_result=False), MIRRORS["pypi"])
 
 
