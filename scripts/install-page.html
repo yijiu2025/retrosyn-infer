@@ -247,8 +247,7 @@ function startAdminWait(port, baseMsg){
     const waited = Math.round((Date.now() - adminWaitStart) / 1000);
     $('okbox').textContent = waited < 8
       ? base + '，正在启动并连接管理界面…'
-      : base + '，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请查看右下角托盘图标（左键单击打开管理后台），或重新双击 start.bat；' +
-        '也可手动访问 http://127.0.0.1:' + lastPort + '/admin 。';
+      : base + '，管理界面正在启动（已等待 ' + waited + ' 秒），就绪后会自动跳转并进入登录页。也可手动访问 http://127.0.0.1:' + lastPort + '/admin （首次使用请设置管理密码；已设置请用密码登录）；若长时间无响应，请查看右下角托盘图标（左键单击打开管理后台），或重新双击 start.bat 。';
     tryOpenAdmin(lastPort);
   }, 1500);
 }
@@ -256,12 +255,19 @@ async function tryOpenAdmin(port){
   if(redirected) return;
   if(!port) port = lastPort || 8001;
   try{
-    // 安装器与正式服务共用端口：先探测正式管理后台是否已就绪，再跳转
-    const r = await fetch(location.protocol + '//127.0.0.1:' + port + '/admin/api/whoami', {cache:'no-store'});
+    // 安装器与正式服务共用端口：先探测正式管理后台是否已就绪，再跳转。
+    // 注意：不能探测 /admin/api/whoami（需要管理密码，未登录必然 401），
+    // 也不能只探测 /admin（安装器自己的占位页同样是 200）。改为请求管理后台首页，
+    // 只有返回本安装器 404/503 都不是的、包含管理后台标识的 HTML 才视为就绪。
+    const base = location.protocol + '//127.0.0.1:' + port;
+    const r = await fetch(base + '/admin', {cache:'no-store'});
     if(r.ok){
-      redirected = true;
-      if(adminTimer){ clearInterval(adminTimer); adminTimer = null; }
-      location.href = location.protocol + '//127.0.0.1:' + port + '/admin';
+      const text = await r.text();
+      if(text.indexOf('RetroSyn') >= 0 && text.indexOf('tokenGate') >= 0){
+        redirected = true;
+        if(adminTimer){ clearInterval(adminTimer); adminTimer = null; }
+        location.href = base + '/admin';
+      }
     }
   }catch(e){}
 }

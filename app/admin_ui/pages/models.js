@@ -26,19 +26,37 @@ const imp = {
   sourceHintClass: 'muted'
 };
 
+/* 模型在线下载状态（与「设置 → 模型权重」共用同一后端接口 /admin/api/models/download/status） */
+const dl = {
+  timer: null,
+  open: false,
+  models: [],
+  modelsDir: '',
+  status: null
+};
+
 export async function load() {
-  const [data, st] = await Promise.all([
+  const [data, st, ds] = await Promise.all([
     api('/admin/api/models'),
-    api('/admin/api/models/import/status').catch(() => null)
+    api('/admin/api/models/import/status').catch(() => null),
+    api('/admin/api/models/download/status').catch(() => null)
   ]);
   if (state.page !== 'models') return;
-  if (st) {
-    if (st.models) imp.models = st.models;
-    if (st.models_dir) imp.modelsDir = st.models_dir;
-    imp.status = st;
-    if (st.running) imp.open = true;
+  const mdlImp = st, mdlDl = ds;
+  if (mdlImp) {
+    imp.status = mdlImp;
+    if (mdlImp.models) imp.models = mdlImp.models;
+    if (mdlImp.models_dir) imp.modelsDir = mdlImp.models_dir;
+    if (mdlImp.running) imp.open = true;
   }
-  if (st && st.running) startImportPoll(); else stopImportPoll();
+  if (mdlDl) {
+    dl.status = mdlDl;
+    if (mdlDl.models) dl.models = mdlDl.models;
+    if (mdlDl.models_dir) dl.modelsDir = mdlDl.models_dir;
+    if (mdlDl.running) dl.open = true;
+  }
+  if (mdlDl && mdlDl.running) startDlPoll(); else stopDlPoll();
+  if (mdlImp && mdlImp.running) startImportPoll(); else stopImportPoll();
   state.data.models = data;
   renderIfChanged('models', data);
   syncImportUi(false);
@@ -50,9 +68,130 @@ export async function silent() {
   return data;
 }
 
-/* 离开模型管理页时停止导入轮询（回到本页 load() 会按 running 恢复） */
+/* 离开模型管理页时停止轮询（回到本页 load() 会按 running 恢复） */
 export function teardown() {
   stopImportPoll();
+  stopDlPoll();
+}
+
+/* ---------- 在线下载模型（与设置页「模型权重」共用 /admin/api/models/download*） ---------- */
+const MD_DL_PHASE = {
+  preparing: '准备中', probing: '探测下载源', downloading: '下载中', verifying: '校验 MD5',
+  extracting: '解压中', done: '完成', error: '失败', cancelled: '已取消'
+};
+
+function dlModels() {
+  const raw = dl.models || [];
+  return Array.isArray(raw) ? raw : Object.values(raw || {});
+}
+
+function dlPanelHtml() {
+  const st = dl.status || {};
+  const busy = !!st.running;
+  const models = dlModels();
+  const rows = models.map(m => {
+    const installing = busy && st.key === m.key;
+    const state = m.installed ? '<span class="pill green">已安装</span>' : '<span class="pill orange">未安装</span>';
+    return '<div class="row-between" style="padding:8px 0;border-top:1px dashed var(--line)">' +
+      '<div><div><b>' + esc(String(m.label || m.key).split('（')[0]) + '</b> ' + state +
+      (m.kind === 'forward' ? ' <span class="pill purple">独立正向</span>' : '') + '</div>' +
+      '<div class="small muted"><span class="mono">' + esc(m.key) + '</span>' +
+      (m.zip_bytes ? ' · 压缩包约 ' + fmtBytes(m.zip_bytes) : '') + '</div></div>' +
+      '<div class="btn-row" style="margin:0"><button class="btn sm' + (m.installed ? '' : ' primary') + '" data-dl-key="' + esc(m.key) + '"' +
+      (busy ? ' disabled' : '') + '>' + (installing ? '下载中…' : (m.installed ? '重新下载' : '在线下载安装')) + '</button></div></div>';
+  }).join('') || '<div class="small muted">正在读取模型清单…</div>';
+  return '<div class="small muted" style="margin-bottom:6px">从 figshare 官方源（或环境变量 <span class="mono">RETROSIN_MODEL_MIRROR</span> 指定镜像）多线程下载，' +
+    '校验 MD5 后解压到模型权重目录；取消后分片保留，下次自动续传。</div><div>' + rows + '</div>';
+}
+
+function dlStatusHtml() {
+  const st = dl.status || {};
+  if (st.running) {
+    const pct = Math.max(1, Math.min(100, num(st.percent)));
+    const logs = (st.logs || []).slice(-6);
+    return '<div class="banner info" style="display:block"><div class="row-between"><span>正在下载 <b>' + esc(st.label || st.key || '模型') +
+      '</b> · ' + esc(MD_DL_PHASE[st.phase] || st.phase || '处理中') + '</span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+      '<div style="margin:8px 0">' + meterBar(pct) + '</div>' +
+      '<div class="small">' + esc(st.detail || '') + '</div>' +
+      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:110px">' + esc(logs.join('\n')) + '</pre>' : '') +
+      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdDlCancel2">取消下载</button>' +
+      '<span class="small muted">取消后已下载分片保留，下次下载自动续传。</span></div></div>';
+  }
+  if (st.result === 'ok' || st.result === 'skipped') {
+    return '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48">' +
+      (st.result === 'skipped' ? '模型 ' + esc(st.key || '') + ' 已安装，无需重复下载。'
+        : '模型 ' + esc(st.label || st.key || '') + ' 在线下载并安装完成：' + esc(st.detail || '') + '。模型卡片已刷新，可直接点击「加载」。') + '</div>';
+  }
+  if (st.result === 'failed') {
+    return '<div class="banner err">模型下载失败：' + esc(st.error || st.detail || '未知错误') + '</div>';
+  }
+  if (st.result === 'cancelled') {
+    return '<div class="banner warn">已取消下载，分片已保留，可随时重试续传。</div>';
+  }
+  return '';
+}
+
+function paintDlUi(force) {
+  const panel = $('#mdDownloadPanel');
+  if (panel) {
+    panel.classList.toggle('hidden', !dl.open);
+    if (dl.open) {
+      const html = dlPanelHtml();
+      const sig = hashStr(html);
+      if (force || panel.dataset.sig !== sig) { panel.innerHTML = html; panel.dataset.sig = sig; }
+    }
+  }
+  const stBox = $('#mdDlStatus');
+  if (stBox) {
+    const html = dlStatusHtml();
+    const sig = hashStr(html);
+    if (force || stBox.dataset.sig !== sig) { stBox.innerHTML = html; stBox.dataset.sig = sig; }
+  }
+  const btn = $('#mdDlBtn');
+  if (btn) {
+    const label = dl.open ? '收起下载' : (dl.status && dl.status.running ? '下载中…' : '在线下载');
+    if (btn.textContent !== label) btn.textContent = label;
+  }
+}
+
+function stopDlPoll() {
+  if (dl.timer) { clearTimeout(dl.timer); dl.timer = null; }
+}
+
+function startDlPoll() {
+  stopDlPoll();
+  let fails = 0;
+  const tick = async () => {
+    dl.timer = null;
+    let st = null;
+    try {
+      st = await api('/admin/api/models/download/status');
+      fails = 0;
+    } catch (err) {
+      fails += 1;
+      if (fails > 20) return;
+      dl.timer = setTimeout(tick, 1500);
+      return;
+    }
+    if (!st) return;
+    dl.status = st;
+    if (st.models) dl.models = st.models;
+    if (st.models_dir) dl.modelsDir = st.models_dir;
+    if (state.page === 'models') paintDlUi(false);
+    if (st.running) { dl.timer = setTimeout(tick, 1000); return; }
+    if (st.result === 'ok' || st.result === 'skipped') {
+      if (state.page === 'models') {
+        toast(st.result === 'skipped' ? '模型已安装，无需重复下载' : '模型 ' + (st.label || st.key || '') + ' 下载安装完成', 'ok');
+        state.sig.models = '';
+        await loadPage();
+      }
+    } else if (st.result === 'failed') {
+      if (state.page === 'models') toast('模型下载失败：' + (st.error || '未知错误'), 'error');
+    } else if (st.result === 'cancelled') {
+      if (state.page === 'models') toast('已取消模型下载，分片已保留', 'warn');
+    }
+  };
+  dl.timer = setTimeout(tick, 700);
 }
 
 function renderCards(data) {
@@ -307,9 +446,11 @@ export function paint(data) {
   if (!$('#mdRoot')) {
     $('#content').innerHTML = '<div id="mdRoot"><div id="mdHardware"></div>' +
       '<div class="card" id="mdImportBar"><div class="row-between">' +
-      '<div><div class="card-title">导入模型权重（离线 zip）</div>' +
-      '<div class="card-sub">把已下载好的模型压缩包（如 retrochimera_uspto50k.zip）导入到模型权重目录，无需执行命令行脚本</div></div>' +
-      '<div class="btn-row"><button class="btn sm" id="mdImportBtn">导入模型</button></div></div>' +
+      '<div><div class="card-title">安装模型权重（在线下载 / 选择 zip 导入）</div>' +
+      '<div class="card-sub">权重体积大、不随安装器自动下载：可直接在线下载官方模型，也可把浏览器/网盘下好的 zip 导入到模型权重目录；同样支持在「运行环境 → 模型权重」操作</div></div>' +
+      '<div class="btn-row"><button class="btn sm" id="mdDlBtn">在线下载</button><button class="btn sm" id="mdImportBtn">选择 zip 导入</button></div></div>' +
+      '<div id="mdDownloadPanel" class="hidden" style="margin-top:12px"></div>' +
+      '<div id="mdDlStatus" style="margin-top:12px"></div>' +
       '<div id="mdImportPanel" class="hidden" style="margin-top:12px"></div>' +
       '<div id="mdImportStatus" style="margin-top:12px"></div>' +
       '<div id="mdImportResult"></div></div>' +
@@ -320,6 +461,7 @@ export function paint(data) {
   renderCards(data);
   renderConfig(data, false);
   syncImportUi(false);
+  paintDlUi(false);
 }
 
 function bindEvents() {
@@ -334,6 +476,45 @@ function bindEvents() {
     else if (e.target.id === 'mdImportForce') imp.force = !!e.target.checked;
   });
   root.addEventListener('click', async e => {
+    if (e.target.closest('#mdDlBtn')) {
+      dl.open = !dl.open;
+      paintDlUi(true);
+      if (dl.open && !(dl.status && dl.status.running)) {
+        // 展开时拉一次最新清单（含各模型安装状态）
+        api('/admin/api/models/download/status').then(st => { dl.status = st; if (st.models) dl.models = st.models; paintDlUi(true); }).catch(() => {});
+      }
+      return;
+    }
+    const dlKeyBtn = e.target.closest('[data-dl-key]');
+    if (dlKeyBtn) {
+      if (dlKeyBtn.disabled) return;
+      const key = dlKeyBtn.getAttribute('data-dl-key');
+      const m = dlModels().find(x => x.key === key) || {};
+      if (m.installed && !confirm('模型 ' + (String(m.label || key).split('（')[0]) + ' 已安装。重新在线下载会覆盖现有目录（下载并校验通过后才替换），继续？')) return;
+      dlKeyBtn.disabled = true;
+      try {
+        const out = await api('/admin/api/models/download', { method: 'POST', body: { key, force: !!m.installed } });
+        dl.status = out;
+        dl.open = true;
+        toast('已开始在线下载 ' + String(m.label || key).split('（')[0], 'ok');
+        paintDlUi(true);
+        startDlPoll();
+      } catch (err) {
+        toast(err.message, 'error');
+        dlKeyBtn.disabled = false;
+      }
+      return;
+    }
+    if (e.target.closest('#mdDlCancel2')) {
+      const btn = e.target.closest('#mdDlCancel2');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        await api('/admin/api/models/download/cancel', { method: 'POST', body: {} });
+        toast('正在取消下载，已下载的分片会保留', 'warn');
+      } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+      return;
+    }
     if (e.target.closest('#mdImportBtn')) {
       imp.open = !imp.open;
       syncImportUi(true);

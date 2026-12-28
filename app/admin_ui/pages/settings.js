@@ -1,5 +1,5 @@
 /* 设置：Web 化启动配置（零 .env）、云端地址自动发现、运行时入口与管理密码 */
-import { $, esc, num, toast, icon, openModal, closeModal, hashStr } from '../core/util.js';
+import { $, esc, num, fmtBytes, toast, icon, openModal, closeModal, hashStr } from '../core/util.js';
 import { api, setToken } from '../core/api.js';
 import { state, renderIfChanged } from '../core/state.js';
 
@@ -9,13 +9,260 @@ const GROUPS = [
   ['models', '模型与资源', '按本机硬件调整，大多数情况无需改动'],
 ];
 
+/* ---------- 模型权重：在线下载 / 选择 zip 导入（归拢在「本机运行环境」内） ---------- */
+const MD_PHASE = {
+  preparing: '准备中', probing: '探测下载源', downloading: '下载中', verifying: '校验 MD5',
+  extracting: '解压中', done: '完成', error: '失败', cancelled: '已取消'
+};
+const mdDlUi = {
+  timer: null, impTimer: null, open: false, models: [], modelsDir: '',
+  impPath: '', impKey: '', impForce: false, impHint: '', impHintClass: 'muted',
+  last: null, impLast: null
+};
+
+function mdModels() {
+  const raw = mdDlUi.models || (mdDlUi.impLast && mdDlUi.impLast.models) || [];
+  return Array.isArray(raw) ? raw : Object.values(raw || {});
+}
+
+function mdDlSnapshot() {
+  return mdDlUi.last || ((state.data.settings || {}).modelDownload) || {};
+}
+function mdImpSnapshot() {
+  return mdDlUi.impLast || ((state.data.settings || {}).modelImport) || {};
+}
+
+function mdRowsHtml() {
+  const dl = mdDlSnapshot(), im = mdImpSnapshot();
+  const dlBusy = !!dl.running, imBusy = !!im.running;
+  const models = mdModels();
+  if (!models.length) return '<div class="small muted">正在读取模型清单…</div>';
+  return models.map(m => {
+    const st = m.installed
+      ? '<span class="pill green">已安装</span>'
+      : '<span class="pill orange">未安装</span>';
+    const size = m.zip_bytes ? '压缩包约 ' + fmtBytes(m.zip_bytes) : '';
+    const installing = dl.running && dl.key === m.key;
+    const importing = im.running && (im.key === m.key);
+    const busyAll = dlBusy || imBusy;
+    return '<div class="row-between" style="padding:8px 0;border-top:1px dashed var(--line)">' +
+      '<div><div><b>' + esc(m.label) + '</b> ' + st +
+      (m.kind === 'forward' ? ' <span class="pill purple">独立正向</span>' : '') + '</div>' +
+      '<div class="small muted"><span class="mono">' + esc(m.key) + '</span> · ' + esc(m.dirname || '') +
+      (size ? ' · ' + esc(size) : '') + '</div></div>' +
+      '<div class="btn-row" style="margin:0">' +
+      '<button class="btn sm' + (m.installed ? '' : ' primary') + '" data-md-dl="' + esc(m.key) + '"' +
+      ((busyAll || installing) ? ' disabled' : '') + (importing ? ' disabled' : '') + '>' +
+      (installing ? '下载中…' : (m.installed ? '重新下载' : '在线下载安装')) + '</button>' +
+      '<button class="btn sm" data-md-imp="' + esc(m.key) + '"' + (busyAll ? ' disabled' : '') + '>' +
+      (importing ? '导入中…' : '选择 zip 安装') + '</button>' +
+      '</div></div>';
+  }).join('');
+}
+
+function mdStatusHtml() {
+  const dl = mdDlSnapshot(), im = mdImpSnapshot();
+  let html = '';
+  if (dl.running) {
+    const pct = Math.max(1, Math.min(100, num(dl.percent)));
+    const logs = (dl.logs || []).slice(-6);
+    html += '<div class="banner info" style="display:block;margin:10px 0 0">' +
+      '<div class="row-between"><span>正在下载 <b>' + esc(dl.label || dl.key || '模型') + '</b> · ' +
+      esc(MD_PHASE[dl.phase] || dl.phase || '处理中') + '</span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+      '<div style="margin:8px 0">' + '<progress value="' + pct + '" max="100"></progress>' + '</div>' +
+      '<div class="small">' + esc(dl.detail || '') + '</div>' +
+      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:110px">' + esc(logs.join('\n')) + '</pre>' : '') +
+      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdDlCancel">取消下载</button>' +
+      '<span class="small muted">取消后已下载的分片保留在 data/bootstrap/models_dl，下次下载自动续传。</span></div></div>';
+  } else if (dl.result === 'ok' || dl.result === 'skipped') {
+    html += '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:10px 0 0">' +
+      (dl.result === 'skipped' ? '模型 ' + esc(dl.key || '') + ' 已安装，无需重复下载。'
+        : '模型 ' + esc(dl.label || dl.key || '') + ' 在线下载并安装完成：' + esc(dl.detail || '') + '。可直接到「模型管理」点「加载」。') + '</div>';
+  } else if (dl.result === 'failed') {
+    html += '<div class="banner err" style="display:block;margin:10px 0 0">模型下载失败：' + esc(dl.error || dl.detail || '未知错误') +
+      '<div class="small" style="margin-top:4px">可重试「在线下载安装」（已下载的分片会续传），或用「选择 zip 安装」导入浏览器/网盘下好的压缩包。</div></div>';
+  } else if (dl.result === 'cancelled') {
+    html += '<div class="banner warn" style="display:block;margin:10px 0 0">已取消下载，分片已保留，可随时重试续传。</div>';
+  }
+  if (im.running) {
+    const pct = Math.max(1, Math.min(100, num(im.percent)));
+    const logs = (im.logs || []).slice(-5);
+    html += '<div class="banner info" style="display:block;margin:10px 0 0">' +
+      '<div class="row-between"><span>正在导入 zip：<b>' + esc(im.label || im.key || '模型') + '</b></span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+      '<div style="margin:8px 0">' + '<progress value="' + pct + '" max="100"></progress>' + '</div>' +
+      '<div class="small">' + esc(im.detail || '处理中…') + '</div>' +
+      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:90px">' + esc(logs.join('\n')) + '</pre>' : '') +
+      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImpCancel">取消导入</button></div></div>';
+  } else if (im.result === 'ok') {
+    html += '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:10px 0 0">zip 导入完成：' +
+      esc(im.label || im.key || '') + ' → ' + esc(im.target || '') + '</div>';
+  } else if (im.result === 'failed') {
+    html += '<div class="banner err" style="display:block;margin:10px 0 0">zip 导入失败：' + esc(im.error || im.detail || '未知错误') + '</div>';
+  } else if (im.result === 'cancelled') {
+    html += '<div class="banner warn" style="display:block;margin:10px 0 0">已取消 zip 导入，临时文件已清理，原有模型不受影响。</div>';
+  }
+  return html;
+}
+
+function mdImpFormHtml() {
+  const im = mdImpSnapshot();
+  const running = !!im.running;
+  const models = mdModels();
+  const key = mdDlUi.impKey || '';
+  const hint = mdDlUi.impHint || (mdDlUi.modelsDir ? '将解压到模型权重目录：' + mdDlUi.modelsDir : '');
+  return '<div class="group" style="margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:10px">' +
+    '<div class="small muted" style="margin-bottom:8px">选择浏览器或网盘下载好的模型压缩包（.zip，官方包名如 <span class="mono">retrochimera_uspto50k.zip</span>），' +
+    '会先解压到临时目录、校验权重齐全后再替换正式目录；无需执行命令行脚本。</div>' +
+    '<div class="field"><label for="mdZipPath">模型压缩包路径' +
+    (key ? '（安装为 <span class="mono">' + esc(key) + '</span>）' : '') + '</label>' +
+    '<div class="row"><div class="grow"><input type="text" id="mdZipPath" value="' + esc(mdDlUi.impPath || '') +
+    '" placeholder="例如 D:/下载/retrochimera_uspto50k.zip" autocomplete="off" spellcheck="false"' + (running ? ' disabled' : '') + '></div>' +
+    '<button class="btn sm" id="mdZipPick"' + (running ? ' disabled' : '') + '>选择 zip 文件…</button></div>' +
+    '<div class="field-hint"><span class="' + esc(mdDlUi.impHintClass || 'muted') + '">' + esc(hint) + '</span></div></div>' +
+    '<div class="grid c2">' +
+    '<div class="field"><label for="mdZipKey">模型型号</label><select id="mdZipKey"' + (running ? ' disabled' : '') + '>' +
+    '<option value=""' + (!key ? ' selected' : '') + '>按文件名 / 压缩包结构自动识别</option>' +
+    models.map(m => '<option value="' + esc(m.key) + '"' + (key === m.key ? ' selected' : '') + '>' +
+      esc(m.label) + '（' + esc(m.key) + '）</option>').join('') + '</select>' +
+    '<div class="field-hint">三个逆向模型的压缩包内容相同（都只有 models.json），文件名不含型号时请手动选择。</div></div>' +
+    '<div class="field"><label>选项</label><label class="switch"><input type="checkbox" id="mdZipForce"' +
+    (mdDlUi.impForce ? ' checked' : '') + (running ? ' disabled' : '') + '><span class="track"></span><span>覆盖已安装模型</span></label>' +
+    '<div class="field-hint">不勾选时目标模型已安装会拒绝导入；勾选后先解压校验，成功才替换旧目录，失败自动恢复。</div></div></div>' +
+    '<div class="btn-row"><button class="btn primary" id="mdZipGo"' + (running ? ' disabled' : '') + '>开始导入 zip</button>' +
+    '<button class="btn sm ghost" id="mdZipClose">收起</button>' +
+    '<span class="small muted">大模型解压可能需要几十秒，期间可离开本页，导入会在后台继续。</span></div></div>';
+}
+
+function paintMdDlUi(force) {
+  const rows = $('#mdRows');
+  if (rows) {
+    const html = mdRowsHtml();
+    const sig = hashStr(html);
+    if (force || rows.dataset.sig !== sig) { rows.innerHTML = html; rows.dataset.sig = sig; }
+  }
+  const st = $('#mdDlStatus');
+  if (st) {
+    const html = mdStatusHtml();
+    const sig = hashStr(html);
+    if (force || st.dataset.sig !== sig) { st.innerHTML = html; st.dataset.sig = sig; }
+  }
+  const form = $('#mdZipFormWrap');
+  if (form) {
+    const html = mdDlUi.open ? mdImpFormHtml() : '';
+    const sig = hashStr(html);
+    const active = document.activeElement;
+    const typing = active && active.id === 'mdZipPath' && form.contains(active);
+    if (form.dataset.sig !== sig && !typing) { form.innerHTML = html; form.dataset.sig = sig; }
+  }
+}
+
+function stopMdDlPoll() {
+  if (mdDlUi.timer) { clearTimeout(mdDlUi.timer); mdDlUi.timer = null; }
+}
+function stopMdImpPoll() {
+  if (mdDlUi.impTimer) { clearTimeout(mdDlUi.impTimer); mdDlUi.impTimer = null; }
+}
+
+function startMdDlPoll() {
+  stopMdDlPoll();
+  let fails = 0;
+  const tick = async () => {
+    mdDlUi.timer = null;
+    let st = null;
+    try {
+      st = await api('/admin/api/models/download/status');
+      fails = 0;
+    } catch (err) {
+      fails += 1;
+      if (fails > 30) return;
+      mdDlUi.timer = setTimeout(tick, 1500);
+      return;
+    }
+    if (!st) return;
+    mdDlUi.last = st;
+    if (st.models) mdDlUi.models = st.models;
+    if (st.models_dir) mdDlUi.modelsDir = st.models_dir;
+    if (state.page === 'settings') paintMdDlUi(false);
+    if (st.running) { mdDlUi.timer = setTimeout(tick, 1000); return; }
+    if (st.result === 'ok') {
+      toast('模型 ' + (st.label || st.key || '') + ' 下载安装完成', 'ok');
+      state.sig.settings = '';
+      await load();
+    } else if (st.result === 'failed') {
+      toast('模型下载失败：' + (st.error || '未知错误'), 'error');
+      state.sig.settings = '';
+      await load();
+    } else if (st.result === 'cancelled') {
+      toast('已取消模型下载，分片已保留', 'warn');
+      state.sig.settings = '';
+      await load();
+    } else if (st.result === 'skipped') {
+      toast('模型已安装，无需重复下载', 'ok');
+      state.sig.settings = '';
+      await load();
+    }
+  };
+  mdDlUi.timer = setTimeout(tick, 600);
+}
+
+function startMdImpPoll() {
+  stopMdImpPoll();
+  let fails = 0;
+  const tick = async () => {
+    mdDlUi.impTimer = null;
+    let st = null;
+    try {
+      st = await api('/admin/api/models/import/status');
+      fails = 0;
+    } catch (err) {
+      fails += 1;
+      if (fails > 30) return;
+      mdDlUi.impTimer = setTimeout(tick, 1500);
+      return;
+    }
+    if (!st) return;
+    mdDlUi.impLast = st;
+    if (st.models) mdDlUi.models = st.models;
+    if (st.models_dir) mdDlUi.modelsDir = st.models_dir;
+    if (state.page === 'settings') paintMdDlUi(false);
+    if (st.running) { mdDlUi.impTimer = setTimeout(tick, 1000); return; }
+    if (st.result === 'ok') {
+      toast('模型 ' + (st.label || st.key || '') + ' zip 导入完成', 'ok');
+      state.sig.settings = '';
+      await load();
+    } else if (st.result === 'failed') {
+      toast('zip 导入失败：' + (st.error || '未知错误'), 'error');
+      state.sig.settings = '';
+      await load();
+    } else if (st.result === 'cancelled') {
+      toast('已取消 zip 导入', 'warn');
+      state.sig.settings = '';
+      await load();
+    }
+  };
+  mdDlUi.impTimer = setTimeout(tick, 600);
+}
+
+function mdWeightsSectionHtml() {
+  return '<div id="mdWeightsBox" style="margin-top:12px">' +
+    '<div class="row-between" style="margin-bottom:2px"><div class="access-step-title">模型权重（在线下载 / 选择 zip 安装）</div>' +
+    '<button class="btn sm ghost" data-nav="models">到模型管理加载 ' + icon('arrow') + '</button></div>' +
+    '<div class="small muted" style="margin-bottom:6px">模型权重体积较大（单个 0.2～4.4 GB），安装阶段不会自动下载；在这里选择需要的模型在线下载，或导入已有的官方 zip。' +
+    '装好后到「模型管理」点「加载」即可。</div>' +
+    '<div id="mdRows"></div><div id="mdDlStatus"></div><div id="mdZipFormWrap"></div></div>';
+}
+
+/* ---------- 模型权重区块事件处理 ---------- */
+
 export async function load() {
-  const [data, feedback, environment, envInstall, gpuPkg] = await Promise.all([
+  const [data, feedback, environment, envInstall, gpuPkg, mdlImp, mdlDl] = await Promise.all([
     api('/admin/api/settings/boot'),
     api('/admin/api/feedback'),
     api('/admin/api/environment').catch(() => null),
     api('/admin/api/environment/install').catch(() => null),
-    api('/admin/api/environment/gpu-package').catch(() => null)
+    api('/admin/api/environment/gpu-package').catch(() => null),
+    api('/admin/api/models/import/status').catch(() => null),
+    api('/admin/api/models/download/status').catch(() => null)
   ]);
   if (environment && envInstall) environment.install = envInstall;
   if (environment && gpuPkg) environment.gpuPackage = gpuPkg;
@@ -24,11 +271,24 @@ export async function load() {
     if (gpuPkg.running) gpuPkgUi.open = true;
   }
   if (gpuPkg && gpuPkg.running) pollGpuPkgInstall(); else if (gpuPkg) stopGpuPkgPoll();
+  const dlStatus = mdlDl;
+  if (dlStatus) {
+    mdDlUi.last = dlStatus;
+    mdDlUi.models = dlStatus.models || mdDlUi.models;
+    mdDlUi.modelsDir = dlStatus.models_dir || mdDlUi.modelsDir;
+    if (dlStatus.running) { mdDlUi.open = true; startMdDlPoll(); }
+  }
+  if (mdlImp) {
+    mdDlUi.impLast = mdlImp;
+    if (mdlImp.models) mdDlUi.models = mdlImp.models;
+    if (mdlImp.models_dir) mdDlUi.modelsDir = mdlImp.models_dir;
+    if (mdlImp.running) { mdDlUi.open = true; startMdImpPoll(); }
+  }
   if (state.page !== 'settings') return;
   window.RS_WINDOWS = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '') ||
     String((data && data.platform && data.platform.os) || '').toLowerCase().includes('win') ||
     String((environment && environment.os) || '').toLowerCase().includes('win');
-  const merged = { ...data, feedback, environment };
+  const merged = { ...data, feedback, environment, modelDownload: dlStatus, modelImport: mdlImp };
   state.data.settings = merged;
   renderIfChanged('settings', merged);
 }
@@ -297,8 +557,134 @@ export function paint(data) {
     });
     $('#stRoot').addEventListener('input', e => {
       if (e.target.id === 'gpuPkgPath') gpuPkgUi.path = e.target.value;
+      else if (e.target.id === 'mdZipPath') mdDlUi.impPath = e.target.value;
+    });
+    $('#stRoot').addEventListener('change', e => {
+      if (e.target.id === 'mdZipKey') mdDlUi.impKey = e.target.value;
+      else if (e.target.id === 'mdZipForce') mdDlUi.impForce = !!e.target.checked;
     });
     $('#stRoot').addEventListener('click', async e => {
+      /* ---- 模型权重：在线下载 ---- */
+      const dlBtn = e.target.closest('[data-md-dl]');
+      if (dlBtn) {
+        if (dlBtn.disabled) return;
+        const key = dlBtn.getAttribute('data-md-dl');
+        const m = mdModels().find(x => x.key === key) || {};
+        if (m.installed && !confirm('模型 ' + (m.label || key) + ' 已安装。重新在线下载会覆盖现有目录（下载到临时目录校验通过后才替换），继续？')) return;
+        dlBtn.disabled = true;
+        try {
+          await api('/admin/api/models/download', { method: 'POST', body: { key, force: !!m.installed } });
+          toast('已开始在线下载 ' + (m.label || key), 'ok');
+          mdDlUi.last = { ...(mdDlUi.last || {}), running: true, key, label: m.label || key, phase: 'preparing',
+            percent: 0, detail: '正在准备下载…', logs: [], result: '', error: '' };
+          paintMdDlUi(true);
+          startMdDlPoll();
+        } catch (err) {
+          toast(err.message, 'error');
+          dlBtn.disabled = false;
+        }
+        return;
+      }
+      if (e.target.closest('#mdDlCancel')) {
+        const btn = e.target.closest('#mdDlCancel');
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          await api('/admin/api/models/download/cancel', { method: 'POST', body: {} });
+          toast('正在取消下载，已下载的分片会保留', 'warn');
+        } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+        return;
+      }
+      /* ---- 模型权重：选择 zip 导入 ---- */
+      const impBtn = e.target.closest('[data-md-imp]');
+      if (impBtn) {
+        if (impBtn.disabled) return;
+        const key = impBtn.getAttribute('data-md-imp');
+        mdDlUi.open = true;
+        mdDlUi.impKey = key || '';
+        mdDlUi.impHint = '';
+        mdDlUi.impHintClass = 'muted';
+        paintMdDlUi(true);
+        const el = $('#mdZipPath');
+        if (el) el.focus();
+        return;
+      }
+      if (e.target.closest('#mdZipPick')) {
+        const btn = e.target.closest('#mdZipPick');
+        if (btn.disabled) return;
+        if (!window.RS_WINDOWS) { toast('当前系统不支持原生文件选择，请直接输入压缩包路径', 'warn'); return; }
+        const input = $('#mdZipPath');
+        mdDlUi.impPath = (input ? input.value : (mdDlUi.impPath || '')).trim();
+        btn.disabled = true;
+        try {
+          const out = await api('/admin/api/pick-file', {
+            method: 'POST', timeoutMs: 240000,
+            body: { initial: mdDlUi.impPath, title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
+          });
+          if (out && out.path) {
+            mdDlUi.impPath = out.path;
+            mdDlUi.impHint = '已选择：' + out.path;
+            mdDlUi.impHintClass = 'mono';
+            toast('已选择：' + out.path, 'ok');
+          } else if (out && out.ok === false && !out.cancelled) {
+            mdDlUi.impHint = '原生文件选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
+            mdDlUi.impHintClass = 'err-text';
+          }
+        } catch (err) {
+          mdDlUi.impHint = '文件选择失败：' + err.message;
+          mdDlUi.impHintClass = 'err-text';
+          toast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+          paintMdDlUi(true);
+        }
+        return;
+      }
+      if (e.target.closest('#mdZipGo')) {
+        const go = e.target.closest('#mdZipGo');
+        if (go.disabled) return;
+        const input = $('#mdZipPath');
+        const keyEl = $('#mdZipKey');
+        const forceEl = $('#mdZipForce');
+        mdDlUi.impPath = (input ? input.value : (mdDlUi.impPath || '')).trim();
+        mdDlUi.impKey = keyEl ? keyEl.value : (mdDlUi.impKey || '');
+        mdDlUi.impForce = !!(forceEl && forceEl.checked);
+        if (!mdDlUi.impPath) { toast('请先选择或填写模型压缩包（.zip）路径', 'error'); return; }
+        go.disabled = true;
+        try {
+          const out = await api('/admin/api/models/import', {
+            method: 'POST', timeoutMs: 60000,
+            body: { path: mdDlUi.impPath, key: mdDlUi.impKey || 'auto', force: mdDlUi.impForce }
+          });
+          mdDlUi.impLast = out;
+          mdDlUi.impHint = '已开始导入 zip，进度会在下方实时显示…';
+          mdDlUi.impHintClass = 'muted';
+          toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
+          paintMdDlUi(true);
+          startMdImpPoll();
+        } catch (err) {
+          mdDlUi.impHint = err.message;
+          mdDlUi.impHintClass = 'err-text';
+          toast(err.message, 'error');
+          paintMdDlUi(true);
+        }
+        return;
+      }
+      if (e.target.closest('#mdZipClose')) {
+        mdDlUi.open = false;
+        paintMdDlUi(true);
+        return;
+      }
+      if (e.target.closest('#mdImpCancel')) {
+        const btn = e.target.closest('#mdImpCancel');
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          await api('/admin/api/models/import/cancel', { method: 'POST', body: {} });
+          toast('正在取消导入并清理临时文件…', 'warn');
+        } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+        return;
+      }
       if (e.target.closest('#gpuPkgBtn')) {
         gpuPkgUi.open = !gpuPkgUi.open;
         paintGpuPkgUi(true);
@@ -411,9 +797,12 @@ export function paint(data) {
         if (btn.disabled) return;
         const env = (state.data.settings || {}).environment || {};
         const skipped = !!env.skipped_install;
+        const tc0 = env.torch || {};
         const msg = skipped
           ? '将补装完整运行环境（PyTorch 与模型依赖；GPU 可用时默认首选 GPU 版，约 2.3GB，可能需几分钟）。期间请勿关闭服务，继续？'
-          : '将重新校验并补装缺失的运行环境依赖（可能需几分钟）。继续？';
+          : '将重新校验运行环境并补装缺失 / 损坏的依赖（已就绪的组件会跳过；当前 PyTorch：' +
+            (tc0.variant === 'gpu' ? 'GPU 版 ' + (tc0.version || '') : tc0.variant === 'cpu' ? 'CPU 版 ' + (tc0.version || '') : '未安装') +
+            '，如只需更换 PyTorch 变体请用旁边按钮）。可能需几分钟，继续？';
         if (!confirm(msg)) return;
         btn.disabled = true;
         const box = $('#envInstalling');
@@ -582,20 +971,22 @@ export function paint(data) {
   window.RS_ENV_INSTALL = envInstallState;
   const titleHint = skipped
     ? '当前为「跳过完整安装」模式：仅装了管理后台最小依赖，推理 / 模型功能需要补装完整环境后才能使用'
-    : (missingMods.length ? '检测到缺失模块：' + missingMods.join(', ') : '默认安装 CPU 版即可运行；GPU 版按需安装，也可卸载回到 CPU');
+    : (missingMods.length ? '检测到缺失模块：' + missingMods.join(', ') : '运行环境已就绪；如需修复可点「修复 / 重新安装运行环境」，GPU 版按需安装或卸载回 CPU');
+  const installedAny = torchVariant !== 'none';
   $('#stEnv').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">本机运行环境</h3>' +
     '<span class="card-sub">' + esc(titleHint) + '</span></div>' +
     '<div class="kv small">' +
     '<span class="k">Python</span><span class="mono">' + esc(env.python || (s.platform || {}).python || '—') + ' · ' + esc(env.portable_runtime ? '便携 runtime/' : '系统 Python') + '</span>' +
-    '<span class="k">PyTorch</span><span>' + esc(torchLabel) + (tc.version ? ' · <span class="mono">' + esc(tc.version) + '</span>' : '') + '</span>' +
+    '<span class="k">PyTorch</span><span>' + esc(torchLabel) + (tc.version ? ' · <span class="mono">' + esc(tc.version) + '</span>' : '') +
+      (torchVariant === 'gpu' ? ' · CUDA ' + (tc.cuda ? '<span class="pill green">可用</span>' : '<span class="pill orange">不可用</span>') : '') + '</span>' +
     '<span class="k">GPU</span><span>' + (gpu.name ? esc(gpu.name) + ' · 显存 ' + num(gpu.memory_total_mb ? gpu.memory_total_mb / 1024 : 0) + ' GB · 驱动 ' + esc(gpu.driver || '—') : '未检测到 NVIDIA GPU（使用 CPU 推理）') + '</span>' +
     (missingMods.length ? '<span class="k">缺失模块</span><span class="mono">' + esc(missingMods.slice(0, 12).join(', ') + (missingMods.length > 12 ? ' …' : '')) + '</span>' : '') +
     '</div>' +
     '<div class="btn-row">' +
-    '<button class="btn sm primary" id="envRepair"' + (envBusy ? ' disabled' : '') + '>' + (needsRepair ? '补装 / 修复运行环境（推荐）' : '重新校验并补装运行环境') + '</button>' +
+    '<button class="btn sm' + (needsRepair ? ' primary' : '') + '" id="envRepair"' + (envBusy ? ' disabled' : '') + '>' + (needsRepair ? '补装 / 修复运行环境（推荐）' : '修复 / 重新安装运行环境') + '</button>' +
     (torchVariant === 'gpu'
       ? '<button class="btn sm" id="torchToCpu"' + (envBusy ? ' disabled' : '') + '>卸载 GPU 版并回到 CPU 版</button>'
-      : '<button class="btn sm primary" id="torchToGpu"' + (canGpu && !envBusy ? '' : ' disabled title="' + (envBusy ? '环境任务进行中' : '本机未检测到可用 NVIDIA GPU') + '"') + '>安装 GPU 版（CUDA 12.1，约 2.3GB）</button>') +
+      : '<button class="btn sm' + (installedAny ? '' : ' primary') + '" id="torchToGpu"' + (canGpu && !envBusy ? '' : ' disabled title="' + (envBusy ? '环境任务进行中' : '本机未检测到可用 NVIDIA GPU') + '"') + '>安装 GPU 版（CUDA 12.1，约 2.3GB）</button>') +
     '<span id="torchSwitching" class="small muted hidden">正在切换 PyTorch 变体，可能需要几分钟…</span></div>' +
     '<div id="envInstalling" class="small muted" style="margin-top:8px' + (envBusy ? '' : ';display:none') + '">' +
     (envBusy ? esc((envInstallState.step || '正在补装运行环境') + ' · ' + (envInstallState.percent || 0).toFixed(1) + '%' + (envInstallState.detail ? ' · ' + envInstallState.detail : '')) : '') + '</div>' +
@@ -603,13 +994,16 @@ export function paint(data) {
     '<span class="small muted">用离线 zip / wheel 目录导入 GPU 版 PyTorch，不联网</span></div></div>' +
     '<div id="gpuPkgPanelWrap">' + (gpuPkgUi.open ? gpuPkgPanelHtml(!!gpuPkgRunning) : '') + '</div>' +
     '<div id="gpuPkgStatus">' + gpuPkgStatusHtml(gpuPkgUi.last) + '</div>' +
+    mdWeightsSectionHtml() +
     '<div class="kv small" style="margin-top:10px">' +
     '<span class="k">中文路径兼容</span><span>' + esc(aliasText(paths.root_alias)) + ' · UTF-8 模式 ' + (env.utf8_mode ? '已开启' : '子进程已开启') + '</span>' +
     '<span class="k">设备码</span><span class="mono">' + esc((s.feedback || {}).device_code || '—') + '</span>' +
     '<button class="btn sm" id="copyDeviceCode">复制设备码</button>' +
     '<span class="k">模型目录</span><span class="mono">' + esc(paths.models || '—') + '</span>' +
     (paths.models_alias && paths.models_alias !== 'none' ? '<span class="k">子进程访问</span><span class="mono">' + esc(paths.models_native || '') + '（' + esc(aliasText(paths.models_alias)) + '）</span>' : '') +
-    '</div><div class="sep"></div><div class="small muted">模型权重可放在含中文的路径，启动时自动建立 ASCII 安全入口（不复制权重）。设备码为每台设备永久标识，出问题发给开发者即可检索该设备的报错日志。默认装 CPU 版即可直接运行；有 NVIDIA 显卡时可在此按需安装 GPU 版加速，也可随时卸载 GPU 版回到 CPU。若环境异常，重新双击 <code>start.bat</code> / <code>start.sh</code> 会自动检查并修复。</div></div>';
+    '</div><div class="sep"></div><div class="small muted">模型权重可放在含中文的路径，启动时自动建立 ASCII 安全入口（不复制权重）。设备码为每台设备永久标识，出问题发给开发者即可检索该设备的报错日志。环境装好后此页显示实际 PyTorch 变体与 CUDA 状态；「修复 / 重新安装运行环境」用于补装缺失模块或恢复损坏的依赖，不会重复安装已就绪的组件。若环境异常，重新双击 <code>start.bat</code> / <code>start.sh</code> 也会自动检查并修复。</div></div>';
+  // 模型权重区块依赖卡片渲染完成后再填充（避免 innerHTML 覆盖）
+  paintMdDlUi(true);
 
   $('#stBoot').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">应用设置</h3>' +
     '<span class="card-sub">保存即写入本机 data/infer.sqlite3，无需编辑任何环境变量</span></div>' +

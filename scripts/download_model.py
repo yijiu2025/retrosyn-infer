@@ -275,7 +275,12 @@ def _http_hint(exc: urllib.error.HTTPError, url: str) -> str:
     return f"下载源返回 HTTP {code}：{url}"
 
 
-def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress) -> None:
+class _Cancelled(Exception):
+    """在线下载被管理后台取消（与 Ctrl-C 区分，便于清理分片）。"""
+
+
+def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress,
+                    cancel=None) -> None:
     expected = end - start + 1
     for attempt in range(RETRIES):
         have = path.stat().st_size if path.is_file() else 0
@@ -289,6 +294,8 @@ def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress)
                     raise RuntimeError(f"服务器未按分片返回（HTTP {resp.status}），无法断点续传")
                 with path.open("ab" if have else "wb") as fh:
                     while True:
+                        if cancel is not None and cancel():
+                            raise _Cancelled()
                         buf = resp.read(262144)
                         if not buf:
                             break
@@ -297,6 +304,8 @@ def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress)
             if path.stat().st_size >= expected:
                 return
             raise RuntimeError("分片未下载完整")
+        except _Cancelled:
+            raise
         except urllib.error.HTTPError as exc:
             if attempt == RETRIES - 1:
                 raise RuntimeError(_http_hint(exc, url)) from exc
@@ -307,7 +316,7 @@ def _download_range(url: str, path: Path, start: int, end: int, prog: _Progress)
             time.sleep(1.5 * (attempt + 1))
 
 
-def _download_single(url: str, path: Path, prog: _Progress) -> None:
+def _download_single(url: str, path: Path, prog: _Progress, cancel=None) -> None:
     for attempt in range(RETRIES):
         have = path.stat().st_size if path.is_file() else 0
         headers = {"User-Agent": UA, "Accept": "*/*"}
@@ -323,12 +332,16 @@ def _download_single(url: str, path: Path, prog: _Progress) -> None:
                 mode = "ab" if have else "wb"
                 with path.open(mode) as fh:
                     while True:
+                        if cancel is not None and cancel():
+                            raise _Cancelled()
                         buf = resp.read(262144)
                         if not buf:
                             break
                         fh.write(buf)
                         prog.add(len(buf))
             return
+        except _Cancelled:
+            raise
         except urllib.error.HTTPError as exc:
             if attempt == RETRIES - 1:
                 raise RuntimeError(_http_hint(exc, url)) from exc
@@ -339,14 +352,30 @@ def _download_single(url: str, path: Path, prog: _Progress) -> None:
             time.sleep(1.5 * (attempt + 1))
 
 
-def download(url: str, dest: Path, threads: int, label: str) -> None:
+def download(url: str, dest: Path, threads: int, label: str,
+             on_progress=None, cancel=None) -> None:
+    """下载到 dest。on_progress("downloading", done, total, speed_bps) / cancel()->bool 可选（管理后台用）。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     total, range_ok = probe_total(url)
     prog = _Progress(total, label)
+    if on_progress is not None:
+        orig_add = prog.add
+
+        def _add(n: int) -> None:
+            orig_add(n)
+            on_progress("downloading", prog.done, prog.total, prog.done / max(0.1, time.time() - prog._t0))
+
+        prog.add = _add  # type: ignore[method-assign]
+
+    def _noop_prog() -> None:
+        if on_progress is not None:
+            on_progress("downloading", prog.done, prog.total, prog.done / max(0.1, time.time() - prog._t0))
+
     if total <= 0 or not range_ok or threads <= 1 or total < 2 * CHUNK:
         prog.render()
-        _download_single(url, dest, prog)
+        _download_single(url, dest, prog, cancel=cancel)
         prog.render()
+        _noop_prog()
         sys.stdout.write("\n")
         return
     n = max(2, min(threads, 8))
@@ -363,9 +392,12 @@ def download(url: str, dest: Path, threads: int, label: str) -> None:
     prog.render()
     try:
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            futures = [pool.submit(_download_range, url, p, s, e, prog) for p, s, e in jobs]
+            futures = [pool.submit(_download_range, url, p, s, e, prog, cancel) for p, s, e in jobs]
             for fut in futures:
                 fut.result()
+    except _Cancelled:
+        sys.stdout.write("\n")
+        raise
     except Exception:
         sys.stdout.write("\n")
         raise
@@ -379,6 +411,7 @@ def download(url: str, dest: Path, threads: int, label: str) -> None:
     got = dest.stat().st_size
     if total and got != total:
         raise RuntimeError(f"合并后大小不一致：{got} / {total}")
+    _noop_prog()
     print(f"下载完成：{dest}（{got / 1048576:.1f} MB）")
 
 
@@ -406,8 +439,11 @@ def verify_md5(path: Path, expected: str) -> None:
 
 
 # --------------------------------------------------------------------------- 解压
-def extract_zip(zip_path: Path, target: Path) -> None:
-    """把 zip 解压到 target（先解到临时目录再原子替换，避免半成品目录被误判已安装）。"""
+def extract_zip(zip_path: Path, target: Path, on_progress=None, cancel=None) -> None:
+    """把 zip 解压到 target（先解到临时目录再原子替换，避免半成品目录被误判已安装）。
+
+    on_progress("extracting", done_bytes, total_bytes, name) / cancel()->bool 可选（管理后台用）。
+    """
     tmp = target.parent / (target.name + ".extracting")
     if tmp.exists():
         shutil.rmtree(tmp, ignore_errors=True)
@@ -422,10 +458,13 @@ def extract_zip(zip_path: Path, target: Path) -> None:
             tops = {n.split("/", 1)[0] for n in names if n.strip("/")}
             single_dir = len(tops) == 1 and any(n.startswith(next(iter(tops)) + "/") for n in names)
             prefix = (next(iter(tops)) + "/") if single_dir else ""
-            for info in zf.infolist():
+            infos = [i for i in zf.infolist() if not i.filename.endswith("/")]
+            total_bytes = sum(max(0, int(i.file_size or 0)) for i in infos) or 1
+            done_bytes = 0
+            for info in infos:
+                if cancel is not None and cancel():
+                    raise _Cancelled()
                 name = info.filename
-                if name.endswith("/"):
-                    continue
                 if prefix and name.startswith(prefix):
                     name = name[len(prefix):]
                 if not name or name.startswith("/") or ".." in Path(name).parts:
@@ -433,7 +472,19 @@ def extract_zip(zip_path: Path, target: Path) -> None:
                 out = tmp / name
                 out.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, out.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+                    while True:
+                        if cancel is not None and cancel():
+                            raise _Cancelled()
+                        buf = src.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        done_bytes += len(buf)
+                        if on_progress is not None:
+                            on_progress("extracting", done_bytes, total_bytes, name.rsplit("/", 1)[-1])
+    except _Cancelled:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -443,56 +494,108 @@ def extract_zip(zip_path: Path, target: Path) -> None:
 
 
 # --------------------------------------------------------------------------- 主流程
-def install_one(key: str, models_dir: Path, args: argparse.Namespace) -> int:
+class _NullLogger:
+    """install_model 的默认日志器（脚本调用可传 print）。"""
+
+    def __call__(self, msg: str) -> None:
+        print(msg, flush=True)
+
+
+def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = "",
+                  threads: int = DEFAULT_THREADS, force: bool = False, keep_zip: bool = False,
+                  no_checksum: bool = False, check: bool = False,
+                  log: Optional[Any] = None, on_progress: Optional[Any] = None,
+                  cancel: Optional[Any] = None) -> Dict[str, Any]:
+    """单模型安装（下载 → 校验 → 解压 → 校验权重），供脚本与 Web 管理后台共用。
+
+    返回 {"key", "ok" ("ok"|"skipped"|"error"), "target", "zip_path", "error"}。
+    log(msg) 写日志；on_progress(phase, done, total, detail) 汇报阶段进度；
+    cancel()->bool 返回 True 时中止（下载/解压/校验均会尽快退出）。
+    取消时抛 _Cancelled；其他失败抛 RuntimeError/ValueError（消息为中文可读文本）。
+    """
+    emit = log if log is not None else _NullLogger()
+    prog = on_progress if on_progress is not None else (lambda *a: None)
+    cancelled = cancel if cancel is not None else (lambda: False)
+    if key not in MODELS:
+        raise ValueError(f"未知模型 key：{key}（可选：{', '.join(MODELS)}）")
     meta = MODELS[key]
     dirname = str(meta["dirname"])
-    target = models_dir / dirname
+    target = Path(models_dir) / dirname
     kind = str(meta["kind"])
     label = f"{key}"
-    if is_installed(target, kind) and not args.force:
-        print(f"[跳过] {key} 已安装：{target}")
-        return 0
-    if args.check:
-        print(f"[未安装] {key} → 应为 {target}")
-        return 0
+    if is_installed(target, kind) and not force:
+        emit(f"[跳过] {key} 已安装：{target}")
+        return {"key": key, "ok": "skipped", "target": str(target), "zip_path": "", "error": ""}
+    if check:
+        emit(f"[未安装] {key} → 应为 {target}")
+        return {"key": key, "ok": "error", "target": str(target), "zip_path": "",
+                "error": "未安装"}
 
     zip_path: Optional[Path] = None
-    if args.from_zip:
-        src = Path(args.from_zip).expanduser()
+    if from_zip:
+        src = Path(from_zip).expanduser()
         if src.is_dir():
             src = src / f"{dirname}.zip"
         if not src.is_file():
-            print(f"[失败] 找不到本地压缩包：{src}", file=sys.stderr)
-            return 1
+            raise FileNotFoundError(f"找不到本地压缩包：{src}")
         zip_path = src
-        print(f"[导入] {key} ← {zip_path}")
+        emit(f"[导入] {key} ← {zip_path}")
     else:
-        urls = candidate_urls({**meta, "key": key}, args.url)
+        urls = candidate_urls({**meta, "key": key}, url or "")
         zip_path = DL_DIR / f"{dirname}.zip"
-        if args.force and zip_path.exists():
+        if force and zip_path.exists():
             zip_path.unlink()
-        print(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{args.threads} 线程，共 {len(urls)} 个候选源）")
-        url, total, _range_ok = _pick_source(urls)
+        emit(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{threads} 线程，共 {len(urls)} 个候选源）")
+        prog("probing", 0, int(meta.get("zip_bytes") or 0), "正在探测可用下载源…")
+        url_sel, total, _range_ok = _pick_source(urls)
         if total and int(meta["zip_bytes"]) and total != int(meta["zip_bytes"]):
-            print(f"[提示] 源报告大小 {total} 与官方 {meta['zip_bytes']} 不一致，仍继续下载并做 MD5 校验")
-        print(f"[来源] {url}")
-        download(url, zip_path, args.threads, label)
-        if not args.no_checksum:
+            emit(f"[提示] 源报告大小 {total} 与官方 {meta['zip_bytes']} 不一致，仍继续下载并做 MD5 校验")
+        emit(f"[来源] {url_sel}")
+        prog("downloading", 0, total or int(meta.get("zip_bytes") or 0), f"正在下载（{threads} 线程）：{url_sel}")
+        download(url_sel, zip_path, threads, label, on_progress=on_progress, cancel=cancel)
+        if cancelled():
+            raise _Cancelled()
+        if not no_checksum:
+            prog("verifying", 0, 0, "正在校验压缩包 MD5…")
+            emit("校验 MD5 …")
             verify_md5(zip_path, str(meta.get("md5") or ""))
+            emit("MD5 校验通过")
 
-    print(f"[解压] {zip_path.name} → {target}")
-    extract_zip(zip_path, target)
+    if cancelled():
+        raise _Cancelled()
+    emit(f"[解压] {zip_path.name} → {target}")
+    prog("extracting", 0, 1, f"正在解压到 {target.name}/")
+    extract_zip(zip_path, target, on_progress=on_progress, cancel=cancel)
     if not is_installed(target, kind):
-        print(f"[失败] 解压完成但未找到权重文件，请检查压缩包内容（应为 models.json 或 combined.ckpt）：{target}",
-              file=sys.stderr)
-        return 1
-    print(f"[完成] {key} 已安装：{target}")
-    if not args.keep_zip and zip_path.parent == DL_DIR:
+        raise RuntimeError(f"解压完成但未找到权重文件，请检查压缩包内容（应为 models.json 或 combined.ckpt）：{target}")
+    emit(f"[完成] {key} 已安装：{target}")
+    if not keep_zip and zip_path is not None and zip_path.parent == DL_DIR:
         try:
             zip_path.unlink()
         except OSError:
             pass
-    return 0
+    prog("done", 1, 1, f"{key} 已安装：{target}")
+    return {"key": key, "ok": "ok", "target": str(target), "zip_path": str(zip_path or ""), "error": ""}
+
+
+def install_one(key: str, models_dir: Path, args: argparse.Namespace) -> int:
+    """命令行入口：复用 install_model（与 Web 管理后台同一套下载/校验/解压逻辑）。"""
+    try:
+        install_model(
+            key, models_dir,
+            from_zip=args.from_zip or "",
+            url=args.url or "",
+            threads=args.threads,
+            force=args.force,
+            keep_zip=args.keep_zip,
+            no_checksum=args.no_checksum,
+            check=args.check,
+            log=print,
+        )
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"[失败] {key}：{exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_list(models_dir: Path) -> int:

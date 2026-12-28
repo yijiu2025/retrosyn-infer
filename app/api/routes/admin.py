@@ -26,6 +26,7 @@ from app.services import (
     event_log,
     hardware,
     job_manager,
+    model_download,
     model_import,
     model_manager,
     provider_agent,
@@ -274,6 +275,36 @@ def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
 def cancel_model_import() -> dict:
     """请求取消正在进行的模型导入（后台线程在下一个数据块边界停止并清理临时目录）。"""
     st = model_import.cancel()
+    return {"ok": True, **st}
+
+
+@router.get("/models/download/status")
+def get_model_download_status() -> dict:
+    """查询模型在线下载任务状态（含进度、日志与各模型安装状态），供设置页 / 模型页轮询。"""
+    return {"ok": True, **model_download.status()}
+
+
+@router.post("/models/download")
+def start_model_download(body: Optional[Dict[str, Any]] = None) -> dict:
+    """在线下载并安装官方模型权重（figshare 官方源 / RETROSIN_MODEL_MIRROR 镜像）。
+
+    body: {key: 'uspto50k'|'pistachio'|'uspto_full'|'forward_pistachio', force?: bool}
+    后台线程执行下载 → MD5 校验 → 解压 → 校验权重（与 scripts/download_model.py 同一套实现），
+    进度写入进程内状态，供前端轮询。
+    """
+    payload = body or {}
+    try:
+        st = model_download.start(str(payload.get("key") or ""), bool(payload.get("force")))
+    except model_download.DownloadError_ as exc:
+        raise AppError(exc.message, exc.status, exc.code) from exc
+    event_log.log_event("info", "admin", f"开始在线下载模型 {st.get('key') or '?'}（{st.get('label') or ''}）")
+    return {"ok": True, "started": True, **st}
+
+
+@router.post("/models/download/cancel")
+def cancel_model_download() -> dict:
+    """请求取消正在进行的模型在线下载（分片保留，下次下载自动续传）。"""
+    st = model_download.cancel()
     return {"ok": True, **st}
 
 
@@ -1055,7 +1086,10 @@ def environment() -> dict:
                 version = str(importlib.metadata.version("torch") or "")
             except importlib.metadata.PackageNotFoundError:
                 version = ""
-            variant = "gpu" if "+cu" in version.toLowerCase() else "cpu"
+            # 注意：这里是 Python，不是 JS——必须用 str.lower()；以前误写成
+            # version.toLowerCase() 抛 AttributeError 被外层 except 吞掉，
+            # 导致已装 GPU 版 torch 时环境页永远显示「PyTorch 未安装」。
+            variant = "gpu" if "+cu" in version.lower() else "cpu"
             cuda = _torch_cuda_cached(version) if variant == "gpu" else False
             torch_info = {
                 "installed": True,

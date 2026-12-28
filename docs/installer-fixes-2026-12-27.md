@@ -623,3 +623,117 @@ pip: Collecting mpmath<1.4,>=1.1.0 (from sympy)
 | --- | --- |
 | `scripts/bootstrap.py` | 新增 `_env_with_scripts(py)`；4 处 pip 子进程 env 改用该函数；`_pip_install_stream`/`_pkg_report_simple`/`_pkg_report` 的 `pip install` 补 `--no-warn-script-location` |
 | `docs/installer-fixes-2026-12-27.md` | 新增第 10 节 |
+
+---
+
+## 11. 本轮修复（2026-12-28 18:42 现场）：环境页显示「PyTorch 未安装」· 安装页等待管理界面超时 · 模型权重归拢到设置页并支持在线下载
+
+对应现场反馈：
+
+1. 安装完成后安装页停在「管理界面尚未响应（已等待 60+ 秒）…请查看右下角托盘图标，或重新双击 start.bat」，其实网关已经在跑；
+2. 管理后台「设置 → 本机运行环境」里明明已装好 GPU 版 torch，却显示 **PyTorch 未安装**，旁边还挂着「安装 GPU 版（CUDA 12.1，约 2.3GB）」按钮；
+3. 不知道模型权重该在哪儿装、装完怎么加载；
+4. 希望**既能在线下载模型，也能手动选择 zip 安装包**；
+5. 希望「模型权重」和「运行环境」的设置**放在一起**。
+
+### 11.1 BUG 1：环境页永远显示「PyTorch 未安装」
+
+**根因**：`app/api/routes/admin.py` 的 `environment()` 里判断 torch 变体时写了 JS 风格的
+`version.toLowerCase()`（本应是 Python 的 `version.lower()`）。只要本机装了 torch，这一行就抛
+`AttributeError: 'str' object has no attribute 'toLowerCase'`，被外层 `except Exception: pass` 静默吞掉，
+`torch_info` 保持初始值 `{"installed": False, "variant": "none", "version": "", "cuda": False}`。
+表现就是：安装器校验 `torch=2.2.2+cu121 · CUDA=True` 明明通过，管理后台却一直显示「未安装」，
+并一直显示「安装 GPU 版」按钮；`can_install_gpu` 为真时用户点它还会再下一遍 2.3GB。
+
+**修复**：
+
+- `app/api/routes/admin.py`：改为 `version.lower()` 并加注释说明踩坑；装了 torch 后按版本号里的
+  `+cu` 判定 `variant="gpu"`（否则 `cpu`），GPU 版再走原有的子进程 `_torch_cuda_cached()` 探测 CUDA 可用性（不占网关进程 DLL）。
+- 全仓 `grep toLowerCase` 仅剩 Web 前端 JS 中的合法用法，Python 侧无残留。
+
+**前端按钮同步改语义**（`app/admin_ui/pages/settings.js`）：
+
+- 已装 GPU 版 → PyTorch 行显示 `GPU 版（CUDA） · 2.2.2+cu121 · CUDA 可用/不可用`；按钮变为
+  「卸载 GPU 版并回到 CPU 版」；不再出现「安装 GPU 版」。
+- 已装 CPU 版 → 显示 `CPU 版 · <版本>`；旁边保留「安装 GPU 版（CUDA 12.1，约 2.3GB）」且**不再是主按钮**（仅未装任何 torch 时主按钮）。
+- 补齐 / 修复按钮文案由「重新校验并补装运行环境」改为 **「修复 / 重新安装运行环境」**（仅在 `skipped_install` 或检测到缺失模块时才标为主按钮、并显示「补装 / 修复运行环境（推荐）」）；
+  确认弹窗会写明当前 PyTorch 变体，并提示已就绪的组件会跳过、只换变体请用旁边按钮。
+
+### 11.2 BUG 2：安装页「管理界面尚未响应」始终超时
+
+**根因**：`scripts/install-page.html` 的 `tryOpenAdmin()` 用 `fetch('/admin/api/whoami')` 探测管理后台是否就绪，
+但 `app/api/deps.py` 的 `admin_guard` 只豁免 `/admin/api/auth/status`、`/admin/api/auth/login`（以及未设密码时的 `/admin/api/auth/setup`），
+`whoami` 需要管理会话令牌 → 未登录必然返回 401 → `r.ok` 恒为 false → 永远不跳转，安装页只能干等到超时。
+
+**修复**：改为探测 **`/admin`** 静态首页，并要求响应 HTML 同时包含 `'RetroSyn'` 与 `'tokenGate'` 两个标识。
+原因：安装器自己占用 8001 端口时对 `/admin` 返回 503 占位页（`bootstrap.py` 的 `Handler.do_GET`），
+网关起来后 `/admin` 才会返回管理后台 `index.html`（200）。这样既能识别「网关尚未接管端口」，也不会误判安装器占位页。
+超时提示文案同步更新：写明已等待秒数、可手动访问 `http://127.0.0.1:8001/admin`（首次需设置管理密码），
+或查看右下角托盘图标（左键单击打开管理后台）/ 重新双击 `start.bat`。
+
+### 11.3 新增：模型权重在线下载（后台服务 + API + 两处入口）
+
+**服务层** `app/services/model_download.py`（新建）：
+
+- 复用 `scripts/download_model.py` 的 `MODELS` 元数据、`install_model()`（figshare 官方源自动探测 → 6 线程分片断点续传 → MD5 校验 → 安全解压 → 原子替换，
+  取消时保留分片可续传），状态机为进程内字典 + 单后台线程，与 `model_import` 互斥（`IMPORT_BUSY` / `DOWNLOAD_BUSY`）。
+- 进度阶段统一为 `downloading / extracting / probing / verifying / done / error / cancelled`，带百分比、速度、详情与最近 30 条日志；
+  下载 3→90%、校验 90.5%、解压 93→99%、完成 100%。
+
+**API**（`app/api/routes/admin.py`，均在 `admin_guard` 之后）：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /admin/api/models/download/status` | 返回状态机（running/key/label/phase/percent/detail/bytes/speed/logs/result/error）、`models` 清单（含 `installed`、`dirname`、`zip_bytes`）与 `models_dir` |
+| `POST /admin/api/models/download` `{key, force}` | 开始在线下载指定模型；`key` 不在清单 → 400 `UNKNOWN_MODEL`，已有任务 → 409 `DOWNLOAD_BUSY`，正在导入 zip → 409 `IMPORT_BUSY` |
+| `POST /admin/api/models/download/cancel` | 取消下载（保留分片，下次自动续传） |
+
+下载或导入完成后会调用 `catalog.invalidate_caches(key)`，模型卡片立即可加载。
+
+**脚本层** `scripts/download_model.py`：
+
+- 抽出可复用的 `install_model(key, models_dir, *, from_zip, url, threads, force, keep_zip, no_checksum, check, log, on_progress, cancel)`，返回 `{key, ok(ok|skipped|error), target, zip_path, error}`；
+  命令行 `install_one()` 改为薄封装，行为不变；新增 `_Cancelled` 取消异常与 `on_progress(phase, done, total, extra)` 回调。
+
+**前端入口**（两处，共用同一套 API）：
+
+1. **设置 → 本机运行环境 → 「模型权重（在线下载 / 选择 zip 安装）」区块**（`app/admin_ui/pages/settings.js`）：
+   列出 4 个模型（已安装/未安装标签、目录名、压缩包大小），每行有
+   **「在线下载安装 / 重新下载」** 与 **「选择 zip 安装」** 两个按钮；进度条 + 日志 + 取消 + 结果提示都在区块内刷新；
+   zip 表单可填路径或用「选择 zip 文件…」弹本机原生文件框，可选型号（自动识别 / 指定 key）与「覆盖已安装模型」。
+   区块右上角有「到模型管理加载」直达按钮。
+2. **模型管理页**（`app/admin_ui/pages/models.js`）：顶部按钮改为「在线下载」（展开下载面板，每模型一行可在线下载/重新下载/取消，带进度与日志）与「选择 zip 导入」；
+   装好后在模型卡片点「加载」即可。
+
+**归拢**：模型下载 / zip 导入与运行环境信息现在都在同一张卡片（「设置 → 本机运行环境」）里，不必再在两个页面间来回找。
+
+### 11.4 关于 Linux 下的 `.exe`（用户提问）
+
+pip 安装带 `console_scripts` 入口的包（sympy、numpy、torch、uvicorn、lightning 等）时，会在 `runtime/Scripts`（Windows）生成 `isympy.exe`、`f2py.exe`、`torchrun.exe`、`uvicorn.exe`、`lightning.exe`、`fabric.exe`…
+这些只是**启动器包装**。在 Linux / macOS 下同名的无扩展名可执行脚本（首行 `#!/usr/bin/env python` 之类 shebang）会生成在 `runtime/bin/`，
+功能等价；不存在「Windows 的 exe 到 Linux 不能用」的问题——代码走的是 `python -m`（网关用 `python -m app.launcher`），本来就不依赖这些 exe。
+`scripts/bootstrap.py` 的 `_env_with_scripts()` 已按平台把 `runtime/Scripts` 或 `runtime/bin` 注入子进程 PATH 并加 `--no-warn-script-location`，两端都不再刷「not on PATH」警告。
+
+### 11.5 验证记录
+
+| 验证项 | 结果 |
+| --- | --- |
+| `runtime/python.exe -m py_compile app/api/routes/admin.py app/services/model_download.py scripts/download_model.py` | 通过 |
+| `node --input-type=module --check`（`settings.js`、`models.js`） | 通过；`install-page.html` 内联脚本 `node --check` 通过 |
+| 隔离回环测试（`RETROSIN_MODEL_MIRROR` 指向本地 HTTP 服务、临时模型目录，9MB/小 zip 两轮） | `start('uspto50k', force=True)` → 日志「[下载]→[来源]→校验 MD5 … 通过→[解压]→[完成]」→ `result=ok, phase=done, percent=100` → `installed=True`，解压文件齐全 |
+| 取消 / 互斥测试 | 下载中再次 `start` → 409 `DOWNLOAD_BUSY`；`cancel()` → `result=cancelled, phase=cancelled`，分片 `*.zip.parts` 保留可续传 |
+| 进度阶段测试 | 下载中 `phase=downloading, percent≈20.7, detail="已下载 1.8 MB / 共 8.6 MB · 3.2 MB/s"`（修复前曾把下载进度误标成解压） |
+| FastAPI TestClient 冒烟（隔离 `config.data_dir/models_dir`、禁用联网与模型池启动） | 未登录 `/admin/api/environment` → 401 `ADMIN_UNAUTHORIZED`；登录后 `GET /admin/api/environment` → `torch={installed: True, variant: 'gpu', version: '2.2.2+cu121', cuda: True}`、`gpu=NVIDIA GeForce RTX 4070`、`can_install_gpu=True`；`GET /admin` → 200 且含 `RetroSyn` + `tokenGate`；`GET /admin/api/models/download/status` → 4 个模型全 `installed=False`、`models_dir` 为隔离目录；`POST /admin/api/models/download {"key":"nope"}` → 400 `UNKNOWN_MODEL`；`POST /admin/api/models/download {"key":"uspto50k"}` → 轮询至 `result=ok`、`installed=True`、`models.json` 落盘；`POST /admin/api/models/import` 不存在的 zip → 400 `SOURCE_NOT_FOUND` |
+| 测试环境隔离说明 | 首次未隔离的回环测试曾把开发机 `F:/retrochimera/models/retrochimera_uspto50k` 覆盖为测试小 zip 内容；已删除被覆盖目录并用原始 `retrochimera_uspto50k.zip` 重新解压恢复（`template_localization/combined.ckpt` 215,037,640B 等完整），其余 3 个模型目录未受影响；之后所有测试均使用临时目录隔离 |
+
+### 11.6 变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `app/api/routes/admin.py` | `environment()` 修 `version.toLowerCase()` → `lower()`；新增 `/admin/api/models/download/status`、`POST /admin/api/models/download`、`POST /admin/api/models/download/cancel` 三个路由并接入 `model_download` |
+| `app/services/model_download.py` | **新建**：模型在线下载状态机（后台线程、进度/日志/取消、与 `model_import` 互斥、完成后刷新 catalog 缓存） |
+| `scripts/download_model.py` | 抽出 `install_model()`（可复用、带 `on_progress`/`cancel`/`log` 回调与 `_Cancelled`）、`_download_range/_download_single` 支持取消、`extract_zip` 支持进度与取消并清理临时目录；`install_one()` 改为薄封装 |
+| `scripts/install-page.html` | `tryOpenAdmin()` 改为探测 `/admin` 并校验 `RetroSyn`+`tokenGate`；超时文案更新 |
+| `app/admin_ui/pages/settings.js` | 新增「模型权重（在线下载 / 选择 zip 安装）」区块及其状态机、轮询、事件；PyTorch 变体行与 CUDA pill；按钮文案改为「修复 / 重新安装运行环境」、已装 GPU 版时不显示「安装 GPU 版」 |
+| `app/admin_ui/pages/models.js` | 模型管理页新增「在线下载」面板（每模型下载/重新下载/取消 + 进度日志），与 zip 导入并列入口 |
+| `README.md` | 补充 Linux 下 `.exe` 与 `runtime/bin` 说明、模型在管理后台的在线下载 / zip 直接安装入口（设置 → 运行环境 → 模型权重） |

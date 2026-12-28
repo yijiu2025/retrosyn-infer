@@ -88,7 +88,7 @@ cd retrosyn-infer
 
 安装页会实时显示进度（已下载/总大小、速度、当前包名）。期间**可以随时终止并清理残留**，也可以直接关掉页面后重新双击 `start.bat`。装好后会自动跳转到管理后台 `http://127.0.0.1:8001/admin`。
 
-> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，必须在管理后台「模型管理 → 导入模型」手动导入，或按第 5 节手动放入/下载（`scripts/download_model.py` 也只在手动执行时才会下载）。
+> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，安装完成后在管理后台「**设置 → 本机运行环境 → 模型权重**」里**在线下载**或**选择 zip 安装包安装**（模型管理页也有同样的入口），装好后到「模型管理」点「加载」。详见第 5 节。
 
 **第 4 步：后台常驻 + 右下角托盘**
 
@@ -136,6 +136,12 @@ chmod +x start.sh scripts/*.sh
 
 服务重启以应用新配置时启动器以退出码 42 退出并被 `start.sh` 的循环自动重新拉起，无需手工干预。
 
+**关于安装日志里的 `.exe`（Linux / macOS 对照）**
+
+pip 装带 `console_scripts` 入口的包时，Windows 会在 `runtime\Scripts\` 生成 `isympy.exe`、`f2py.exe`、`torchrun.exe`、`uvicorn.exe`、`lightning.exe`、`fabric.exe` 等启动器；
+Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同名无扩展名、首行带 shebang 的可执行脚本**。
+这些只是命令行便捷包装，服务本身用 `python -m app.launcher` 启动、不依赖它们，`bootstrap.py` 也已把 `Scripts`/`bin` 注入子进程 PATH 并静默 `not on PATH` 警告，两端日志都不会再刷这类提示。
+
 ---
 
 ## 5. 放入模型权重
@@ -175,11 +181,15 @@ chmod +x start.sh scripts/*.sh
 > [USPTO-50K](https://figshare.com/articles/software/RetroChimera_USPTO-50K_/30601718)、
 > [USPTO-FULL](https://figshare.com/articles/software/RetroChimera_USPTO-FULL_/30597563)。
 
-**（推荐）不熟悉命令行：在管理后台直接导入**
+**方式一（推荐，不熟命令行）：管理后台一键安装——在线下载 或 选择 zip 安装包**
 
-打开管理后台 → **模型管理** → 点顶部 **「导入模型」** → 选「选择 zip 文件…」（或手动填写本机 zip 路径）→ 型号默认「自动识别」（三个逆向模型的压缩包结构相同，自动识别不出时请手动选 `uspto50k` / `pistachio` / `uspto_full`；正向模型会自动识别）→ 点「开始导入」。
-面板会显示解压进度、日志，可随时取消；导入过程校验结构与权重文件，先解压到临时目录再替换，失败/取消不会破坏已有模型；已安装的模型需勾选「覆盖已安装模型」才会被替换。完成后模型卡片自动刷新为已安装即可加载。
-> 说明：导入**不校验官方 MD5**（允许自建镜像 / 重新打包），只校验 zip 合法性与解压后的权重文件是否齐全；支持在 zip 外层多套一层顶层目录（自动剥掉）。仅接受本机磁盘路径（不经浏览器上传大文件）。
+打开管理后台 → **设置 → 本机运行环境** → **「模型权重（在线下载 / 选择 zip 安装）」区块**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
+
+- **在线下载安装**：点对应模型的「在线下载安装」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。已安装的模型按钮变为「重新下载」。
+- **选择 zip 安装**：点对应模型的「选择 zip 安装」→ 用「选择 zip 文件…」弹本机原生文件框（或手动填路径）→ 型号默认「自动识别」（三个逆向模型的压缩包内容相同，文件名不含型号时请手动选 `uspto50k` / `pistachio` / `uspto_full`；正向模型会自动识别）→ 可选「覆盖已安装模型」→「开始导入 zip」。面板显示解压进度与日志、可取消；先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
+- 装好后「模型管理」卡片自动刷新为已安装，点卡片上的**「加载」**即可；设置页区块右上角「到模型管理加载」可直接跳转。
+
+> 说明：zip 导入**不校验官方 MD5**（允许自建镜像 / 重新打包），只校验 zip 合法性与解压后的权重文件是否齐全；支持 zip 外层多一层顶层目录（自动剥掉）；仅接受本机磁盘路径（不经浏览器上传大文件）。
 
 **命令行方式（等价）**：
 
@@ -249,7 +259,7 @@ python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochi
 
 未安装时，模型卡片会直接显示提示：
 
-> 未找到权重目录：点本页上方「导入模型」直接导入模型 zip（无需命令行），或把模型包解压到 `retrochimera_uspto50k`（放在「运行环境 · 模型权重目录」下），或在应用目录执行 `python scripts/download_model.py --model uspto50k`；导入或放好后刷新本页即可加载。
+> 未找到权重目录：点本页上方「在线下载」或「选择 zip 导入」（无需命令行；也可在「设置 → 运行环境 → 模型权重」操作），或把模型包解压到 `retrochimera_uspto50k`（放在「运行环境 · 模型权重目录」下），或在应用目录执行 `python scripts/download_model.py --model uspto50k`；导入或放好后刷新本页即可加载。
 
 ---
 
@@ -454,7 +464,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | --- | --- |
 | 概览 | 服务状态、模型就绪数、最近调用、云端状态、版本更新提示 |
 | 用量统计 | 按 Key / 模型的调用次数、耗时、时间分布 |
-| 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、**导入模型（离线 zip 一键导入）**、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型） |
+| 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、**模型权重安装（在线下载 / 离线 zip 一键导入）**、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型） |
 | 任务中心 | 异步作业队列与进度 |
 | 账号与同步 | 云端账号登录与同步（可选） |
 | 算力共享 | Provider 模式（默认关闭）：填后台地址与 Token，可选注册上报的模型 |
@@ -480,13 +490,13 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 确认终端窗口还在（`bootstrap.ps1` 用 TcpListener 临时服务 8001）。若被终止，重新双击 `start.bat` 会重新展示进度并自动续装；下载分片与 wheel 缓存在 `data/bootstrap/` 下。
 
 **Q4：模型管理里全显示「未安装」？**
-权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「模型管理 → 导入模型」直接选 zip 导入（见 5.2）；`python scripts/download_model.py --list` 可以直接看到安装状态。
+权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「模型管理」点「在线下载 / 选择 zip 导入」（或「设置 → 运行环境 → 模型权重」，见 5.2）；`python scripts/download_model.py --list` 可以直接看到安装状态。
 
 **Q5：`download_model.py` 下载报 `HTTP 202` / `HTTP 403`？**
 `figshare.com/ndownloader/...` 这个网页入口会被 WAF 挑战（202 空响应）。新版脚本已默认改用
 `ndownloader.figshare.com` 并自动在三个官方源间切换，正常不会再遇到；
 若三个官方源都失败，脚本会打印提示，此时按提示用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再
-`python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入（或在「模型管理 → 导入模型」选 zip 导入）；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
+`python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入（或在「模型管理」/「设置 → 运行环境 → 模型权重」选 zip 导入或在线下载）；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
 
 **Q6：请求返回 `403 MODEL_NOT_READY`？**
 请求了未启动的模型。先在「模型管理」点该模型卡片的「加载」，再用 `action=models/available` 确认它出现在 `models` 列表里。默认不会自动加载（`lazy_load=false`）。
@@ -608,7 +618,7 @@ python scripts/download_model.py --urls          # show candidate URLs (incl. cu
 python scripts/download_model.py --model uspto50k --from-zip "D:/Downloads/retrochimera_uspto50k.zip"
 ```
 
-Or, without the command line: open the admin UI → **Models** → **Import model** (`导入模型`), pick your local `.zip`, choose the model key (or leave auto-detect; the three reverse-model zips share the same layout, so pick the key manually if auto-detect cannot tell them apart), and click **Start import**. Progress, logs and cancel are shown inline; existing models are only replaced when **Overwrite** is enabled. (Structure and weight files are validated; the official MD5 is not checked.)
+Or, without the command line: open the admin UI → **Settings → Runtime → Model weights** (or the **Models** page) → click **Online download** (resumable, MD5-checked, cancelable) or **Choose zip** and pick your local `.zip`, choose the model key (or leave auto-detect; the three reverse-model zips share the same layout, so pick the key manually if auto-detect cannot tell them apart), and click **Start import**. Progress, logs and cancel are shown inline; existing models are only replaced when **Overwrite** is enabled. (Structure and weight files are validated; the official MD5 is not checked.)
 
 Direct browser download links (all verified reachable — use `ndownloader.figshare.com`, not `figshare.com/ndownloader`):
 
