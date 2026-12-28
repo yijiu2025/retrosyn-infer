@@ -1,5 +1,5 @@
 /* 设置：Web 化启动配置（零 .env）、云端地址自动发现、运行时入口与管理密码 */
-import { $, esc, num, toast, icon, openModal, closeModal } from '../core/util.js';
+import { $, esc, num, toast, icon, openModal, closeModal, hashStr } from '../core/util.js';
 import { api, setToken } from '../core/api.js';
 import { state, renderIfChanged } from '../core/state.js';
 
@@ -10,13 +10,20 @@ const GROUPS = [
 ];
 
 export async function load() {
-  const [data, feedback, environment, envInstall] = await Promise.all([
+  const [data, feedback, environment, envInstall, gpuPkg] = await Promise.all([
     api('/admin/api/settings/boot'),
     api('/admin/api/feedback'),
     api('/admin/api/environment').catch(() => null),
-    api('/admin/api/environment/install').catch(() => null)
+    api('/admin/api/environment/install').catch(() => null),
+    api('/admin/api/environment/gpu-package').catch(() => null)
   ]);
   if (environment && envInstall) environment.install = envInstall;
+  if (environment && gpuPkg) environment.gpuPackage = gpuPkg;
+  if (gpuPkg) {
+    gpuPkgUi.last = gpuPkg;
+    if (gpuPkg.running) gpuPkgUi.open = true;
+  }
+  if (gpuPkg && gpuPkg.running) pollGpuPkgInstall(); else if (gpuPkg) stopGpuPkgPoll();
   if (state.page !== 'settings') return;
   window.RS_WINDOWS = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '') ||
     String((data && data.platform && data.platform.os) || '').toLowerCase().includes('win') ||
@@ -69,10 +76,32 @@ function pollTorchSwitch() {
   }, 3000);
 }
 
+function paintGpuPkgUi(force) {
+  const gp = gpuPkgUi.last || ((state.data.settings || {}).environment || {}).gpuPackage || {};
+  const running = !!gp.running;
+  const btn = $('#gpuPkgBtn');
+  if (btn) btn.textContent = gpuPkgUi.open ? '收起 GPU 安装包导入' : '导入 GPU 安装包（离线）';
+  const wrap = $('#gpuPkgPanelWrap');
+  if (wrap) {
+    const html = gpuPkgUi.open ? gpuPkgPanelHtml(running) : '';
+    const sig = hashStr(html);
+    const active = document.activeElement;
+    const typing = active && active.id === 'gpuPkgPath' && wrap.contains(active);
+    if (wrap.dataset.sig !== sig && !typing) { wrap.innerHTML = html; wrap.dataset.sig = sig; }
+  }
+  const st = $('#gpuPkgStatus');
+  if (st) {
+    const html = gpuPkgStatusHtml(gp);
+    const sig = hashStr(html);
+    if (force || st.dataset.sig !== sig) { st.innerHTML = html; st.dataset.sig = sig; }
+  }
+}
+
 let envInstallTimer = null;
 function stopEnvInstallPoll() {
   if (envInstallTimer) { clearInterval(envInstallTimer); envInstallTimer = null; }
 }
+
 function pollEnvInstall() {
   if (envInstallTimer) return;
   const box = $('#envInstalling');
@@ -107,6 +136,92 @@ function pollEnvInstall() {
       if (tries > 600) { stopEnvInstallPoll(); if (box) box.style.display = 'none'; }
     }
   }, 2000);
+}
+
+/* ---------- 离线导入 GPU 安装包（cp310 GPU wheel zip / 目录） ---------- */
+const GPU_PKG_FORMAT_HINT = '安装包需包含适配当前便携 Python 3.10（cp310 · win_amd64）的离线 wheel：' +
+  'torch 2.2.2+cu121、torchvision 0.17.2+cu121，以及 PyG 扩展 torch_scatter / torch_sparse / torch_cluster（+pt22cu121）；' +
+  '当前环境已装匹配 GPU 版 PyG 时可省略 PyG 三件套。支持 .zip（可含顶层目录）或 wheel 所在目录；' +
+  '不支持原项目那种 cp39 的 gpu-pkgs.zip 已解压目录树。导入过程完全离线，不访问网络。';
+
+const gpuPkgUi = { timer: null, open: false, path: '', hint: '', hintClass: 'muted' };
+
+function stopGpuPkgPoll() {
+  if (gpuPkgUi.timer) { clearInterval(gpuPkgUi.timer); gpuPkgUi.timer = null; }
+}
+
+function pollGpuPkgInstall() {
+  if (gpuPkgUi.timer) return;
+  let fails = 0;
+  gpuPkgUi.timer = setInterval(async () => {
+    try {
+      const out = await api('/admin/api/environment/gpu-package');
+      fails = 0;
+      gpuPkgUi.last = out;
+      if (state.page === 'settings') paintGpuPkgUi(false);
+      if (out.running) return;
+      stopGpuPkgPoll();
+      if (out.result === 'ok') {
+        toast('GPU 安装包导入完成，正在刷新环境信息…', 'ok');
+        gpuPkgUi.hint = '导入完成，已在下方刷新 PyTorch 信息';
+        gpuPkgUi.hintClass = 'muted';
+        state.sig.settings = '';
+        await load();
+      } else if (out.result === 'cancelled') {
+        toast('已取消 GPU 安装包导入', 'warn');
+        state.sig.settings = '';
+        await load();
+      } else if (out.result === 'failed') {
+        const msg = out.error || (out.progress && out.progress.error) || '未知错误';
+        gpuPkgUi.hint = '导入失败：' + msg;
+        gpuPkgUi.hintClass = 'err-text';
+        toast('GPU 安装包导入失败：' + msg, 'error');
+        state.sig.settings = '';
+        await load();
+      }
+    } catch (err) {
+      fails += 1;
+      if (fails > 30) stopGpuPkgPoll();
+    }
+  }, 2000);
+}
+
+function gpuPkgPanelHtml(running) {
+  return '<div id="gpuPkgPanel" class="group" style="margin-top:10px">' +
+    '<div class="small muted" style="margin-bottom:8px">' + esc(GPU_PKG_FORMAT_HINT) + '</div>' +
+    '<div class="field"><label for="gpuPkgPath">GPU 安装包路径（.zip 或 wheel 目录，本机磁盘）</label>' +
+    '<div class="row"><div class="grow"><input type="text" id="gpuPkgPath" value="' + esc(gpuPkgUi.path) + '" placeholder="例如 D:/下载/gpu-package-cu121-cp310.zip" autocomplete="off" spellcheck="false"' + (running ? ' disabled' : '') + '></div>' +
+    '<button class="btn sm" id="gpuPkgPick"' + (running ? ' disabled' : '') + '>选择 zip / 目录…</button></div>' +
+    '<div class="field-hint" id="gpuPkgHint"><span class="' + esc(gpuPkgUi.hintClass || 'muted') + '">' + esc(gpuPkgUi.hint || '') + '</span></div></div>' +
+    '<div class="btn-row"><button class="btn sm primary" id="gpuPkgGo"' + (running ? ' disabled' : '') + '>开始离线导入</button>' +
+    '<span class="small muted">导入时会先卸载当前 PyTorch 再安装包内 GPU 版，期间模型服务不可加载新模型，请先卸载正在运行的模型。</span></div></div>';
+}
+
+function gpuPkgStatusHtml(out) {
+  if (!out) return '';
+  const pr = out.progress || {};
+  if (out.running) {
+    const pct = Math.max(1, Math.min(100, num(pr.percent)));
+    const logs = (pr.logs || []).slice(-5);
+    return '<div class="banner info" style="display:block;margin:10px 0 0">' +
+      '<div class="row-between"><span>正在导入 GPU 安装包：' + esc(pr.step || out.step || '处理中…') + '</span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+      '<div style="margin:8px 0">' + '<progress value="' + pct + '" max="100"></progress>' + '</div>' +
+      '<div class="small">' + esc(pr.detail || out.detail || '') + '</div>' +
+      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:110px">' + esc(logs.join('\n')) + '</pre>' : '') +
+      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="gpuPkgCancel">取消导入</button>' +
+      '<span class="small muted">取消会中止当前 pip 步骤并清理临时目录；若已卸载旧 torch 可能需要重新安装 GPU 版。</span></div></div>';
+  }
+  if (out.result === 'ok') {
+    return '<div class="banner info" style="background:var(--green-bg);color:#0f6b48;margin:10px 0 0">GPU 安装包导入完成：' +
+      esc(pr.detail || out.detail || '') + '</div>';
+  }
+  if (out.result === 'cancelled') {
+    return '<div class="banner warn" style="margin:10px 0 0">已取消 GPU 安装包导入。</div>';
+  }
+  if (out.result === 'failed') {
+    return '<div class="banner err" style="margin:10px 0 0">GPU 安装包导入失败：' + esc(out.error || pr.error || pr.detail || '未知错误') + '</div>';
+  }
+  return '';
 }
 
 function fieldHtml(name, meta) {
@@ -180,7 +295,89 @@ export function paint(data) {
         if (span) span.textContent = el.checked ? '开启' : '关闭';
       }
     });
+    $('#stRoot').addEventListener('input', e => {
+      if (e.target.id === 'gpuPkgPath') gpuPkgUi.path = e.target.value;
+    });
     $('#stRoot').addEventListener('click', async e => {
+      if (e.target.closest('#gpuPkgBtn')) {
+        gpuPkgUi.open = !gpuPkgUi.open;
+        paintGpuPkgUi(true);
+        return;
+      }
+      const gpuPick = e.target.closest('#gpuPkgPick');
+      if (gpuPick) {
+        if (gpuPick.disabled) return;
+        if (!window.RS_WINDOWS) { toast('当前系统不支持原生选择，请直接输入路径', 'warn'); return; }
+        const input = $('#gpuPkgPath');
+        gpuPkgUi.path = (input ? input.value : (gpuPkgUi.path || '')).trim();
+        gpuPick.disabled = true;
+        try {
+          const out = await api('/admin/api/pick-file', {
+            method: 'POST', timeoutMs: 240000,
+            body: { initial: gpuPkgUi.path, title: '选择 GPU 安装包（.zip）', filter: 'GPU 安装包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
+          });
+          if (out && out.path) {
+            gpuPkgUi.path = out.path;
+            gpuPkgUi.hint = '已选择：' + out.path;
+            gpuPkgUi.hintClass = 'mono';
+            toast('已选择：' + out.path, 'ok');
+          } else if (out && out.ok === false && !out.cancelled) {
+            gpuPkgUi.hint = '原生选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
+            gpuPkgUi.hintClass = 'err-text';
+          }
+        } catch (err) {
+          gpuPkgUi.hint = '选择失败：' + err.message;
+          gpuPkgUi.hintClass = 'err-text';
+          toast(err.message, 'error');
+        } finally {
+          gpuPick.disabled = false;
+          paintGpuPkgUi(true);
+        }
+        return;
+      }
+      if (e.target.closest('#gpuPkgGo')) {
+        const go = e.target.closest('#gpuPkgGo');
+        if (go.disabled) return;
+        const input = $('#gpuPkgPath');
+        gpuPkgUi.path = (input ? input.value : (gpuPkgUi.path || '')).trim();
+        if (!gpuPkgUi.path) { toast('请先选择或填写 GPU 安装包（.zip 或 wheel 目录）路径', 'error'); return; }
+        if (!confirm('离线导入 GPU 安装包会先卸载当前 PyTorch 再安装包内 GPU 版（torch 2.2.2+cu121 等），期间模型无法加载。继续？')) return;
+        go.disabled = true;
+        try {
+          const out = await api('/admin/api/environment/gpu-package', { method: 'POST', body: { path: gpuPkgUi.path } });
+          gpuPkgUi.hint = '已开始离线导入，进度会在下方实时显示…';
+          gpuPkgUi.hintClass = 'muted';
+          toast('已开始离线导入 GPU 安装包', 'ok');
+          pollGpuPkgInstall();
+          // 立即拉一次状态并重绘（不等下一轮 load 的 renderIfChanged 签名变化）
+          const gp0 = await api('/admin/api/environment/gpu-package').catch(() => null);
+          if (gp0) gpuPkgUi.last = gp0;
+          gpuPkgUi.open = true;
+          paintGpuPkgUi(true);
+          state.sig.settings = '';
+          await load();
+        } catch (err) {
+          toast(err.message, 'error');
+          gpuPkgUi.hint = err.message;
+          gpuPkgUi.hintClass = 'err-text';
+          go.disabled = false;
+          paintGpuPkgUi(true);
+        }
+        return;
+      }
+      if (e.target.closest('#gpuPkgCancel')) {
+        const btn = e.target.closest('#gpuPkgCancel');
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const out = await api('/admin/api/environment/gpu-package/cancel', { method: 'POST', body: {} });
+          toast(out.cancelled ? '正在取消 GPU 安装包导入…' : '当前没有正在运行的导入任务', 'warn');
+        } catch (err) {
+          toast(err.message, 'error');
+          btn.disabled = false;
+        }
+        return;
+      }
       const gen = e.target.closest('[data-gen-secret]');
       if (gen) {
         const name = gen.getAttribute('data-gen-secret');
@@ -346,6 +543,7 @@ export function paint(data) {
   }
 
   const s = data || {}, ep = s.endpoint || {}, values = s.values || {};
+  paintGpuPkgUi(false);
   $('#stEndpoint').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">云端服务地址（自动获取）</h3>' +
     '<button class="btn sm" id="refreshEndpoint">' + icon('refresh') + '立即刷新</button></div>' +
     '<div class="kv small"><span class="k">当前后端地址</span><span class="mono">' + esc(ep.api_base || '未获取到（使用本地缓存）') + '</span>' +
@@ -364,10 +562,13 @@ export function paint(data) {
   const torchLabel = torchVariant === 'gpu' ? 'GPU 版（CUDA）' : torchVariant === 'cpu' ? 'CPU 版' : '未安装';
   const canGpu = !!env.can_install_gpu;
   const envInstall = (s.environment || {}).install || {};
+  const gpuPkg = env.gpuPackage || gpuPkgUi.last || {};
+  const gpuPkgRunning = !!gpuPkg.running;
+  const envOtherBusy = !!envInstall.running;   // 补装 / 切换 torch 在跑（不含 GPU 安装包导入）
   const skipped = !!env.skipped_install;
   const missingMods = Array.isArray(env.missing) ? env.missing : [];
-  const envBusy = !!env.install_running || !!envInstall.running;
-  if (envBusy) pollEnvInstall();
+  const envBusy = !!envInstall.running || !!envInstall.gpu_package_running || !!env.install_running;
+  if (envInstall.running) pollEnvInstall();
   const needsRepair = skipped || missingMods.length > 0;
   const envInstallState = {
     running: envBusy,
@@ -398,6 +599,10 @@ export function paint(data) {
     '<span id="torchSwitching" class="small muted hidden">正在切换 PyTorch 变体，可能需要几分钟…</span></div>' +
     '<div id="envInstalling" class="small muted" style="margin-top:8px' + (envBusy ? '' : ';display:none') + '">' +
     (envBusy ? esc((envInstallState.step || '正在补装运行环境') + ' · ' + (envInstallState.percent || 0).toFixed(1) + '%' + (envInstallState.detail ? ' · ' + envInstallState.detail : '')) : '') + '</div>' +
+    '<div class="row-between" style="margin-top:12px"><div class="row"><button class="btn sm" id="gpuPkgBtn"' + (envOtherBusy ? ' disabled title="其它环境任务进行中"' : '') + '>' + (gpuPkgUi.open ? '收起 GPU 安装包导入' : '导入 GPU 安装包（离线）') + '</button>' +
+    '<span class="small muted">用离线 zip / wheel 目录导入 GPU 版 PyTorch，不联网</span></div></div>' +
+    '<div id="gpuPkgPanelWrap">' + (gpuPkgUi.open ? gpuPkgPanelHtml(!!gpuPkgRunning) : '') + '</div>' +
+    '<div id="gpuPkgStatus">' + gpuPkgStatusHtml(gpuPkgUi.last) + '</div>' +
     '<div class="kv small" style="margin-top:10px">' +
     '<span class="k">中文路径兼容</span><span>' + esc(aliasText(paths.root_alias)) + ' · UTF-8 模式 ' + (env.utf8_mode ? '已开启' : '子进程已开启') + '</span>' +
     '<span class="k">设备码</span><span class="mono">' + esc((s.feedback || {}).device_code || '—') + '</span>' +

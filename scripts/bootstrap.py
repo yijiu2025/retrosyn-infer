@@ -35,6 +35,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -219,6 +220,8 @@ _SKIP_STARTED = False
 _INSTALL_THREAD: Optional[threading.Thread] = None
 # --repair（管理后台「补装/修复运行环境」）时把 STATE 持续写入该文件，供网关轮询进度；普通模式为 None
 STATUS_FILE: Optional[Path] = None
+# 是否响应 data/bootstrap/cancel.flag（管理后台「离线导入 GPU 安装包」的取消按钮写入该文件）
+CANCEL_FLAG_WATCH = False
 CANCEL = threading.Event()
 ACTIVE_PROCS: List[subprocess.Popen] = []
 RUNTIME_CREATED_BY_INSTALL = False
@@ -238,6 +241,15 @@ class InstallCancelled(Exception):
 def _check_cancel() -> None:
     if CANCEL.is_set():
         raise InstallCancelled("用户已终止安装")
+    # 离线 GPU 包导入等由管理后台触发的任务：后台「取消」写 cancel.flag；
+    # 只在明确开启监视的子进程任务里检查（普通安装流程仍由页面心跳/按钮控制 CANCEL 事件）。
+    if CANCEL_FLAG_WATCH and (BOOT_DIR / "cancel.flag").is_file():
+        try:
+            (BOOT_DIR / "cancel.flag").unlink()
+        except OSError:
+            pass
+        CANCEL.set()
+        raise InstallCancelled("用户已取消")
 
 
 def _kill_proc(proc: subprocess.Popen) -> None:
@@ -379,7 +391,7 @@ def cleanup_residuals(remove_incomplete_runtime: bool = True) -> List[str]:
             for p in sorted(BOOT_DIR.glob(pattern)):
                 if _unlink_retry(p):
                     removed.append(p.name)
-        for pat in ("dl-*", "wheels-*"):
+        for pat in ("dl-*", "wheels-*", "gpu-pkg-*"):
             for p in sorted(BOOT_DIR.glob(pat)):
                 if p.is_dir() and _rmtree_retry(p):
                     removed.append(p.name)
@@ -2833,6 +2845,387 @@ def pick_mirror_index() -> str:
     return MIRRORS.get(pick_mirror("auto", log_result=False), MIRRORS["pypi"])
 
 
+# --------------------------------------------------------------------------- 离线导入 GPU 安装包
+# 用途：离线环境 / 内网机器无法在线下载 2.3GB 的 GPU 版 torch，可先在能联网的机器上
+# 下载好 cp310 的 GPU wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、PyG 三件套
+# torch_scatter/torch_sparse/torch_cluster 的 +pt22cu121），打进 zip 或放在目录里导入。
+# 与原项目 F:/retrochimera 的 gpu-pkgs.zip 不同：那边是 cp39 的「已安装目录树」(--target)，
+# 依赖 sitecustomize.py 覆盖 sys.path；本节点是单一 Python 3.10 运行时，直接 pip 离线安装到
+# runtime 的 site-packages，因此只接受 cp310 的 wheel 安装包。
+_GPU_PKG_PYG = ("torch-scatter", "torch-sparse", "torch-cluster")
+_GPU_PKG_TORCH_RE = re.compile(r"^2\.2\.2\+(cu\d+)$", re.I)
+_GPU_PKG_VISION_RE = re.compile(r"^0\.17\.2\+(cu\d+)$", re.I)
+
+
+def _wheel_parse(filename: str) -> Optional[Dict[str, Any]]:
+    """解析 wheel 文件名（PEP 427）：name-version(-build)-python-abi-platform.whl。"""
+    if not filename.lower().endswith(".whl"):
+        return None
+    parts = filename[:-4].split("-")
+    if len(parts) == 6:
+        name, ver, build = parts[0], parts[1], parts[2]
+    elif len(parts) == 5:
+        name, ver, build = parts[0], parts[1], ""
+    else:
+        return None
+    if not name or not ver:
+        return None
+    return {
+        "name": name,
+        "norm": name.lower().replace("_", "-"),
+        "version": ver,
+        "build": build,
+        "py": parts[-3],
+        "abi": parts[-2],
+        "plat": parts[-1],
+    }
+
+
+def _wheel_tag_check(info: Dict[str, Any]) -> Tuple[bool, str]:
+    """检查 wheel 的 Python/ABI/平台标签是否与当前解释器兼容，返回 (是否兼容, 原因)。"""
+    import sysconfig
+
+    cur_ver = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    cur_plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+    py_tags = [x for x in str(info.get("py") or "").lower().split(".") if x]
+    abi_tags = [x for x in str(info.get("abi") or "").lower().split(".") if x]
+    plat_tags = [x for x in str(info.get("plat") or "").lower().split(".") if x]
+    combo_ok = False
+    for p in py_tags:
+        for a in abi_tags:
+            if a == "none" and p in ("py3", f"py{sys.version_info.major}{sys.version_info.minor}", cur_ver):
+                combo_ok = True
+            elif a == "abi3" and p == cur_ver:
+                combo_ok = True
+            elif a == "abi3" and p.startswith("cp3") and p[3:].isdigit() and int(p[3:]) <= sys.version_info.minor:
+                combo_ok = True
+            elif a == cur_ver and p == cur_ver:
+                combo_ok = True
+    if not combo_ok:
+        return False, f"Python/ABI 标签不匹配（文件为 {info.get('py')}-{info.get('abi')}，当前需要 {cur_ver}）"
+    plat_ok = False
+    for pl in plat_tags:
+        if pl == "any" or pl == cur_plat:
+            plat_ok = True
+        elif cur_plat.startswith("linux") and (pl.startswith("linux_") or pl.startswith("manylinux")):
+            plat_ok = True
+        elif cur_plat.startswith("macosx") and pl.startswith("macosx"):
+            plat_ok = True
+    if not plat_ok:
+        return False, f"平台标签不匹配（文件为 {info.get('plat')}，当前平台为 {cur_plat}）"
+    return True, ""
+
+
+def _prepare_gpu_wheels(source: Path, tmp_root: Path) -> Tuple[Path, List[Path]]:
+    """从 zip 或目录收集 GPU wheel，返回 (wheel 所在目录, wheel 路径列表)。
+
+    - zip：仅提取 *.whl（防路径穿越，按 basename 扁平存放）；识别原项目的已安装目录树 zip 并给出明确提示；
+    - 目录：收集所有 *.whl；若都在同一目录直接复用（不复制 GB 级文件），否则复制到临时目录。
+    """
+    if source.is_dir():
+        all_wheels = sorted(p for p in source.rglob("*.whl") if p.is_file())
+        if all_wheels:
+            parents = {p.parent for p in all_wheels}
+            if len(parents) == 1:
+                return next(iter(parents)), all_wheels
+            wheels_dir = tmp_root / "wheels"
+            wheels_dir.mkdir(parents=True, exist_ok=True)
+            for w in all_wheels:
+                shutil.copy2(w, wheels_dir / w.name)
+            return wheels_dir, sorted(wheels_dir.glob("*.whl"))
+        if any(source.glob("**/torch/__init__.py")) or (source / "torch" / "__init__.py").is_file():
+            raise RuntimeError(
+                "这是已安装好的 GPU 包目录树（含 torch/ 等模块，类似原项目的 gpu-pkgs），并非 wheel 安装包；"
+                "且原项目的包编译于其它 Python 版本（如 cp39），无法用于当前运行时。"
+                "请导入包含 cp310 wheel 的 zip 或目录。")
+        raise RuntimeError("目录内没有找到任何 .whl 文件：" + str(source))
+    if source.suffix.lower() != ".zip":
+        raise RuntimeError("GPU 安装包仅支持 .zip（内含 .whl）或包含 .whl 的目录：" + str(source))
+    try:
+        zf = zipfile.ZipFile(source)
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError("文件不是有效的 zip 压缩包（可能下载不完整或已损坏）") from exc
+    except OSError as exc:
+        raise RuntimeError(f"无法读取压缩包：{exc}") from exc
+    with zf:
+        infos = zf.infolist()
+        if not infos:
+            raise RuntimeError("压缩包是空的")
+        names = [i.filename.replace("\\", "/") for i in infos]
+        bad = [n for n in names if n.startswith("/") or ".." in Path(n).parts]
+        if bad:
+            raise RuntimeError("压缩包包含非法路径：" + bad[0])
+        wheel_infos = [i for i in infos if i.filename.lower().endswith(".whl") and not i.is_dir()]
+        if not wheel_infos:
+            if any(n.endswith("torch/__init__.py") or "/torch/__init__.py" in n or n.endswith("torch/version.py")
+                   or "/torch/lib/" in n for n in names):
+                raise RuntimeError(
+                    "这个 zip 是已安装好的 GPU 包目录树（类似原项目的 gpu-pkgs.zip：内含 torch/ 等模块而非 .whl），"
+                    "且原项目的包是 cp39 编译，与本节点运行时（Python 3.10）不兼容，无法导入。"
+                    "请准备包含 cp310 wheel 的 GPU 安装包（torch 2.2.2+cu121、torchvision 0.17.2+cu121 与 "
+                    "torch_scatter / torch_sparse / torch_cluster 的 +pt22cu121 wheel）。")
+            raise RuntimeError("压缩包内没有 .whl 文件；GPU 安装包应包含 torch、torchvision 与 PyG 扩展的 .whl 轮子")
+        wheels_dir = tmp_root / "wheels"
+        wheels_dir.mkdir(parents=True, exist_ok=True)
+        total = max(1, sum(max(0, int(i.file_size or 0)) for i in wheel_infos))
+        done = 0
+        last = 0.0
+        seen: Dict[str, Path] = {}
+        set_state(step="解压 GPU 安装包", detail=f"共 {len(wheel_infos)} 个 wheel（{_fmt_size(total)}）")
+        for info in wheel_infos:
+            _check_cancel()
+            base = Path(info.filename.replace("\\", "/")).name
+            if base in seen:
+                log("压缩包内有重名 wheel，已跳过：" + base)
+                done += max(0, int(info.file_size or 0))
+                continue
+            out = wheels_dir / base
+            seen[base] = out
+            with zf.open(info) as fsrc, out.open("wb") as fdst:
+                while True:
+                    _check_cancel()
+                    buf = fsrc.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    fdst.write(buf)
+                    done += len(buf)
+                    now = time.time()
+                    if now - last >= 0.3:
+                        last = now
+                        pct = 2.0 + 26.0 * min(1.0, done / total)
+                        set_state(percent=round(pct, 1),
+                                  detail=f"正在解压：{base}（{_fmt_size(done)} / {_fmt_size(total)}）")
+        wheels = sorted(wheels_dir.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError("压缩包内没有可用的 .whl 文件")
+        return wheels_dir, wheels
+
+
+def _installed_dist_versions(py: Path, names: List[str]) -> Dict[str, str]:
+    """在目标 Python 内读取指定发行版的已安装版本（不 import torch，读取 dist-info 元数据）。"""
+    code = (
+        "import importlib.metadata as m, json\n"
+        "out = {}\n"
+        "for n in " + json.dumps(names) + ":\n"
+        "    try:\n"
+        "        out[n] = m.version(n)\n"
+        "    except Exception:\n"
+        "        out[n] = ''\n"
+        "print(json.dumps(out))\n"
+    )
+    try:
+        r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+        if r.returncode == 0 and (r.stdout or "").strip():
+            data = json.loads(r.stdout.strip().splitlines()[-1])
+            if isinstance(data, dict):
+                return {str(k): str(v or "") for k, v in data.items()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _plan_gpu_install(wheels: List[Path], installed: Dict[str, str]) -> Dict[str, Any]:
+    """校验 wheel 集合并生成离线安装计划；任何不匹配都抛出带可操作提示的 RuntimeError。"""
+    parsed: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    for w in wheels:
+        info = _wheel_parse(w.name)
+        if info is None:
+            problems.append(f"{w.name}：不是标准 wheel 文件名")
+            continue
+        ok, why = _wheel_tag_check(info)
+        info["path"] = str(w)
+        info["file"] = w.name
+        if not ok:
+            problems.append(f"{w.name}：{why}")
+        parsed.append(info)
+    if problems:
+        hint = ""
+        if any(("cp39" in p) or ("cp38" in p) or ("cp311" in p) or ("cp37" in p) for p in problems):
+            hint = "\n（提示：原项目的 gpu-pkgs 是 cp39 的已安装目录树，不能直接用于本节点的 Python 3.10 运行时，"
+            hint += "需要 cp310 的 GPU wheel 安装包）"
+        raise RuntimeError(
+            "安装包内有与当前运行时（Python %d.%d）不匹配的 wheel%s：\n  %s" % (
+                sys.version_info.major, sys.version_info.minor, hint, "\n  ".join(problems[:10])))
+    by: Dict[str, List[Dict[str, Any]]] = {}
+    for info in parsed:
+        by.setdefault(info["norm"], []).append(info)
+
+    def _pick(norm: str, prefer_cu: bool = False) -> Optional[Dict[str, Any]]:
+        items = by.get(norm) or []
+        if prefer_cu:
+            cu_items = [x for x in items if "+cu" in str(x["version"]).lower()]
+            if cu_items:
+                items = cu_items
+        return items[0] if items else None
+
+    torch_info = _pick("torch", prefer_cu=True)
+    vision_info = _pick("torchvision", prefer_cu=True)
+    if torch_info is None:
+        raise RuntimeError("安装包内缺少 torch 的 wheel（需要 torch-2.2.2+cu121-cp310-…-win_amd64.whl）")
+    if vision_info is None:
+        raise RuntimeError("安装包内缺少 torchvision 的 wheel（需要 torchvision-0.17.2+cu121-cp310-…-win_amd64.whl）")
+    tv = str(torch_info["version"])
+    vv = str(vision_info["version"])
+    if "+cpu" in tv.lower():
+        raise RuntimeError(f"这是 CPU 版 torch（{tv}），不是 GPU 安装包；请使用 torch-2.2.2+cu121 的 wheel")
+    mt = _GPU_PKG_TORCH_RE.match(tv)
+    if not mt:
+        raise RuntimeError(f"不支持的 torch 版本：{tv}（本节点 GPU 包要求 torch==2.2.2+cu121）")
+    cuda = mt.group(1).lower()
+    if cuda != "cu121":
+        raise RuntimeError(f"不支持的 CUDA 版本：{tv}（本节点要求 cu121，即 torch==2.2.2+cu121）")
+    mv = _GPU_PKG_VISION_RE.match(vv)
+    if not mv or mv.group(1).lower() != cuda:
+        raise RuntimeError(f"torchvision 版本 {vv} 与 torch {tv} 不匹配（需要 torchvision==0.17.2+{cuda}）")
+    pyg: Dict[str, str] = {}
+    have_pyg = [n for n in _GPU_PKG_PYG if n in by]
+    if have_pyg and len(have_pyg) < len(_GPU_PKG_PYG):
+        missing = [n for n in _GPU_PKG_PYG if n not in by]
+        raise RuntimeError("安装包内 PyG 扩展不完整：缺少 " + "、".join(missing) +
+                           " 的 wheel（torch_scatter / torch_sparse / torch_cluster 三个需一并提供，版本后缀 +pt22" + cuda + "）")
+    for n in _GPU_PKG_PYG:
+        items = by.get(n) or []
+        if not items:
+            continue
+        ver_ok = [x for x in items if str(x["version"]).lower().endswith("+pt22" + cuda)]
+        if not ver_ok:
+            raise RuntimeError(f"{items[0]['file']} 版本为 {items[0]['version']}，与 torch 2.2.2+{cuda} 不匹配"
+                               f"（需要 +pt22{cuda} 后缀）")
+        pyg[n] = str(ver_ok[0]["version"])
+    specs: List[str] = [f"torch=={tv}", f"torchvision=={vv}"]
+    if pyg:
+        for n in _GPU_PKG_PYG:
+            specs.append(f"{n}=={pyg[n]}")
+        uninstall = ["torch", "torchvision"] + list(_GPU_PKG_PYG)
+    else:
+        bad_pyg = []
+        for n in _GPU_PKG_PYG:
+            cur = str(installed.get(n) or "")
+            if not cur.lower().endswith("+pt22" + cuda):
+                bad_pyg.append(f"{n}={cur or '未安装'}")
+        if bad_pyg:
+            raise RuntimeError(
+                "安装包内未包含 PyG 扩展 wheel（torch_scatter / torch_sparse / torch_cluster），"
+                "且当前环境的 PyG 不是与 torch 2.2.2+" + cuda + " 匹配的 GPU 版（" + "，".join(bad_pyg) + "）。"
+                "请把三个 +pt22" + cuda + " 的 wheel 一并放入安装包后重试。")
+        uninstall = ["torch", "torchvision"]
+    return {
+        "torch": tv,
+        "torchvision": vv,
+        "cuda": cuda,
+        "pyg": pyg,
+        "specs": specs,
+        "uninstall": uninstall,
+        "wheel_dir": str(Path(torch_info["path"]).parent),
+    }
+
+
+def install_gpu_package(source: str) -> int:
+    """离线导入 GPU 安装包（bootstrap.py --install-gpu-package <zip|目录>）。
+
+    安装包为含 cp310 GPU wheel 的 zip 或目录：torch 2.2.2+cu121、torchvision 0.17.2+cu121，
+    以及 PyG 三件套（torch_scatter / torch_sparse / torch_cluster 的 +pt22cu121 wheel；
+    若当前环境已装匹配的 GPU 版 PyG 可省略）。完全离线：pip 使用 --no-index --find-links。
+    返回 0 成功、1 失败/取消；进度写入 data/bootstrap/gpu-package-status.json 供管理后台轮询。
+    """
+    global CANCEL_FLAG_WATCH
+    CANCEL_FLAG_WATCH = True
+    py = runtime_python()
+    if py is None:
+        log("导入 GPU 安装包失败：尚未安装便携 Python，请先完成首次环境安装")
+        set_state(status="error", error="尚未安装便携 Python，请先完成首次环境安装",
+                  step="导入 GPU 安装包失败", can_cancel=False)
+        return 1
+    src = Path(str(source or "").strip().strip('"')).expanduser()
+    tmp_root = BOOT_DIR / ("gpu-pkg-" + str(os.getpid()))
+    try:
+        CANCEL.clear()
+        try:
+            (BOOT_DIR / "cancel.flag").unlink(missing_ok=True)
+        except OSError:
+            pass
+        set_state(status="installing", percent=1.0, step="准备导入 GPU 安装包",
+                  detail="正在检查安装包与运行环境", error="", done=False, cancelled=False,
+                  confirmed=True, can_cancel=True, download=None, logs=[])
+        log("离线导入 GPU 安装包：" + str(src))
+        if not src.exists():
+            raise RuntimeError("找不到 GPU 安装包：" + str(src))
+        gpu = detect_gpu()
+        log("本机 GPU 检测：" + json.dumps(gpu, ensure_ascii=False))
+        if not gpu.get("available"):
+            log("提示：当前未检测到可用 NVIDIA GPU；仍会安装 GPU 版 PyTorch，但 torch.cuda.is_available() 可能为 False")
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        wheel_dir, wheels = _prepare_gpu_wheels(src, tmp_root)
+        _check_cancel()
+        set_state(percent=30.0, step="校验 GPU 安装包",
+                  detail=f"已收集 {len(wheels)} 个 wheel，正在校验版本与平台标签")
+        log("已收集 wheel：" + ", ".join(w.name for w in wheels[:10]) + (" ..." if len(wheels) > 10 else ""))
+        installed: Dict[str, str] = {}
+        has_pyg_wheels = any((_wheel_parse(w.name) or {}).get("norm") in _GPU_PKG_PYG for w in wheels)
+        if not has_pyg_wheels:
+            installed = _installed_dist_versions(py, list(_GPU_PKG_PYG))
+        plan = _plan_gpu_install(wheels, installed)
+        set_state(percent=34.0, detail="校验通过：" + ", ".join(plan["specs"]))
+        log("安装计划（完全离线，不访问网络）：" + " ".join(plan["specs"]))
+        _check_cancel()
+        # 1) 卸载旧版本（torch / torchvision，必要时含 PyG 三件套）
+        set_state(step="卸载旧版 PyTorch / PyG", detail="移除 " + ", ".join(plan["uninstall"]))
+        _pip_run(py, ["uninstall", "-y"] + plan["uninstall"], 34.0, 40.0, "卸载旧版 PyTorch / PyG 扩展")
+        _check_cancel()
+        # 2) 离线安装（--no-index 禁止联网；--only-binary 避免尝试从源码构建）
+        set_state(step="离线安装 GPU 版 PyTorch", detail="正在从本地 wheel 安装（不访问网络）")
+        _pip_install_stream(py, ["--no-index", "--only-binary=:all:", "--find-links", str(wheel_dir)]
+                            + plan["specs"], 40.0, 92.0, "离线安装 GPU 版 PyTorch")
+        _check_cancel()
+        # 3) 安装后校验
+        set_state(percent=93.0, step="校验 GPU 版安装结果", detail="正在导入 torch 探测 CUDA", download=None)
+        st = torch_status(py)
+        log("安装后 torch 状态：" + json.dumps(st, ensure_ascii=False))
+        if st.get("variant") != "gpu":
+            raise RuntimeError("GPU 包安装完成但 torch 不是 GPU 版：" + json.dumps(st, ensure_ascii=False))
+        final = check_deps(py)
+        missing = final.get("missing") or []
+        if missing:
+            log("提示：运行环境仍缺少模块（不属于 GPU 安装包内容，可在设置页「补装/修复运行环境」）：" +
+                ", ".join(missing[:12]))
+        else:
+            clear_skip_flag()
+        if not st.get("cuda"):
+            log("提示：torch.cuda.is_available() 为 False（未检测到可用 NVIDIA GPU 或驱动版本过低），"
+                "GPU 版已安装但可能只能以 CPU 运行")
+        set_state(status="done", percent=100.0, step="GPU 安装包导入完成",
+                  detail="torch=" + str(st.get("version") or "?") +
+                         (" · CUDA 可用" if st.get("cuda") else " · CUDA 不可用"),
+                  done=True, can_cancel=False, cancelled=False, download=None, missing=missing)
+        log("GPU 安装包导入完成并校验通过：torch=" + str(st.get("version") or "?") +
+            " · CUDA=" + str(bool(st.get("cuda"))) + " · 缺失模块=" + (", ".join(missing) or "无"))
+        return 0
+    except InstallCancelled:
+        set_state(status="cancelled", step="已取消导入", detail="已取消导入 GPU 安装包",
+                  done=False, can_cancel=False, cancelled=True, error="", download=None)
+        log("已取消导入 GPU 安装包")
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:600] or type(exc).__name__
+        log("导入 GPU 安装包失败：" + msg)
+        log(traceback.format_exc(limit=6))
+        try:
+            BOOT_DIR.mkdir(parents=True, exist_ok=True)
+            PY_ERR_FILE.write_text(msg + "\n" + traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        set_state(status="error", error=msg, step="导入 GPU 安装包失败", detail=msg,
+                  can_cancel=False, done=False, download=None)
+        return 1
+    finally:
+        try:
+            _rmtree_retry(tmp_root)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _pip_run(py: Path, sub_args: List[str], step_start: float, step_end: float, label: str) -> None:
     """执行 pip 子命令（uninstall 等非安装操作），带日志透传。"""
     cmd = [str(py), "-m", "pip"] + sub_args + ["--disable-pip-version-check"]
@@ -3110,10 +3503,25 @@ def main() -> int:
     ap.add_argument("--rehearse", action="store_true", help="手动演练模式：模拟安装/终止/清理，不修改真实环境")
     ap.add_argument("--port", type=int, default=18081, help="演练模式使用的端口（默认 18081）")
     ap.add_argument("--switch-torch", choices=["cpu", "gpu"], help="按需切换 PyTorch 变体后退出（gpu=装 CUDA 版；cpu=卸载 GPU 版回到 CPU）")
+    ap.add_argument("--install-gpu-package", default="", help="由管理后台调用：离线导入 GPU 安装包（包含 cp310 GPU wheel 的 .zip 或目录）后退出")
     args = ap.parse_args()
     if args.switch_torch:
         BOOT_DIR.mkdir(parents=True, exist_ok=True)
         return switch_torch(args.switch_torch)
+    if args.install_gpu_package:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            with PY_LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write("\n==== " + time.strftime("%Y-%m-%d %H:%M:%S") +
+                         " bootstrap.py --install-gpu-package " + str(args.install_gpu_package) + "\n")
+        except OSError:
+            pass
+        STATUS_FILE = BOOT_DIR / "gpu-package-status.json"
+        try:
+            STATUS_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return install_gpu_package(args.install_gpu_package)
     REHEARSE = args.rehearse
     REHEARSE_PORT = args.port
     if REHEARSE:

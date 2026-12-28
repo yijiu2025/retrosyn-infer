@@ -145,6 +145,23 @@ def dir_size_bytes(spec: ModelSpec) -> int:
     return total
 
 
+def invalidate_caches(key: Optional[str] = None) -> None:
+    """模型权重目录发生变化（导入/覆盖/删除）后清除安装状态与大小缓存。
+
+    key 为空时清空全部模型缓存；否则只清指定模型。
+    """
+    with _installed_lock:
+        if key:
+            _installed_cache.pop(key, None)
+        else:
+            _installed_cache.clear()
+    with _size_lock:
+        if key:
+            _size_cache.pop(key, None)
+        else:
+            _size_cache.clear()
+
+
 def worker_port(spec: ModelSpec) -> int:
     return config.worker_port_base() + spec.port_offset
 

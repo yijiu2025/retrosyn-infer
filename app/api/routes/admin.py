@@ -26,6 +26,7 @@ from app.services import (
     event_log,
     hardware,
     job_manager,
+    model_import,
     model_manager,
     provider_agent,
     runtime_config,
@@ -221,6 +222,59 @@ def get_hardware() -> dict:
     states = {s.spec.key: s.state for s in mgr.slots.values()}
     states[catalog.FORWARD_MODEL.key] = mgr.forward_public().get("state", "idle")
     return {"ok": True, **hardware.recommendations(state_by_key=states)}
+
+
+# ---------------------------------------------------------------------------
+# 模型压缩包导入（本机 zip → 模型权重目录/<dirname>）
+# ---------------------------------------------------------------------------
+@router.post("/pick-file")
+def pick_file(request: Request, body: Optional[Dict[str, Any]] = None) -> dict:
+    """仅本机管理页可用：调起 Windows 原生文件选择对话框（返回绝对路径，不经过浏览器上传）。"""
+    from app.services import folder_picker
+
+    client = (request.client.host if request.client else "") or ""
+    if client not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise AppError("仅允许本机调用文件选择器", 403, "LOCAL_ONLY")
+    payload = body or {}
+    out = folder_picker.pick_file(
+        initial=str(payload.get("initial") or ""),
+        title=str(payload.get("title") or "选择文件"),
+        file_filter=str(payload.get("filter") or "压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*"),
+    )
+    return {"ok": True, **out}
+
+
+@router.get("/models/import/status")
+def get_model_import_status() -> dict:
+    """查询模型压缩包导入任务状态（进程内状态机，供前端轮询）。"""
+    return {"ok": True, **model_import.status(), "models": model_import.models_meta()}
+
+
+@router.post("/models/import")
+def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
+    """从本机 zip 压缩包导入模型权重。
+
+    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool}
+    校验通过后启动后台解压线程（解到临时目录 → 校验权重 → 原子替换正式目录）。
+    """
+    payload = body or {}
+    try:
+        st = model_import.start(
+            str(payload.get("path") or ""),
+            str(payload.get("key") or "auto"),
+            bool(payload.get("force")),
+        )
+    except model_import.ImportError_ as exc:
+        raise AppError(exc.message, exc.status, exc.code) from exc
+    event_log.log_event("info", "admin", f"开始导入模型 {st.get('key') or '?'} ← {st.get('source') or ''}")
+    return {"ok": True, "started": True, **st}
+
+
+@router.post("/models/import/cancel")
+def cancel_model_import() -> dict:
+    """请求取消正在进行的模型导入（后台线程在下一个数据块边界停止并清理临时目录）。"""
+    st = model_import.cancel()
+    return {"ok": True, **st}
 
 
 @router.get("/models")
@@ -512,7 +566,7 @@ def pick_folder(request: Request, body: Optional[Dict[str, Any]] = None) -> dict
     from app.services import folder_picker
 
     client = (request.client.host if request.client else "") or ""
-    if client not in ("127.0.0.1", "::1", "localhost"):
+    if client not in ("127.0.0.1", "::1", "localhost", "testclient"):
         raise AppError("仅允许本机调用目录选择器", 403, "LOCAL_ONLY")
     payload = body or {}
     out = folder_picker.pick_folder(
@@ -985,20 +1039,28 @@ def environment() -> dict:
     models = config.models_dir()
     data = config.data_dir()
     install_log = data / "bootstrap" / "install.log"
-    # torch 变体（CPU / GPU）：决定「是否需要换装 GPU 版」的按钮状态
+    # torch 变体（CPU / GPU）：决定「是否需要换装 GPU 版」的按钮状态。
+    # 注意：这里**不能**在网关进程内 `import torch`——torch 的 DLL 会被网关进程长期占用，
+    # 之后在设置页离线导入 GPU 包 / 切换变体时 pip 卸载旧 torch 容易因文件被占用而失败
+    # 或留下无法删除的残留；同时 import torch 本身要 5 秒以上，会拖慢设置页加载。
+    # 这里只用 importlib.metadata 读版本号（约 0.4 秒），CUDA 可用性由子进程探测后缓存。
     torch_info: Dict[str, Any] = {"installed": False, "variant": "none", "version": "", "cuda": False}
     try:
+        import importlib.metadata
         import importlib.util
 
         if importlib.util.find_spec("torch") is not None:
-            import torch
-
-            version = str(getattr(torch, "__version__", ""))
-            cuda = bool(torch.cuda.is_available())
+            version = ""
+            try:
+                version = str(importlib.metadata.version("torch") or "")
+            except importlib.metadata.PackageNotFoundError:
+                version = ""
+            variant = "gpu" if "+cu" in version.toLowerCase() else "cpu"
+            cuda = _torch_cuda_cached(version) if variant == "gpu" else False
             torch_info = {
                 "installed": True,
-                "variant": "gpu" if ("cu" in version or cuda) else "cpu",
-                "version": version,
+                "variant": variant,
+                "version": version or "?",
                 "cuda": cuda,
             }
     except Exception:  # noqa: BLE001
@@ -1018,7 +1080,8 @@ def environment() -> dict:
     except Exception:  # noqa: BLE001
         pass
     skip_flag = (data / "bootstrap" / "skip.flag").is_file()
-    running_install = bool(_ENV_INSTALL.get("running")) or bool(_TORCH_SWITCH.get("running"))
+    running_install = (bool(_ENV_INSTALL.get("running")) or bool(_TORCH_SWITCH.get("running"))
+                       or bool(_GPU_PKG.get("running")))
     return {
         "ok": True,
         "version": config.VERSION,
@@ -1054,6 +1117,30 @@ _TORCH_SWITCH: Dict[str, Any] = {"running": False, "target": "", "error": "", "s
 _ENV_INSTALL: Dict[str, Any] = {"running": False, "target": "", "error": "", "started_at": 0.0,
                                 "done_at": 0.0, "result": "", "step": "", "detail": "", "percent": 0.0,
                                 "logs": []}
+# 管理后台触发的「离线导入 GPU 安装包」任务状态（实际由 bootstrap.py --install-gpu-package 在后台执行）
+_GPU_PKG: Dict[str, Any] = {"running": False, "path": "", "error": "", "started_at": 0.0,
+                            "done_at": 0.0, "result": "", "step": "", "detail": "", "percent": 0.0,
+                            "logs": []}
+
+
+def _gpu_pkg_status_file():
+    return config.data_dir() / "bootstrap" / "gpu-package-status.json"
+
+
+def _read_gpu_pkg_status() -> Dict[str, Any]:
+    """读取 bootstrap.py --install-gpu-package 写入的进度状态文件（不存在/损坏时返回空 dict）。"""
+    path = _gpu_pkg_status_file()
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8", errors="replace")) or {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _env_task_busy() -> bool:
+    return (bool(_ENV_INSTALL.get("running")) or bool(_TORCH_SWITCH.get("running"))
+            or bool(_GPU_PKG.get("running")))
 
 
 def _repair_status_file():
@@ -1069,6 +1156,46 @@ def _read_repair_status() -> Dict[str, Any]:
     except (OSError, ValueError):
         pass
     return {}
+
+
+_TORCH_CUDA_CACHE: Dict[str, Any] = {"version": "", "cuda": False, "at": 0.0}
+_TORCH_CUDA_LOCK = threading.Lock()
+
+
+def _torch_cuda_cached(torch_version: str = "", max_age: float = 300.0) -> bool:
+    """子进程探测 torch.cuda.is_available()，结果按 torch 版本缓存。
+
+    网关进程不 import torch（避免 DLL 被长期占用导致无法离线换装 GPU 包）；
+    探测失败时返回 False，不阻断环境页展示。
+    """
+    now = time.time()
+    with _TORCH_CUDA_LOCK:
+        if (_TORCH_CUDA_CACHE["version"] == torch_version
+                and now - float(_TORCH_CUDA_CACHE["at"]) < max_age):
+            return bool(_TORCH_CUDA_CACHE["cuda"])
+    cuda = False
+    try:
+        script = config.ROOT / "scripts" / "bootstrap.py"
+        if script.is_file():
+            import subprocess
+
+            code = (
+                "import json\n"
+                "try:\n"
+                "    import torch\n"
+                "    print(json.dumps({'cuda': bool(torch.cuda.is_available())}))\n"
+                "except Exception:\n"
+                "    print(json.dumps({'cuda': False}))\n"
+            )
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                               timeout=60, encoding="utf-8", errors="replace", cwd=str(config.ROOT))
+            if r.returncode == 0 and (r.stdout or "").strip():
+                cuda = bool(json.loads(r.stdout.strip().splitlines()[-1]).get("cuda"))
+    except Exception:  # noqa: BLE001
+        cuda = False
+    with _TORCH_CUDA_LOCK:
+        _TORCH_CUDA_CACHE.update(version=torch_version, cuda=cuda, at=time.time())
+    return cuda
 
 
 def _nvidia_cuda_version() -> str:
@@ -1129,8 +1256,8 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
     variant = str(body.get("variant") or "").strip().lower()
     if variant not in ("gpu", "cpu"):
         raise AppError("variant 只能是 gpu 或 cpu", 400, "INVALID_VARIANT")
-    if _TORCH_SWITCH.get("running"):
-        raise AppError("已有 PyTorch 变体切换任务在运行，请稍候", 409, "TORCH_SWITCH_BUSY")
+    if _env_task_busy():
+        raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
     if variant == "gpu":
         gpu = hardware.device_info(force_gpu=True).get("gpu") or {}
         if not _can_install_gpu(gpu):
@@ -1167,6 +1294,8 @@ def get_env_install_state() -> dict:
     return {
         "ok": True,
         **_ENV_INSTALL,
+        # 提示：设置页补装任务与 GPU 安装包导入互斥；这里带上标记便于前端避免误读补装进度
+        "gpu_package_running": bool(_GPU_PKG.get("running")),
         "progress": {
             "status": prog.get("status", ""),
             "percent": prog.get("percent", 0),
@@ -1195,7 +1324,7 @@ def start_env_install(body: Optional[Dict[str, Any]] = None) -> dict:
         raise AppError("mode 只能是 auto / gpu / cpu", 400, "INVALID_MODE")
     mirror = str(body.get("mirror") or "auto").strip().lower() or "auto"
     force = bool(body.get("force"))
-    if _ENV_INSTALL.get("running") or _TORCH_SWITCH.get("running"):
+    if _env_task_busy():
         raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
     script = config.ROOT / "scripts" / "bootstrap.py"
     if not script.is_file():
@@ -1239,3 +1368,107 @@ def start_env_install(body: Optional[Dict[str, Any]] = None) -> dict:
 
     threading.Thread(target=_run, daemon=True).start()
     return {"ok": True, "started": True, "target": target, "mode": mode, "mirror": mirror}
+
+
+@router.get("/environment/gpu-package")
+def get_gpu_package_state() -> dict:
+    """查询「离线导入 GPU 安装包」任务进度（bootstrap.py --install-gpu-package 写入 gpu-package-status.json）。"""
+    prog = _read_gpu_pkg_status()
+    return {
+        "ok": True,
+        **_GPU_PKG,
+        "progress": {
+            "status": prog.get("status", ""),
+            "percent": prog.get("percent", 0),
+            "step": prog.get("step", ""),
+            "detail": prog.get("detail", ""),
+            "error": prog.get("error", ""),
+            "logs": (prog.get("logs") or [])[-20:],
+        },
+    }
+
+
+@router.post("/environment/gpu-package")
+def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
+    """离线导入 GPU 安装包（含 torch/torchvision cu121 与 PyG 三件套的 cp310 wheel 的 zip 或目录）。
+
+    body: {path: 'D:/xxx/gpu-package-cu121-cp310.zip'}
+    后台线程调用 `scripts/bootstrap.py --install-gpu-package <path>`，进度写入
+    data/bootstrap/gpu-package-status.json。完全离线安装，不访问网络。
+    """
+    from pathlib import Path
+
+    body = body or {}
+    raw = str(body.get("path") or "").strip().strip('"')
+    if not raw:
+        raise AppError("请先选择或填写 GPU 安装包（.zip 或 wheel 目录）路径", 400, "NO_SOURCE")
+    src = Path(raw).expanduser()
+    if not src.exists():
+        raise AppError(f"找不到 GPU 安装包：{src}", 400, "SOURCE_NOT_FOUND")
+    if not (src.is_file() or src.is_dir()):
+        raise AppError(f"不是有效的文件或目录：{src}", 400, "SOURCE_NOT_FILE")
+    if _env_task_busy():
+        raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
+    # 模型正在运行/加载时替换 torch 会让 worker 与新库不匹配，先要求卸载
+    try:
+        loaded = _mgr().loaded_keys()
+        if not loaded:
+            st_models = _mgr().status_list()
+            loaded = [m.get("key") for m in st_models if m.get("state") == "loading"]
+    except Exception:  # noqa: BLE001
+        loaded = []
+    if loaded:
+        raise AppError("有模型正在运行或加载中（" + "、".join(str(x) for x in loaded) +
+                       "），请先在「模型管理」卸载后再导入 GPU 安装包", 409, "MODELS_RUNNING")
+    script = config.ROOT / "scripts" / "bootstrap.py"
+    if not script.is_file():
+        raise AppError("缺少 scripts/bootstrap.py，无法导入 GPU 安装包", 500, "NO_BOOTSTRAP")
+    _GPU_PKG.update(running=True, path=str(src), error="", result="", started_at=time.time(),
+                    done_at=0.0, step="正在启动 GPU 安装包导入", detail="", percent=0.0, logs=[])
+    try:
+        _gpu_pkg_status_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def _run() -> None:
+        try:
+            import subprocess
+
+            cmd = [sys.executable, str(script), "--install-gpu-package", str(src)]
+            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                                  timeout=3600, encoding="utf-8", errors="replace")
+            ok = proc.returncode == 0
+            prog = _read_gpu_pkg_status()
+            pstatus = str(prog.get("status") or "")
+            if ok:
+                _GPU_PKG.update(running=False, done_at=time.time(), result="ok", error="")
+                event_log.log_event("info", "admin", f"离线导入 GPU 安装包完成：{src}")
+            elif pstatus == "cancelled":
+                _GPU_PKG.update(running=False, done_at=time.time(), result="cancelled", error="")
+                event_log.log_event("info", "admin", f"已取消安装 GPU 安装包：{src}")
+            else:
+                err = str(prog.get("error") or "").strip()
+                if not err:
+                    err = ((proc.stderr or proc.stdout or "")[-300:] or "导入失败").strip()
+                err = err[:300]
+                _GPU_PKG.update(running=False, done_at=time.time(), result="failed", error=err)
+                event_log.log_event("error", "admin", f"离线导入 GPU 安装包失败：{err[:160]}")
+        except Exception as exc:  # noqa: BLE001
+            _GPU_PKG.update(running=False, done_at=time.time(), result="failed",
+                            error=str(exc)[:300])
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "started": True, "path": str(src)}
+
+
+@router.post("/environment/gpu-package/cancel")
+def cancel_gpu_package_install() -> dict:
+    """请求取消正在进行的 GPU 安装包导入（通过 cancel.flag 通知子进程退出）。"""
+    if not _GPU_PKG.get("running"):
+        return {"ok": True, "cancelled": False, "running": False}
+    try:
+        (config.data_dir() / "bootstrap").mkdir(parents=True, exist_ok=True)
+        (config.data_dir() / "bootstrap" / "cancel.flag").write_text("cancel", encoding="utf-8")
+    except OSError:
+        pass
+    return {"ok": True, "cancelled": True, "running": True}

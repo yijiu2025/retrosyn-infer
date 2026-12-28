@@ -1,14 +1,58 @@
 /* 模型管理：硬件面板、模型卡操作、模型服务配置（唯一模型操作入口） */
-import { $, $$, esc, num, hashStr, toast } from '../core/util.js';
+import { $, $$, esc, num, fmtBytes, hashStr, toast, openModal, closeModal } from '../core/util.js';
 import { api } from '../core/api.js';
 import { state, renderIfChanged, loadPage, paintZone } from '../core/state.js';
-import { hardwarePanelHtml, modelCardHtml } from '../core/ui.js';
+import { hardwarePanelHtml, modelCardHtml, meterBar } from '../core/ui.js';
+
+const FALLBACK_MODELS = [
+  { key: 'uspto50k', label: 'USPTO-50K', dirname: 'retrochimera_uspto50k', kind: 'reverse' },
+  { key: 'pistachio', label: 'Pistachio', dirname: 'retrochimera_pistachio', kind: 'reverse' },
+  { key: 'uspto_full', label: 'USPTO-FULL', dirname: 'retrochimera_uspto_full', kind: 'reverse' },
+  { key: 'forward_pistachio', label: 'ForwardChimera', dirname: 'forwardchimera_denovo_pistachio', kind: 'forward' }
+];
+
+/* 模型导入状态（进程内，切换页面后保留；轮询由 /admin/api/models/import/status 驱动） */
+const imp = {
+  timer: null,
+  open: false,
+  models: [],
+  status: null,
+  source: '',
+  key: 'auto',
+  force: false,
+  modelsDir: '',
+  sourceHint: '',
+  sourceHintIsResult: false,
+  sourceHintClass: 'muted'
+};
 
 export async function load() {
-  const data = await api('/admin/api/models');
+  const [data, st] = await Promise.all([
+    api('/admin/api/models'),
+    api('/admin/api/models/import/status').catch(() => null)
+  ]);
   if (state.page !== 'models') return;
+  if (st) {
+    if (st.models) imp.models = st.models;
+    if (st.models_dir) imp.modelsDir = st.models_dir;
+    imp.status = st;
+    if (st.running) imp.open = true;
+  }
+  if (st && st.running) startImportPoll(); else stopImportPoll();
   state.data.models = data;
   renderIfChanged('models', data);
+  syncImportUi(false);
+}
+
+/* 页面静默刷新：保留模型卡片的加载进度/状态变化（loadPage 失败提示等由 paint 处理） */
+export async function silent() {
+  const data = await api('/admin/api/models');
+  return data;
+}
+
+/* 离开模型管理页时停止导入轮询（回到本页 load() 会按 running 恢复） */
+export function teardown() {
+  stopImportPoll();
 }
 
 function renderCards(data) {
@@ -59,21 +103,267 @@ function renderConfig(data, force = false) {
   cfg.dataset.sig = sig;
 }
 
+/* ---------- 模型压缩包导入（离线 zip） ---------- */
+function importModelList() {
+  const raw = imp.models;
+  if (Array.isArray(raw) && raw.length) return raw;
+  if (raw && typeof raw === 'object') {
+    const arr = Object.values(raw);
+    if (arr.length) return arr;
+  }
+  return FALLBACK_MODELS;
+}
+
+function importFormHtml(running) {
+  const models = importModelList();
+  const keyOpts = '<option value="auto"' + (imp.key === 'auto' || !imp.key ? ' selected' : '') + '>自动识别（按文件名 / 压缩包结构）</option>' +
+    models.map(m => '<option value="' + esc(m.key) + '"' + (imp.key === m.key ? ' selected' : '') + '>' +
+      esc(m.label) + '（' + esc(m.dirname) + ' · ' + (m.kind === 'forward' ? '正向独立进程' : '逆向') + '）</option>').join('');
+  const hint = imp.sourceHint || (imp.modelsDir ? '将解压到模型权重目录：' + imp.modelsDir : '');
+  return '<div class="sep" style="margin-top:0"></div>' +
+    '<div class="small muted" style="margin-bottom:8px">支持导入与 <span class="mono">scripts/download_model.py</span> 下载的官方压缩包一致的 .zip（如 <span class="mono">retrochimera_uspto50k.zip</span>）。压缩包先解压到临时目录，校验权重齐全后再替换正式目录，无需打开命令行。</div>' +
+    '<div class="field"><label for="mdImportPath">模型压缩包（.zip，位于本机磁盘）</label>' +
+    '<div class="row"><div class="grow"><input type="text" id="mdImportPath" value="' + esc(imp.source) + '" placeholder="例如 D:/下载/retrochimera_uspto50k.zip" autocomplete="off" spellcheck="false"></div>' +
+    '<button class="btn sm" data-imp-pick="1"' + (running ? ' disabled' : '') + '>选择 zip 文件…</button></div>' +
+    '<div class="field-hint" id="mdImportHint"><span class="' + esc(imp.sourceHintClass || 'muted') + '">' + esc(hint) + '</span></div></div>' +
+    '<div class="grid c2">' +
+    '<div class="field"><label for="mdImportKey">模型型号</label><select id="mdImportKey"' + (running ? ' disabled' : '') + '>' + keyOpts + '</select>' +
+    '<div class="field-hint">三个逆向模型的压缩包内容相同（都只有 models.json），文件名不含型号时请手动选择。</div></div>' +
+    '<div class="field"><label>选项</label><label class="switch"><input type="checkbox" id="mdImportForce"' + (imp.force ? ' checked' : '') + (running ? ' disabled' : '') + '><span class="track"></span><span>覆盖已安装模型</span></label>' +
+    '<div class="field-hint">不勾选时目标模型已安装会拒绝导入；勾选后先解压校验，成功才替换旧目录，失败自动恢复。</div></div>' +
+    '</div>' +
+    '<div class="btn-row"><button class="btn primary" id="mdImportGo"' + (running ? ' disabled' : '') + '>开始导入</button>' +
+    '<span class="small muted">大模型解压可能需要几十秒，期间可离开本页，导入会在后台继续。</span></div>';
+}
+
+function syncImportUi(force) {
+  if (!$('#mdImportBar')) return;
+  const st = imp.status || {};
+  const running = !!st.running;
+  const btn = $('#mdImportBtn');
+  if (btn) {
+    const label = imp.open ? '收起导入' : (running ? '导入中…' : '导入模型');
+    if (btn.textContent !== label) btn.textContent = label;
+  }
+  const panel = $('#mdImportPanel');
+  if (panel) {
+    panel.classList.toggle('hidden', !imp.open);
+    if (imp.open) {
+      const html = importFormHtml(running);
+      const sig = hashStr(html);
+      const active = document.activeElement;
+      const typingPath = active && active.id === 'mdImportPath' && panel.contains(active);
+      if (force || (panel.dataset.sig !== sig && !typingPath)) {
+        panel.innerHTML = html;
+        panel.dataset.sig = sig;
+      }
+    }
+  }
+  const stBox = $('#mdImportStatus');
+  if (stBox) {
+    let sh = '';
+    if (running) {
+      const pct = Math.max(1, Math.min(100, num(st.percent)));
+      const extra = [];
+      if (st.files_total) extra.push(num(st.files_done) + '/' + num(st.files_total) + ' 个文件');
+      if (st.bytes_total) extra.push(fmtBytes(st.bytes_done) + ' / ' + fmtBytes(st.bytes_total));
+      const logs = (st.logs || []).slice(-6);
+      sh = '<div class="banner info" style="display:block"><div class="row-between"><span>正在导入 <b>' + esc(st.label || st.key || '模型') +
+        '</b> → <span class="mono">' + esc(st.target || st.dirname || '') + '</span></span>' +
+        '<span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+        '<div style="margin:8px 0">' + meterBar(pct) + '</div>' +
+        '<div class="small">' + esc(st.detail || '处理中…') + (extra.length ? ' · ' + esc(extra.join(' · ')) : '') + '</div>' +
+        (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:120px">' + esc(logs.join('\n')) + '</pre>' : '') +
+        '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImportCancel">取消导入</button>' +
+        '<span class="small muted">取消后临时文件会被清理，原有模型不受影响。</span></div></div>';
+    }
+    const sh2 = hashStr(sh);
+    if (stBox.dataset.sig !== sh2) { stBox.innerHTML = sh; stBox.dataset.sig = sh2; }
+  }
+  const resBox = $('#mdImportResult');
+  if (resBox) {
+    let rh = '';
+    if (!running && st.result === 'ok') {
+      rh = '<div class="banner info" style="background:var(--green-bg);color:#0f6b48">模型 <b>' + esc(st.label || st.key || '') + '</b> 导入完成：<span class="mono">' +
+        esc(st.target || '') + '</span>' + (st.detail ? ' · ' + esc(st.detail) : '') + '。模型卡片已刷新，可直接点击「加载」。</div>';
+    } else if (!running && st.result === 'failed') {
+      rh = '<div class="banner err">导入失败：' + esc(st.error || st.detail || '未知错误') + '</div>';
+    } else if (!running && st.result === 'cancelled') {
+      rh = '<div class="banner warn">已取消导入，临时文件已清理，原有模型不受影响。</div>';
+    }
+    const rh2 = hashStr(rh);
+    if (resBox.dataset.sig !== rh2) { resBox.innerHTML = rh; resBox.dataset.sig = rh2; }
+  }
+}
+
+function stopImportPoll() {
+  if (imp.timer) { clearTimeout(imp.timer); imp.timer = null; }
+}
+
+function startImportPoll() {
+  stopImportPoll();
+  let fails = 0;
+  const tick = async () => {
+    imp.timer = null;
+    let st = null;
+    try {
+      st = await api('/admin/api/models/import/status');
+      fails = 0;
+    } catch (err) {
+      fails += 1;
+      if (fails > 20) return;
+      imp.timer = setTimeout(tick, 1500);
+      return;
+    }
+    if (!st) return;
+    imp.status = st;
+    if (st.models) imp.models = st.models;
+    if (st.models_dir) imp.modelsDir = st.models_dir;
+    if (state.page === 'models') syncImportUi(false);
+    if (st.running) {
+      imp.timer = setTimeout(tick, 1000);
+      return;
+    }
+    const result = st.result || '';
+    if (result === 'ok') {
+      state.sig.models = '';
+      // 重新拉取模型列表，模型卡片变为「未加载/已安装」可加载状态
+      if (state.page === 'models') {
+        toast('模型 ' + (st.label || st.key || '') + ' 导入完成', 'ok');
+        await loadPage();
+      }
+    } else if (result === 'failed') {
+      if (state.page === 'models') toast('模型导入失败：' + (st.error || '未知错误'), 'error');
+    } else if (result === 'cancelled') {
+      if (state.page === 'models') toast('已取消模型导入', 'warn');
+    }
+  };
+  imp.timer = setTimeout(tick, 800);
+}
+
+async function pickImportZip(btn) {
+  if (!window.RS_WINDOWS) { toast('当前系统不支持原生文件选择，请直接输入压缩包路径', 'warn'); return; }
+  const input = $('#mdImportPath');
+  imp.source = (input ? input.value : (imp.source || '')).trim();
+  btn.disabled = true;
+  try {
+    const out = await api('/admin/api/pick-file', {
+      method: 'POST', timeoutMs: 240000,
+      body: { initial: imp.source, title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
+    });
+    if (out && out.path) {
+      imp.source = out.path;
+      imp.key = 'auto';
+      imp.force = false;
+      imp.sourceHint = '已选择：' + out.path;
+      imp.sourceHintClass = 'mono';
+      toast('已选择：' + out.path, 'ok');
+    } else if (out && out.ok === false && !out.cancelled) {
+      imp.sourceHint = '原生文件选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
+      imp.sourceHintClass = 'err-text';
+    }
+  } catch (err) {
+    imp.sourceHint = '文件选择失败：' + err.message;
+    imp.sourceHintClass = 'err-text';
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    syncImportUi(true);
+  }
+}
+
+async function submitImport() {
+  if (imp.status && imp.status.running) return;
+  const input = $('#mdImportPath');
+  const keyEl = $('#mdImportKey');
+  const forceEl = $('#mdImportForce');
+  imp.source = (input ? input.value : (imp.source || '')).trim();
+  imp.key = keyEl ? keyEl.value : (imp.key || 'auto');
+  imp.force = !!(forceEl && forceEl.checked);
+  if (!imp.source) { toast('请先选择或填写模型压缩包（.zip）路径', 'error'); return; }
+  const go = $('#mdImportGo');
+  if (go) { go.disabled = true; go.textContent = '正在校验并启动导入…'; }
+  try {
+    const out = await api('/admin/api/models/import', {
+      method: 'POST', timeoutMs: 60000, body: { path: imp.source, key: imp.key, force: imp.force }
+    });
+    imp.status = out;
+    imp.open = true;
+    imp.sourceHint = '已开始导入，进度会在下方实时显示…';
+    imp.sourceHintClass = 'muted';
+    toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
+    syncImportUi(true);
+    startImportPoll();
+  } catch (err) {
+    if (go) { go.disabled = false; go.textContent = '开始导入'; }
+    imp.sourceHint = err.message;
+    imp.sourceHintClass = 'err-text';
+    toast(err.message, 'error');
+    syncImportUi(true);
+  }
+}
+
 export function paint(data) {
   if (!$('#mdRoot')) {
-    $('#content').innerHTML = '<div id="mdRoot"><div id="mdHardware"></div><div class="grid c3" id="mdCards"></div><div id="mdConfig"></div></div>';
+    $('#content').innerHTML = '<div id="mdRoot"><div id="mdHardware"></div>' +
+      '<div class="card" id="mdImportBar"><div class="row-between">' +
+      '<div><div class="card-title">导入模型权重（离线 zip）</div>' +
+      '<div class="card-sub">把已下载好的模型压缩包（如 retrochimera_uspto50k.zip）导入到模型权重目录，无需执行命令行脚本</div></div>' +
+      '<div class="btn-row"><button class="btn sm" id="mdImportBtn">导入模型</button></div></div>' +
+      '<div id="mdImportPanel" class="hidden" style="margin-top:12px"></div>' +
+      '<div id="mdImportStatus" style="margin-top:12px"></div>' +
+      '<div id="mdImportResult"></div></div>' +
+      '<div class="grid c3" id="mdCards"></div><div id="mdConfig"></div></div>';
     bindEvents();
   }
   paintZone('#mdHardware', hardwarePanelHtml(data));
   renderCards(data);
   renderConfig(data, false);
+  syncImportUi(false);
 }
 
 function bindEvents() {
   const root = $('#mdRoot');
   if (!root || root.dataset.bound) return;
   root.dataset.bound = '1';
+  root.addEventListener('input', e => {
+    if (e.target.id === 'mdImportPath') imp.source = e.target.value;
+  });
+  root.addEventListener('change', e => {
+    if (e.target.id === 'mdImportKey') imp.key = e.target.value;
+    else if (e.target.id === 'mdImportForce') imp.force = !!e.target.checked;
+  });
   root.addEventListener('click', async e => {
+    if (e.target.closest('#mdImportBtn')) {
+      imp.open = !imp.open;
+      syncImportUi(true);
+      return;
+    }
+    const pickBtn = e.target.closest('[data-imp-pick]');
+    if (pickBtn) {
+      if (pickBtn.disabled) return;
+      await pickImportZip(pickBtn);
+      return;
+    }
+    if (e.target.closest('#mdImportGo')) {
+      const go = e.target.closest('#mdImportGo');
+      if (go.disabled) return;
+      await submitImport();
+      return;
+    }
+    if (e.target.closest('#mdImportCancel')) {
+      const btn = e.target.closest('#mdImportCancel');
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        await api('/admin/api/models/import/cancel', { method: 'POST', body: {} });
+        toast('正在取消导入并清理临时文件…', 'warn');
+      } catch (err) {
+        toast(err.message, 'error');
+        btn.disabled = false;
+      }
+      return;
+    }
     const pill = e.target.closest('[data-preload], [data-localmodel]');
     if (pill) {
       e.preventDefault();

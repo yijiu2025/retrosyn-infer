@@ -385,3 +385,141 @@ chmod +x start.sh scripts/*.sh
 | --- | --- |
 | `scripts/bootstrap.py` | 新增 `_run_with_watchdog`、`_pypi_index_candidates`；`_pkg_report_simple` 可见化 + 90s 超时；`_resolve_torch_fast` 并行查轮子 + 选快镜像解析普通依赖 + 失败原因日志；`pkg_thread_download` 不再静默回退整包 dry-run；`_pkg_report` 看门狗；`_install_torch`/`_ensure_cuda_torch`/`pick_mirror_index` 统一快镜像；旧 pip `--progress-bar` 兼容 |
 | `docs/installer-fixes-2026-12-27.md` | 新增第 7 节（现象、三处根因、修复、验证记录） |
+
+---
+
+## 8. 本轮新增（2026-12-28）：模型压缩包导入安装 · 离线 GPU 安装包导入
+
+原项目 `F:/retrochimera` 的调研结论：那边**没有**离线导入安装能力——GPU 包来自下载的 `gpu-pkgs.zip`（cp39、`pip install --target` 生成的已安装目录树，靠 `gpu_manager.py` + `sitecustomize.py` 插到 `sys.path` 最前覆盖 CPU torch），模型权重靠在线下载。本节点运行时是 **Python 3.10.15（cp310 / win-amd64）**，`gpu-pkgs.zip` 不能直接复用；因此本轮按本节点的结构重新实现两个离线导入能力，入口都在管理后台，全程不联网（导入过程本身不访问网络）。
+
+### 8.1 模型压缩包导入（模型管理页）
+
+**入口**：管理后台 → **模型管理** → 顶部「导入模型」按钮（`#mdImportBtn`）展开面板：
+
+- 压缩包路径输入框（`#mdImportPath`）+ 「选择 zip 文件…」按钮（本机原生文件选择框，`POST /admin/api/pick-file`）；
+- 模型型号下拉（`#mdImportKey`）：默认「自动识别（按文件名 / 压缩包结构）」，或手动指定 `uspto50k` / `pistachio` / `uspto_full` / `forward_pistachio`；
+- 「覆盖已安装模型」开关（`#mdImportForce`）；
+- 「开始导入」按钮（`#mdImportGo`）；运行中显示进度条（`meterBar`）、已解压文件/字节统计、最近 6 行日志和「取消导入」按钮（`#mdImportCancel`）。
+
+**支持的包**：与 `scripts/download_model.py` 官方 zip 一致（最外层直接是 `models.json` + `template_localization/` + `smiles_transformer/`，正向模型是 `combined.ckpt` + `vocab.txt`）；**可以多套一层顶层目录**（自动剥掉，规则同 `download_model.extract_zip`）。**不校验官方 MD5**（允许自建镜像 / 重新打包），只校验结构合法与解压后权重是否齐全。
+
+**自动识别规则**（`detect_key`）：
+
+1. 文件名含模型 key 或目录名（如 `retrochimera_uspto50k.zip`、`pistachio.zip`）→ 对应模型；
+2. 压缩包只有一层顶层目录且目录名等于某模型 key 或 `dirname` → 对应模型；
+3. 看内容：含 `models.json` → 判定为逆向模型，但三个逆向包结构相同无法区分 → **需手动选型号**（返回 `422 UNKNOWN_MODEL`，提示可选型号）；含 `*.ckpt/*.pt/*.pth` 且没有 `models.json` 且只有一个正向模型 → 自动识别为 `forward_pistachio`。
+
+**流程**（后台线程）：
+
+1. `prepare()` 同步校验（路径、zip 合法性、路径穿越、自动识别、目标是否已装、force 语义、内容与型号是否匹配），任何错误直接返回、不落盘；
+2. 流式解压（4MB 块，每块检查取消标记；0.25s 节流写进度 2→88%）到 `<dirname>.importing`（剥掉单层顶层目录）；
+3. 90% `verifying`：`download_model.is_installed(tmp, kind)` 校验权重齐全；
+4. 94% `replacing`：旧目录 rename 为 `<dirname>.old-import`，临时目录 rename 为正式目录；失败回滚；成功后删旧目录；
+5. `catalog.invalidate_caches(key)` 清安装/大小缓存 → 100% `done`（`result=ok`）；前端在完成时 `state.sig.models=''` + `loadPage()`，模型卡片立即变为已安装并可加载。
+
+**失败与取消**：取消或异常都会删临时目录；若已进入替换阶段（旧目录已移走），自动把旧目录恢复，异常提示追加「（已恢复原有模型目录）」。导入面板关闭/切页时由 `core/state.js` 的页面 `teardown()` 停止轮询，但后台解压线程继续；重新打开模型管理页会自动恢复进度显示。
+
+**错误码**（`POST /admin/api/models/import` 的 `detail.code`）：
+
+| code | HTTP | 触发场景 |
+| --- | --- | --- |
+| `NO_SOURCE` | 400 | 路径为空 |
+| `SOURCE_NOT_FOUND` | 400 | 路径不存在 |
+| `SOURCE_IS_DIR` | 400 | 给的是目录而不是 zip |
+| `SOURCE_NOT_FILE` | 400 | 非普通文件 |
+| `NOT_ZIP` | 400 | 扩展名不是 `.zip` |
+| `EMPTY_ZIP` | 400 | 0 字节 / 空压缩包 / 无文件 |
+| `BAD_ZIP` | 400 | 不是有效 zip（损坏 / 下载不完整） |
+| `ZIP_UNREADABLE` | 400 | 无法读取 zip |
+| `BAD_ZIP_PATH` | 400 | 含绝对路径或 `..` 路径穿越 |
+| `UNKNOWN_MODEL` | 400 / 422 | 指定了未知 key（400）；自动识别不出需手动选型号（422） |
+| `WRONG_CONTENT` | 422 | 压缩包内容与所选型号不匹配（逆向缺 `models.json`，正向缺权重文件） |
+| `ALREADY_INSTALLED` | 409 | 目标已安装且未勾选覆盖 |
+| `IMPORT_BUSY` | 409 | 已有导入任务在运行 |
+| `TARGET_BUSY` | 409 | 目标目录被占用（替换阶段 rename 旧目录失败） |
+| `REPLACE_FAILED` | 500 | 无法写入模型目录（替换阶段，已回滚） |
+
+**接口**（`router prefix /admin/api`，均需 `admin_guard`）：
+
+- `POST /admin/api/pick-file`：body `{initial?, title?, filter?}`，仅 loopback（`127.0.0.1 / ::1 / localhost / testclient`）否则 403 `LOCAL_ONLY`，调 `folder_picker.pick_file()` 返回 `{ok, path, reason, cancelled}`；非 Windows 返回 `{ok:false, reason:"unsupported"}`；
+- `GET /admin/api/models/import/status`：`{ok, ...status(), models: models_meta()}`，`status` 含 `running/key/label/dirname/source/target/phase/percent/detail/error/result/force/files_done/files_total/bytes_done/bytes_total/zip_bytes/started_at/done_at/logs[-20:]/models_dir`；
+- `POST /admin/api/models/import`：body `{path, key?, force?}`，成功返回 `{ok, started, ...status}`；失败转 `AppError(message, status, code)`；
+- `POST /admin/api/models/import/cancel`：返回 `{ok, ...cancel()}`，请求「取消」后由解压循环检测并清理。
+
+### 8.2 离线 GPU 安装包导入（运行环境页）
+
+**入口**：管理后台 → **运行环境** → 「本机运行环境」卡片 → **「导入 GPU 安装包（离线）」**按钮展开面板：路径输入 + 「选择 zip / 目录…」+ 「开始离线导入」；运行中显示步骤、百分比、`<progress>`、detail、最近 5 行日志与「取消导入」；完成后自动刷新 PyTorch 信息。导入前会二次确认（会先卸载当前 PyTorch 再安装包内 GPU 版，期间模型无法加载）。
+
+**要求的包**（仅支持本节点 **cp310 · win_amd64** 轮子）：
+
+- 必需：`torch-2.2.2+cu121-cp310-cp310-win_amd64.whl`、`torchvision-0.17.2+cu121-cp310-cp310-win_amd64.whl`；
+- PyG 扩展：`torch_scatter-2.1.2+pt22cu121-…`、`torch_sparse-0.6.18+pt22cu121-…`、`torch_cluster-1.6.3+pt22cu121-…`（三者若包内含部分则必须齐全，后缀须为 `+pt22<cu>`）；**若包内完全不含 PyG 三件套**，则要求当前环境已装匹配的 GPU 版 PyG（均为 `+pt22cu121`）；
+- 形式：`.zip`（可含顶层目录，可嵌套 wheel 目录；扁平解到临时 `data/bootstrap/gpu-pkg-<pid>/wheels`）或 wheel 所在目录（直接复用）；
+- **拒绝**：非 cp310 / 非 win_amd64 的 wheel（cp39、cp38、cp311、linux、win32 等）、`+cpu` 版 torch、版本不符（要求 torch 2.2.2 + cu121）、PyG 后缀不匹配、原项目那种 `gpu-pkgs.zip` 已解压目录树（识别到 `torch/__init__.py` 或 `/torch/lib/` 会给出「是 cp39 已安装目录树，与 Python 3.10 不兼容」的提示）。
+
+**校验与安装**（`scripts/bootstrap.py --install-gpu-package <path>`）：
+
+1. `_prepare_gpu_wheels`：收集/解压 wheel（4MB 块，可取消，进度 2→28%）；
+2. `_wheel_parse` + `_wheel_tag_check`：解析 5/6 段 wheel 文件名，检查 `py/abi/plat` 是否适配当前 Python/平台；
+3. `_installed_dist_versions`：子进程用 `importlib.metadata` 读当前环境已装的 torch/PyG 版本；
+4. `_plan_gpu_install`：校验必备 wheel、版本与 CUDA 后缀、PyG 齐全性，输出 `uninstall` 列表（现有 torch/torchvision/torch_scatter/torch_sparse/torch_cluster）与 `specs`；
+5. 卸载旧包（`pip uninstall -y …`，进度 34→40%）→ `pip install --no-index --only-binary=:all: --find-links <wheel_dir> <specs>`（完全离线，进度 40→92%）；
+6. `torch_status(py)` 校验 `variant == "gpu"`；`check_deps(py)` 无缺失则 `clear_skip_flag()`；CUDA 不可用只警告不失败 → done；
+7. 状态写入 `data/bootstrap/gpu-package-status.json`（`status/percent/step/detail/error/logs`），由网关 `GET /admin/api/environment/gpu-package` 读取。
+
+**取消**：`POST /admin/api/environment/gpu-package/cancel` 写 `data/bootstrap/cancel.flag`；`bootstrap.py` 的 `CANCEL_FLAG_WATCH=True` 时通过 `_check_cancel()` 检测并删除该标记、抛 `InstallCancelled("用户已取消")`；网关后台线程读取状态文件判断 `status=="cancelled"` → `result="cancelled"` 并记 info 日志（不是 failed）。
+
+**互斥**：`_env_task_busy() = /environment/install 安装任务 或 torch 变体切换 或 GPU 包导入`；任一在跑时三者都返回 `409 ENV_TASK_BUSY`。有模型已加载（`loaded_keys()` 非空）或 `status_list()` 中 `state=="loading"` 时返回 `409 MODELS_RUNNING`。`GET /admin/api/environment/install` 增加 `gpu_package_running` 字段，前端据此区分「补装」与「GPU 包导入」进度，避免误启动补装轮询。
+
+**网关不再 `import torch`**：`GET /admin/api/environment` 改为 `importlib.metadata.version("torch")` + `_torch_cuda_cached()`（子进程探测 CUDA，300s 按 torch 版本缓存），避免网关进程持有 torch DLL 影响离线换装时卸载/重命名。
+
+**接口**：
+
+- `GET /admin/api/environment/gpu-package` → `{ok, ..._GPU_PKG, progress: {status, percent, step, detail, error, logs[-20:]}}`；
+- `POST /admin/api/environment/gpu-package` → body `{path}`；路径为空/不存在/非文件 400（`NO_SOURCE/SOURCE_NOT_FOUND/SOURCE_NOT_FILE`）；环境任务忙 409 `ENV_TASK_BUSY`；模型运行中 409 `MODELS_RUNNING`；缺 `scripts/bootstrap.py` 500 `NO_BOOTSTRAP`；成功启动后台线程执行 `sys.executable scripts/bootstrap.py --install-gpu-package <path>`（3600s 超时）；
+- `POST /admin/api/environment/gpu-package/cancel` → 写 `cancel.flag`，空闲时返回 `{ok, cancelled:false, running:false}`。
+
+### 8.3 与原项目实现的差异
+
+| 维度 | 原项目 `F:/retrochimera` | 本节点 |
+| --- | --- | --- |
+| GPU 包形态 | `gpu-pkgs.zip` = cp39 的 `pip install --target` 已安装目录树 | cp310 win_amd64 的离线 wheel（zip 或目录） |
+| GPU 生效方式 | `gpu_manager.py` 解到 `data/gpu-pkgs`，`sitecustomize.py` 把该目录插到 `sys.path` 最前覆盖 CPU torch | 直接 `pip uninstall` + `pip install --no-index --find-links` 覆盖 runtime `site-packages`，无影子目录 |
+| 模型导入 | 无（仅在线下载） | 复用 `scripts/download_model.py` 的 `MODELS/is_installed/configured_models_dir`，Web 上传（本机路径）导入 |
+| Python 版本 | cp39 | cp310（`sysconfig.get_platform()` 为 `win-amd64`） |
+| 取消机制 | — | `data/bootstrap/cancel.flag` + `CANCEL_FLAG_WATCH` |
+
+### 8.4 安全与限制
+
+- 两个入口都在 `/admin/api` 下，受 `admin_guard` 鉴权保护；
+- `/pick-file` 与 `/pick-folder` 仅允许 loopback 来源（`LOCAL_ONLY`），非本机请求拒绝；
+- 模型 zip 校验路径穿越（绝对路径、`..`）后才解压，解压只写 `<dirname>.importing`，不信任压缩包内路径；
+- 仅接受**本机磁盘路径**（不经浏览器上传大文件），大包（4GB 级）由本机盘直接读取，避免 HTTP 上传超时；
+- 模型导入不校验官方 MD5（自建镜像/重打包友好），GPU 包校验 wheel 标签与版本，防止装错架构/版本；
+- 导入 GPU 包期间**不要加载/运行模型**（接口已对 `MODELS_RUNNING` 拦截），完成后刷新「运行环境」页确认 `torch 2.2.2+cu121` 与 CUDA 可用。
+
+### 8.5 验证记录
+
+| 验证项 | 结果 |
+| --- | --- |
+| `py_compile`：`model_import.py`、`folder_picker.py`、`catalog.py`、`admin.py`、`bootstrap.py` | 通过 |
+| `node --input-type=module --check`：`models.js`、`settings.js`、`ui.js`、`state.js` | 通过 |
+| 接口冒烟（`TestClient(create_app())`，隔离模型目录，44 项检查） | 全部通过：401 / 状态结构 / 4 模型元数据 / `NO_SOURCE/SOURCE_NOT_FOUND/SOURCE_IS_DIR/NOT_ZIP/BAD_ZIP/BAD_ZIP_PATH` / 自动识别 `uspto50k` 导入完成且无残留 / 409 `ALREADY_INSTALLED` / 422 `UNKNOWN_MODEL` / 手动 `key=pistachio` / 400 未知 key / `WRONG_CONTENT`×2 / 正向自动识别并剥顶层目录 / `force` 覆盖清理旧文件与 `.old-import` / `/admin/api/models` 立即 `installed` + `size_bytes` / 取消命中 `cancelled` 且清理临时目录 / `pick-file` 返回 `ok` / gpu-package 状态 / 空闲 cancel / `NO_SOURCE` / `SOURCE_NOT_FOUND` / 空目录异步 `failed` 且 error 可读 |
+| GPU 包校验单元测试（28 项） | 全部通过：`_wheel_parse` 5 个 wheel + 非法名 `None`；`_wheel_tag_check` 接受 5 个 cp310/win-amd64、拒绝 cp39/cp311/linux/cp38-win32；5 wheel 计划 `cuda=cu121` + specs + uninstall；仅 torch+vision 且已装 GPU PyG → 2 specs；缺 PyG + CPU PyG 报错；PyG 后缀错报错；`+cpu` 报错；cp39 报错含提示；zip 带顶层目录收集 5 wheel；`gpu-pkgs.zip` 报错含提示；恶意路径 zip 报错 |
+| `pip install --no-index --only-binary=:all: --find-links C:/nonexistent-dir --dry-run "torch==2.2.2+cu121" "torchvision==0.17.2+cu121"` | 成功：全部依赖已满足，不访问网络 |
+| 冒烟测试残留清理 | 已删除 `data/bootstrap/bootstrap-py.error`、`data/bootstrap/gpu-package-status.json`（`data/` 不入库） |
+
+### 8.6 变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `app/services/model_import.py` | 新建：模型导入服务（校验、自动识别、流式解压、原子替换/回滚、取消、状态） |
+| `app/services/catalog.py` | 新增 `invalidate_caches(key)`；`is_installed` 30s 缓存、`dir_size_bytes` 缓存 |
+| `app/services/folder_picker.py` | 新增 `pick_file()`（OpenFileDialog，`RS_PICK_FILTER`）；`_run_pick` 返回 `{ok,path,reason,cancelled}` |
+| `app/api/routes/admin.py` | 新增 `/pick-file`、`/models/import`、`/models/import/status`、`/models/import/cancel`、`/environment/gpu-package`、`/environment/gpu-package/cancel`；`_GPU_PKG`/`_env_task_busy`/`_torch_cuda_cached`；`/environment` 不再 `import torch`；`/environment/install` 增加 `gpu_package_running`；`/pick-folder` loopback 名单加 `testclient` |
+| `scripts/bootstrap.py` | 新增 `--install-gpu-package`：`_wheel_parse`、`_wheel_tag_check`、`_prepare_gpu_wheels`、`_installed_dist_versions`、`_plan_gpu_install`、`install_gpu_package`、`CANCEL_FLAG_WATCH`/`_check_cancel`；`cleanup_residuals` 清理 `gpu-pkg-*` |
+| `app/admin_ui/pages/models.js` | 模型管理页导入模型 UI：面板、选文件、提交、1s 轮询、进度/日志/取消、完成刷新、`teardown()`、`load()` 恢复任务 |
+| `app/admin_ui/pages/settings.js` | 运行环境页「导入 GPU 安装包（离线）」：折叠面板、选 zip/目录、确认、2s 轮询、进度/日志/取消、完成刷新、与其它环境任务互斥 |
+| `app/admin_ui/core/ui.js` | 未安装提示增加「点本页上方『导入模型』直接导入模型 zip」 |
+| `app/admin_ui/core/state.js` | `navigate()` 增加页面 `teardown()` 钩子 |
+| `README.md` | 更新 5.2 管理后台导入、5.5 提示文案、第 8 节离线 GPU 包、第 10 节菜单、FAQ、English 简补 |

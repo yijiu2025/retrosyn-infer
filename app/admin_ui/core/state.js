@@ -102,7 +102,11 @@ export function applyPendingPaint() {
 }
 export function navigate(page) {
   if (!pages[page]) return;
+  const prevPage = state.page;
   const changed = page !== state.page;
+  if (changed && pages[prevPage] && typeof pages[prevPage].teardown === 'function') {
+    try { pages[prevPage].teardown(); } catch (e) { console.warn('页面清理失败', prevPage, e); }
+  }
   state.page = page;
   state.nav.page = page;
   localStorage.setItem('rs_admin_page', page);

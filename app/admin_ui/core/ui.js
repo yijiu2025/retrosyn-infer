@@ -99,10 +99,11 @@ export function modelCardHtml(m, opts = {}) {
   let extra = '';
   let hint = '';
   if (!m.installed) {
-    hint = '<div class="model-phase">未找到权重目录：把模型包解压到 <b class="mono">' + esc(m.dirname) +
+    hint = '<div class="model-phase">未找到权重目录：点本页上方「导入模型」直接导入模型 zip（无需命令行），' +
+      '或把模型包解压到 <b class="mono">' + esc(m.dirname) +
       '</b>（放在「运行环境 · 模型权重目录」下），或在应用目录执行 ' +
       '<span class="mono">python scripts/download_model.py --model ' + esc(m.key) + '</span>；' +
-      '放好后刷新本页即可加载。</div>';
+      '导入或放好后刷新本页即可加载。</div>';
   }
   if (m.state === 'ready') {
     extra = '<div class="model-meta"><span>启动耗时 <b>' + fmtDuration(m.load_seconds) + '</b></span>' +
