@@ -176,6 +176,15 @@ BASE_REQUIREMENTS = [
     if not spec.startswith(("torch==", "torchvision=="))
 ]
 
+# 管理后台（网关进程）最小运行依赖：只够启动 FastAPI + 化学工具，不含 PyTorch / 模型链。
+# 「跳过完整安装」时只装这一组，PyTorch 与模型依赖可稍后在 Web「设置 → 本机运行环境」补装
+# （POST /admin/api/environment/install → bootstrap.py --repair）。
+_GATEWAY_MODULES = ("fastapi", "uvicorn", "pydantic", "multipart", "httpx", "psutil", "numpy", "rdkit")
+GATEWAY_PACKAGES: List[Tuple[str, str]] = [
+    (spec, mod) for spec, mod in REQUIRED_PACKAGES if mod in _GATEWAY_MODULES
+]
+GATEWAY_REQUIREMENTS = [spec for spec, _ in GATEWAY_PACKAGES]
+
 STATE: Dict[str, Any] = {
     "status": "checking",
     "percent": 0.0,
@@ -198,9 +207,17 @@ STATE: Dict[str, Any] = {
     "rehearse": False,
     "done": False,
     "admin_ready": False,
+    "skipped": False,
+    "can_skip": True,
+    "skip_reason": "",
+    "download": None,
 }
 _LOCK = threading.Lock()
 _INSTALL_STARTED = False
+_SKIP_STARTED = False
+_INSTALL_THREAD: Optional[threading.Thread] = None
+# --repair（管理后台「补装/修复运行环境」）时把 STATE 持续写入该文件，供网关轮询进度；普通模式为 None
+STATUS_FILE: Optional[Path] = None
 CANCEL = threading.Event()
 ACTIVE_PROCS: List[subprocess.Popen] = []
 RUNTIME_CREATED_BY_INSTALL = False
@@ -291,6 +308,32 @@ def clear_confirmed() -> None:
         pass
 
 
+def skip_file() -> Path:
+    """「跳过完整安装」标记文件路径（随 BOOT_DIR 变化，REHEARSE 时也指向演练目录）。"""
+    return BOOT_DIR / "skip.flag"
+
+
+def set_skip_flag(reason: str = "") -> None:
+    """记录用户选择「先跳过完整安装、进入管理后台稍后补装」。
+
+    该文件会被 start.bat / start.sh 读取：存在时不再把基础依赖检查失败当作
+    阻塞条件，直接尝试拉起管理后台（缺 torch/模型时网关仍可启动并展示设置页）。
+    """
+    try:
+        BOOT_DIR.mkdir(parents=True, exist_ok=True)
+        skip_file().write_text(json.dumps({"at": time.time(), "reason": reason}, ensure_ascii=False),
+                               encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_skip_flag() -> None:
+    try:
+        skip_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def save_models_dir(models_dir: str) -> None:
     """把安装阶段选择的模型权重目录写入 Web 启动配置（DB 优先，之后仍可在 Web 设置更改）。"""
     if REHEARSE:
@@ -328,6 +371,8 @@ def cleanup_residuals(remove_incomplete_runtime: bool = True) -> List[str]:
     """
     removed: List[str] = []
     if BOOT_DIR.is_dir():
+        # 注意：skip.flag 不在此列——每次启动 --check 都会调用本函数，删了会让「跳过安装」
+        # 状态丢失（管理后台仍在跑但 start.bat 又弹回安装页）。它只在完整安装成功时清除。
         for pattern in ("*.part", "*.part.*", "*.tar.gz", "start.flag", "cancel.flag",
                         "cleanup.flag", "report-*.json"):
             for p in sorted(BOOT_DIR.glob(pattern)):
@@ -446,6 +491,26 @@ def build_plan(py: Optional[Path], deps: Dict[str, Any], gpu: Dict[str, Any],
 
 
 # --------------------------------------------------------------------------- 基础工具
+def _status_payload() -> Dict[str, Any]:
+    """供 /api/status 与 --repair 状态文件使用的状态快照（持锁拷贝）。"""
+    with _LOCK:
+        data = dict(STATE)
+        data["logs"] = list(STATE["logs"])
+    return data
+
+
+def _write_status_file() -> None:
+    """--repair 模式把状态写入 data/bootstrap/status.json，供管理后台轮询进度。"""
+    if STATUS_FILE is None:
+        return
+    try:
+        tmp = STATUS_FILE.with_name(STATUS_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(_status_payload(), ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
+
+
 def log(msg: str) -> None:
     line = time.strftime("%H:%M:%S") + "  " + msg
     with _LOCK:
@@ -462,11 +527,13 @@ def log(msg: str) -> None:
         print(line, flush=True)
     except Exception:  # noqa: BLE001
         pass
+    _write_status_file()
 
 
 def set_state(**kwargs: Any) -> None:
     with _LOCK:
         STATE.update(kwargs)
+    _write_status_file()
 
 
 def _kv_setting(con: Any, name: str) -> str:
@@ -618,6 +685,37 @@ def check_deps(py: Path) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "missing": [m for _, m in REQUIRED_PACKAGES], "cuda": False,
                 "torch": False, "torch_version": "", "python": "", "error": str(exc)[:200]}
+
+
+def check_gateway(py: Optional[Path] = None) -> Dict[str, Any]:
+    """检查「管理后台（网关）能否启动」所需的最小依赖：不含 PyTorch 与模型链。
+
+    只要 FastAPI/uvicorn/rdkit 等核心包可 import，网关就能启动并展示设置页；
+    此时即使用户跳过了完整安装，也可以先进入管理后台，稍后在「设置 → 本机运行环境」补装。
+    """
+    py = py or runtime_python()
+    mods = [m for _, m in GATEWAY_PACKAGES]
+    if py is None:
+        return {"ok": False, "missing": mods, "python": "", "torch": False}
+    code = (
+        "import importlib.util, json, sys\n"
+        "missing = []\n"
+        "for m in " + json.dumps(mods) + ":\n"
+        "    try:\n"
+        "        if importlib.util.find_spec(m) is None: missing.append(m)\n"
+        "    except Exception: missing.append(m)\n"
+        "print(json.dumps({'missing': missing, 'python': sys.version.split()[0]}))\n"
+    )
+    try:
+        r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            return {"ok": False, "missing": mods, "python": "", "error": r.stderr[-300:]}
+        data = json.loads(r.stdout.strip().splitlines()[-1])
+        data["ok"] = not data["missing"]
+        return data
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "missing": mods, "python": "", "error": str(exc)[:200]}
 
 
 # --------------------------------------------------------------------------- 镜像测速（自动选最快）
@@ -1332,14 +1430,33 @@ def pip_install(py: Path, args: List[str], step_start: float, step_end: float, l
     _pip_install_stream(py, args, step_start, step_end, label)
 
 
+def _pip_supports_progress_bar(py: Path) -> bool:
+    """判断目标 Python 的 pip 是否支持 `--progress-bar raw`（旧版 pip 只接受 on/off）。"""
+    try:
+        r = subprocess.run([str(py), "-m", "pip", "install", "--help"], capture_output=True, text=True,
+                           timeout=30, encoding="utf-8", errors="replace")
+        text = (r.stdout or "") + (r.stderr or "")
+        # 兼容两种 help 输出：新版列 "on|off|raw"，旧版只列 "on|off"
+        return "--progress-bar" in text and "raw" in text
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: float, label: str) -> None:
     """（回退路径）直接跑 pip install，解析 raw 进度条。
 
     pip 在非 TTY 管道下默认不输出进度条；这里用 ``--progress-bar raw`` 让 pip 周期性输出
     ``Progress <downloaded> of <total>``，再按当前文件估算整体进度。
+    若目标 Python 的 pip 不支持该参数（如旧版 pip / 特殊 venv 触发 argparse 退出码 2），
+    自动退回不带进度条的调用，保证仍能安装成功。
     """
     cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--progress-bar", "raw",
            "--disable-pip-version-check"] + args
+    use_raw_bar = True
+    if not _pip_supports_progress_bar(py):
+        use_raw_bar = False
+        cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check"] + args
+        log(label + "：当前 pip 不支持 --progress-bar，已切换为无进度条安装")
     log(label + "：" + " ".join(args[:6]) + (" ..." if len(args) > 6 else ""))
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -1451,7 +1568,20 @@ def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: 
                     last_step_log = now
                     log("  " + label + "进度：" + _fmt_size(cur_done) + " / " + _fmt_size(cur_total) +
                         f"（{cur_done / cur_total * 100:.1f}%）")
-        rc = proc.wait(timeout=10)
+        rc = proc.poll()
+        if rc is None:
+            # 子进程退出后若仍有孙进程/句柄未关闭，wait(timeout=10) 可能超时；
+            # 而更早时若流提前结束，也应拿到真实退出码而不是当成成功。
+            try:
+                rc = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                rc = proc.poll()
+                if rc is None:
+                    raise RuntimeError(label + "失败：pip 进程在输出结束后仍未退出（可能被安全软件拦截或网络卡死）")
         _check_cancel()
         if rc != 0:
             detail = " | ".join(tail[-4:])
@@ -1470,15 +1600,215 @@ def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: 
 
 
 # --------------------------------------------------------------------------- 依赖多线程下载
+# torch==2.2.2+cu121 / torchvision==0.17.2+cu121 这类「带本地版本号」的轮子只存在于
+# PyTorch 官方 / SJTU 等专用索引，而这些索引都没有 PEP 658 元数据（.metadata 404），
+# pip --dry-run 为了解析依赖会先把整个 2.4GB 轮子下载下来（已实测），这就是安装页
+# 长时间停在「解析依赖清单」且前端无任何反馈的根因。这里直接按 PEP 503 索引页解析
+# 目标轮子 URL（轮子文件名带 python tag + abi tag + 平台 tag，文件内嵌 METADATA 的
+# Requires-Dist 是固定可枚举的），再用普通 pip dry-run 解析其余普通 PyPI 包。
+# torch 2.2.2 的固定运行时依赖（来自轮子 METADATA 的 Requires-Dist，平台条件已展开）
+_TORCH_COMMON_DEPS = ["filelock", "typing-extensions>=4.8.0", "sympy", "networkx", "jinja2", "fsspec"]
+_NVIDIA_DEPS = [
+    "nvidia-cuda-nvrtc-cu12==12.1.105",
+    "nvidia-cuda-runtime-cu12==12.1.105",
+    "nvidia-cuda-cupti-cu12==12.1.105",
+    "nvidia-cudnn-cu12==8.9.2.26",
+    "nvidia-cublas-cu12==12.1.3.1",
+    "nvidia-cufft-cu12==11.0.2.54",
+    "nvidia-curand-cu12==10.3.2.106",
+    "nvidia-cusolver-cu12==11.4.5.107",
+    "nvidia-cusparse-cu12==12.1.0.106",
+    "nvidia-nccl-cu12==2.19.3",
+    "nvidia-nvtx-cu12==12.1.105",
+]
+_TORCHVISION_DEPS = ["numpy", "pillow!=8.3.*,>=5.3.0"]
+
+
+def _py_tag_candidates() -> List[str]:
+    """当前便携 Python 的 tag 优先级（cp310-cp310 / cp310-abi3 / cp310-none）与平台 tag。"""
+    import sysconfig
+
+    ver = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+    # 便携 Python 是官方 CPython，sysconfig 平台即 wheel 平台 tag（win_amd64 / linux_x86_64）
+    return [f"{ver}-{ver}-{plat}", f"{ver}-abi3-{plat}", f"{ver}-none-{plat}"]
+
+
+def _find_torch_wheel_url(index_url: str, pkg: str, version: str,
+                          timeout: float = 20.0) -> Optional[Tuple[str, str]]:
+    """在 PEP 503 索引子页里找到当前 Python 可用的目标轮子，返回 (完整 URL, sha256)。
+
+    索引页锚点形如 ``href="/pytorch-wheels/cu121/torch-2.2.2%2Bcu121-cp310-cp310-win_amd64.whl#sha256=..."``；
+    同一个 tab 的 href 里的 #sha256 正好可作下载后的完整性校验。
+    """
+    simple = index_url.rstrip("/") + "/" + pkg + "/"
+    try:
+        html, _ = _http_get(simple, timeout, limit=INDEX_PAGE_PROBE_BYTES, deadline=10.0)
+    except Exception:  # noqa: BLE001
+        return None
+    text = html.decode("utf-8", "replace")
+    tags = _py_tag_candidates()
+    prefix = pkg.lower() + "-" + version.lower() + "-"
+    for m in re.finditer(r'href="([^"]+)"', text):
+        raw_href = m.group(1)
+        href, _, frag = raw_href.partition("#")
+        fname = urllib.parse.unquote(href.split("?")[0].rstrip("/").split("/")[-1])
+        low = fname.lower()
+        if not low.endswith(".whl"):
+            continue
+        # 文件名：torch-2.2.2+cu121-cp310-cp310-win_amd64.whl（本地版本号可能被编码成 %2B）
+        # 注意 version 已含本地版本号（2.2.2+cu121），这里用 "-" 收尾避免 torch-2.2.20 误匹配
+        if not low.startswith(prefix):
+            continue
+        if not any(tag in fname for tag in tags):
+            continue
+        if "macosx" in fname or "manylinux" in fname:
+            continue
+        url = href
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            parsed = urllib.parse.urlparse(index_url)
+            url = parsed.scheme + "://" + parsed.netloc + url
+        elif not url.startswith("http"):
+            url = urllib.parse.urljoin(simple, url)
+        sha = ""
+        if frag.startswith("sha256="):
+            sha = frag[len("sha256="):].strip().lower()
+        return url, sha
+    return None
+
+
+def _resolve_torch_fast(py: Path, specs: List[str], index_url: str,
+                        extra_index: str = "", log_label: str = "") -> Optional[List[Dict[str, Any]]]:
+    """为带本地版本号的 torch/torchvision 安装快速构造下载清单，绕开整包下载元数据。
+
+    只在目标索引确实能找到当前 Python 的轮子时生效；否则返回 None，交由 pip dry-run 常规解析。
+    返回项与 _pkg_report 的输出格式一致（name/version/url/filename/sha256）。
+    """
+    want: List[Tuple[str, str, str]] = []
+    for spec in specs:
+        low = spec.lower()
+        if low.startswith("torch==") and "+" in spec:
+            want.append(("torch", "2.2.2", spec.split("==", 1)[1].split("+", 1)[1]))
+        elif low.startswith("torchvision==") and "+" in spec:
+            want.append(("torchvision", "0.17.2", spec.split("==", 1)[1].split("+", 1)[1]))
+    # 只有「全部 specs 都是 torch/torchvision 这样的本地版本」才走快速路径；
+    # 混入普通包（如 PyG 扩展）时交回 pip 常规解析，避免依赖枚举不完整。
+    if not want or len(want) != len(specs):
+        return None
+    if any(k not in ("cpu", "cu121") for _n, _v, k in want):
+        return None
+    if not extra_index:
+        return None
+    items: List[Dict[str, Any]] = []
+    for name, ver, k in want:
+        found = _find_torch_wheel_url(index_url, name, ver + "+" + k)
+        if not found:
+            return None
+        url, sha = found
+        fn = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+        items.append({"name": name, "version": ver + "+" + k, "url": url,
+                      "filename": fn, "sha256": sha})
+    # torch 运行时依赖（Linux CUDA 还需 nvidia-* 库）；torchvision 依赖 numpy + pillow
+    deps: List[str] = list(_TORCH_COMMON_DEPS)
+    if any(k == "cu121" for _n, _v, k in want) and sys.platform.startswith("linux"):
+        deps += _NVIDIA_DEPS
+    deps += _TORCHVISION_DEPS
+    dep_args = list(dict.fromkeys(deps))
+    dep_items = _pkg_report_simple(py, dep_args, extra_index)
+    if dep_items is None:
+        return None
+    all_items = items + dep_items
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for it in all_items:
+        key = (it["name"].lower(), it["version"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    if log_label:
+        log(log_label + "：已按索引页直接锁定 " + "、".join(it["filename"] for it in items) +
+            " 与 " + str(max(0, len(out) - len(items))) + " 个普通依赖，跳过整包下载轮子元数据")
+    return out
+
+
+def _pkg_report_simple(py: Path, specs: List[str], index_url: str) -> Optional[List[Dict[str, Any]]]:
+    """只解析普通 PyPI 包（有 PEP 658 元数据，无需整包下载）的依赖清单。"""
+    if not specs:
+        return []
+    report = BOOT_DIR / ("report-simple-" + str(os.getpid()) + ".json")
+    cmd = [str(py), "-m", "pip", "install", "--dry-run", "--quiet",
+           "--disable-pip-version-check", "--report", str(report),
+           "-i", index_url] + specs
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", bufsize=1, env=env, **_subproc_kwargs())
+    ACTIVE_PROCS.append(proc)
+    try:
+        assert proc.stdout is not None
+        for _raw in proc.stdout:
+            _check_cancel()
+        rc = proc.wait(timeout=300)
+        if rc != 0:
+            return None
+        data = json.loads(report.read_text(encoding="utf-8"))
+        out: List[Dict[str, Any]] = []
+        for item in data.get("install", []):
+            meta = item.get("metadata") or {}
+            di = item.get("download_info") or {}
+            url = str(di.get("url") or "")
+            archive = di.get("archive_info") or {}
+            hashes = archive.get("hashes") or {}
+            sha = str(hashes.get("sha256") or "").lower()
+            if not sha:
+                raw_hash = str(archive.get("hash") or "")
+                if raw_hash.startswith("sha256="):
+                    sha = raw_hash[len("sha256="):].lower()
+            name = str(meta.get("name") or "package")
+            version = str(meta.get("version") or "")
+            filename = (urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+                        if url else f"{name}-{version}")
+            out.append({"name": name, "version": version, "url": url,
+                        "filename": filename, "sha256": sha})
+        return out
+    except InstallCancelled:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if proc.poll() is None and CANCEL.is_set():
+            _kill_proc(proc)
+        try:
+            ACTIVE_PROCS.remove(proc)
+        except ValueError:
+            pass
+        try:
+            report.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0) -> List[Dict[str, Any]]:
     """用 pip --dry-run --report 只解析元数据，拿到「本次真正需要安装」的包与精确下载地址。
 
     注意：不要加 `--ignore-installed`。那会把已安装的包（例如 numpy==1.26.4）
     也当成待安装，从而在下一次安装时把版本顶掉。不加该参数时，pip 只解析缺失/待升级
     的包，`install[].download_info.url` 里只包含真正需要下载的文件。
+
+    为什么以前会「卡住且前端看不见」：镜像（清华/中科大/SJTU 等）大多没有 PEP 658
+    `.metadata` 文件，pip 为解析依赖只能把整包轮子（GPU 版 torch 约 2.4GB）下载下来读
+    METADATA。这里把 pip 的输出实时映射到安装页的 detail / 日志，并给出阶段进度。
     """
-    cmd = [str(py), "-m", "pip", "install", "--dry-run", "--quiet",
-           "--disable-pip-version-check", "--report", str(report)] + args
+    set_state(step="安装依赖", detail="正在解析依赖清单（首次需读取 PyTorch 轮子元数据，可能需要数分钟）",
+              download=None)
+    log("正在解析依赖清单（pip --dry-run）…")
+    cmd = [str(py), "-m", "pip", "install", "--dry-run",
+           "--disable-pip-version-check", "--progress-bar", "raw", "--report", str(report)] + args
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -1488,19 +1818,74 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     )
     ACTIVE_PROCS.append(proc)
     tail: List[str] = []
+    last_report = 0.0
+    last_log = 0.0
+    progress: Dict[str, float] = {"done": 0.0, "total": 0.0, "files": 0.0,
+                                  "file_bytes_done": 0.0, "file_bytes_total": 0.0}
+    t0 = time.time()
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
             _check_cancel()
             line = raw.rstrip("\r\n")
-            if line.strip():
-                tail.append(line[:300])
-                if len(tail) > 20:
-                    del tail[:-20]
+            if not line.strip():
+                continue
+            tail.append(line[:300])
+            if len(tail) > 20:
+                del tail[:-20]
+            now = time.time()
+            # 1) 新文件开始下载 / 使用缓存
+            m = re.search(r"(?:Downloading|Using cached)\s+(\S+)\s+\(([0-9.,]+\s*[KMGT]?i?B)\)", line, re.I)
+            if m:
+                raw_name, size_txt = m.group(1), m.group(2)
+                fname = urllib.parse.unquote(raw_name.split("?")[0].rstrip("/").split("/")[-1]) or raw_name
+                size = _parse_size_text(size_txt)
+                if not fname.endswith(".metadata"):
+                    progress["files"] += 1
+                    progress["total"] += size
+                progress["file_bytes_done"] = 0.0
+                progress["file_bytes_total"] = size
+                if now - last_log >= 6.0 or progress["files"] <= 3:
+                    last_log = now
+                    log("  解析依赖：" + ("下载元数据 " if fname.endswith(".metadata") else "读取 ") +
+                        fname + "（" + _fmt_size(size) + "）")
+            # 2) raw 进度 "Progress <done> of <total>"
+            pm = re.match(r"^\s*Progress\s+(\d+)\s+of\s+(\d+)", line)
+            if pm:
+                cur, tot = float(pm.group(1)), float(pm.group(2))
+                inc = max(0.0, cur - progress["file_bytes_done"])
+                progress["file_bytes_done"] = cur
+                if tot > 0 and not progress["file_bytes_total"]:
+                    progress["file_bytes_total"] = tot
+                progress["done"] += inc
+                if now - last_report >= 0.35:
+                    last_report = now
+                    pct = (min(99.0, progress["done"] / progress["total"] * 100.0)
+                           if progress["total"] > 0 else 0.0)
+                    detail = ("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
+                              (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
+                              f"（{int(progress['files'])} 个文件 · {pct:.0f}%）")
+                    set_state(detail=detail)
+                continue
+            # 3) 其他关键行：收集/已安装/安装中/错误
+            if any(k in line for k in ("Collecting ", "ERROR:", "WARNING:", "Installing collected",
+                                       "Successfully installed")):
+                if now - last_log >= 1.5 or "ERROR:" in line or "WARNING:" in line:
+                    last_log = now
+                    log("  pip: " + line.strip()[:200])
+            if now - last_report >= 0.35 and progress["done"] > 0:
+                last_report = now
+                pct = (min(99.0, progress["done"] / progress["total"] * 100.0)
+                       if progress["total"] > 0 else 0.0)
+                set_state(detail=("正在解析依赖清单：已读取 " + _fmt_size(progress["done"]) +
+                                  (" / 约 " + _fmt_size(progress["total"]) if progress["total"] > 0 else "") +
+                                  f"（{int(progress['files'])} 个文件 · {pct:.0f}%）"))
         rc = proc.wait(timeout=timeout)
         _check_cancel()
         if rc != 0:
             raise RuntimeError("解析依赖清单失败（pip 退出码 " + str(rc) + "）：" + " | ".join(tail[-3:])[:200])
+        set_state(detail="依赖清单解析完成，开始多线程下载")
+        log("依赖清单解析完成，用时 " + str(round(time.time() - t0, 1)) + " 秒")
     finally:
         if proc.poll() is None and CANCEL.is_set():
             _kill_proc(proc)
@@ -1529,18 +1914,52 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     return out
 
 
-def _pkg_download_one(item: Dict[str, Any], dest_dir: Path) -> Path:
-    """下载单个依赖包到 dest_dir（多线程分片；不支持分片时单连接）。"""
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            _check_cancel()
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
+                      on_bytes: Optional[Any] = None) -> Path:
+    """下载单个依赖包到 dest_dir（多线程分片；不支持分片时单连接）。
+
+    on_bytes(inc:int, total:int) 会在每读到一块数据时被调用（多线程下载时并发调用，
+    回调方需自行加锁），用于刷新安装页进度与限速日志。
+    """
     url = str(item.get("url") or "")
     filename = str(item.get("filename") or "")
     if not url or not filename:
         raise RuntimeError("依赖清单缺少下载地址：" + str(item.get("name")))
     target = dest_dir / filename
     if target.is_file() and target.stat().st_size > 0:
-        return target
+        if not item.get("sha256") or _sha256_file(target) == str(item.get("sha256")).lower():
+            if on_bytes:
+                try:
+                    on_bytes(target.stat().st_size, target.stat().st_size)
+                except Exception:  # noqa: BLE001
+                    pass
+            return target
+
+    def _cb(inc: int, tot: int = 0) -> None:
+        if on_bytes:
+            try:
+                on_bytes(int(inc), int(tot))
+            except Exception:  # noqa: BLE001
+                pass
+
     _check_cancel()
     total, can_range = _probe_download(url, timeout=20.0)
     part_tmp = target.with_name(target.name + ".part")
+    merged = False
     if total and can_range and total >= PKG_MIN_CHUNK * 2:
         threads = max(2, min(PKG_THREADS, total // PKG_MIN_CHUNK or 2))
         chunk = (total + threads - 1) // threads
@@ -1553,7 +1972,7 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path) -> Path:
             jobs.append((i, dest_dir / f".{filename}.part{i:02d}", start, end))
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-                futs = [pool.submit(_download_part, url, part, start, end, total, lambda *_a: None, i)
+                futs = [pool.submit(_download_part, url, part, start, end, total, _cb, i)
                         for i, part, start, end in jobs]
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
@@ -1566,15 +1985,32 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path) -> Path:
                         shutil.copyfileobj(fh, out, 1024 * 1024)
             if target.stat().st_size != total:
                 raise RuntimeError("合并后大小不一致")
-            return target
+            merged = True
+        except Exception:
+            # 分片失败（如服务器限流/单连接被中断）时回退单连接，避免整个依赖安装失败
+            try:
+                part_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         finally:
             for _i, part, _s, _e in jobs:
                 try:
                     part.unlink(missing_ok=True)
                 except OSError:
                     pass
-    _download_single(url, part_tmp, lambda *_a: None)
-    os.replace(part_tmp, target)
+    if not merged:
+        _download_single(url, part_tmp,
+                         lambda detail, speed: _cb(1, total))
+        os.replace(part_tmp, target)
+    want_sha = str(item.get("sha256") or "").lower()
+    if want_sha:
+        got_sha = _sha256_file(target).lower()
+        if got_sha != want_sha:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError("文件校验失败（sha256 不一致）：" + filename)
     return target
 
 
@@ -1588,42 +2024,132 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
     BOOT_DIR.mkdir(parents=True, exist_ok=True)
     work = wheel_dir or (BOOT_DIR / "wheels")
     work.mkdir(parents=True, exist_ok=True)
-    report = BOOT_DIR / ("report-" + str(os.getpid()) + ".json")
-    try:
-        items = _pkg_report(py, args, report)
-    finally:
+    # 从 args 里拆出 -i/--index-url、--extra-index-url 与真正的包规格（其余是 pip 选项）
+    pkgs: List[str] = []
+    idx_url = ""
+    extra_idx = ""
+    skip_next = False
+    for i, a in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("-i", "--index-url") and i + 1 < len(args):
+            idx_url = args[i + 1]
+            skip_next = True
+        elif a.startswith("--index-url="):
+            idx_url = a.split("=", 1)[1]
+        elif a == "--extra-index-url" and i + 1 < len(args):
+            extra_idx = args[i + 1]
+            skip_next = True
+        elif a.startswith("--extra-index-url="):
+            extra_idx = a.split("=", 1)[1]
+        elif a.startswith("-"):
+            # 例如 -f / --find-links 及其取值、--no-cache-dir 等
+            if a in ("-f", "--find-links") and i + 1 < len(args):
+                skip_next = True
+        else:
+            pkgs.append(a)
+    items: Optional[List[Dict[str, Any]]] = None
+    if pkgs and idx_url:
+        set_state(step=STATE.get("step") or "安装依赖",
+                  detail="正在解析 PyTorch 轮子清单（直接读取索引页，无需整包下载）")
+        items = _resolve_torch_fast(py, pkgs, idx_url, extra_idx or idx_url, label)
+    if items is None:
+        report = BOOT_DIR / ("report-" + str(os.getpid()) + ".json")
         try:
-            report.unlink(missing_ok=True)
-        except OSError:
-            pass
+            items = _pkg_report(py, args, report)
+        finally:
+            try:
+                report.unlink(missing_ok=True)
+            except OSError:
+                pass
     if not items:
         return []
     files: List[Path] = []
     done_jobs = 0
     lock = threading.Lock()
     total_files = len(items)
+    total_bytes_seen = 0.0
+    done_bytes = 0.0
+    seen_names: Dict[str, float] = {}
+    last_report = 0.0
+    last_log = time.time()
+    cur_name = [""]
     log(label + "：共 " + str(total_files) + " 个包，使用多线程下载（每包 " + str(PKG_THREADS) +
         " 线程，同时 " + str(PKG_PARALLEL_FILES) + " 个包）")
     errors: List[str] = []
 
+    def _on_file_total(name: str, total: float) -> None:
+        """登记某个包的总字节数（同一包多次回调只记一次），用于估算总进度。"""
+        nonlocal total_bytes_seen
+        if total <= 0:
+            return
+        with lock:
+            if name not in seen_names:
+                seen_names[name] = total
+                total_bytes_seen += total
+
+    def _bytes(inc: int, total: float = 0.0, name: str = "") -> None:
+        nonlocal done_bytes, last_report, last_log
+        if inc <= 0 and total <= 0:
+            return
+        now = time.time()
+        with lock:
+            if name:
+                cur_name[0] = name
+            if total > 0 and name and name not in seen_names:
+                seen_names[name] = total
+                total_bytes_seen += total
+            done_bytes += max(0, inc)
+            if now - last_report < 0.35:
+                return
+            last_report = now
+            total_est = max(total_bytes_seen, done_bytes)
+            frac = min(0.9, done_bytes / max(1.0, total_est))
+            pct = step_start + (step_end - step_start) * frac
+            detail = (f"{label}：已下载 {_fmt_size(done_bytes)}"
+                      + (f" / 共约 {_fmt_size(total_est)}" if total_est > 0 else "")
+                      + (f" · 当前 {cur_name[0]}" if cur_name[0] else "")
+                      + f" · 已完成 {done_jobs}/{total_files} 个包")
+            set_state(percent=round(min(step_end - 0.5, pct), 1), detail=detail,
+                      download={"file": cur_name[0] or label,
+                                "done": done_bytes, "total": total_est,
+                                "pct": round(done_bytes / max(1.0, total_est) * 100, 1),
+                                "done_total": done_bytes, "total_seen": total_est,
+                                "files": total_files})
+            if now - last_log >= 8.0:
+                last_log = now
+                log(f"  {label}进度：已下载 {_fmt_size(done_bytes)}"
+                    + (f" / 共约 {_fmt_size(total_est)}" if total_est > 0 else "")
+                    + f" · 已完成 {done_jobs}/{total_files} 个包")
+
     def _worker(item: Dict[str, Any]) -> None:
-        nonlocal done_jobs
+        nonlocal done_jobs, total_bytes_seen
+        name = str(item.get("name") or "")
+        with lock:
+            cur_name[0] = name
+
+        def _cb(inc: int, tot: int = 0) -> None:
+            _bytes(int(inc), float(tot or 0), name)
+
         try:
-            target = _pkg_download_one(item, work)
+            target = _pkg_download_one(item, work, _cb)
             with lock:
                 files.append(target)
                 done_jobs += 1
-            if done_jobs % 5 == 0 or done_jobs == total_files:
                 frac = done_jobs / max(1, total_files)
                 pct = step_start + (step_end - step_start) * frac
-                set_state(percent=round(min(step_end - 0.5, pct), 1),
-                          detail=f"{label}：已下载 {done_jobs}/{total_files} 个包（{item['name']}）",
-                          download={"file": target.name, "done": done_jobs, "total": total_files,
-                                    "pct": round(frac * 100, 1), "files": total_files})
+                total_est = max(total_bytes_seen, done_bytes)
+                set_state(percent=round(min(step_end - 0.5, max(pct, (STATE.get("percent") or 0))), 1),
+                          detail=f"{label}：已完成 {done_jobs}/{total_files} 个包（{name}）",
+                          download={"file": target.name, "done": done_bytes, "total": total_est,
+                                    "pct": round(done_bytes / max(1.0, total_est) * 100, 1),
+                                    "done_total": done_bytes, "total_seen": total_est,
+                                    "files": total_files})
         except InstallCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            errors.append(str(item.get("name")) + "：" + str(exc)[:160])
+            errors.append(name + "：" + str(exc)[:160])
             raise
 
     try:
@@ -1650,6 +2176,20 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
     common = ["-i", index]
     set_state(mirror=mirror)
     log("选用 PyPI 镜像：" + str(mirror) + "（" + index + "）")
+    # 记录安装前的 torch 变体：若本次把 CPU 版换成 GPU 版（或反过来），
+    # 之前装好的 PyG 扩展（pt22cpu / pt22cu121）与新 torch 的 ABI 不匹配，
+    # 且 pip 会因「已满足」不重装，必须在装主依赖前先卸载，让 pip 按新变体重新取轮子。
+    before_variant = str(torch_status(py).get("variant") or "none")
+    if before_variant == "none":
+        # torch_status 在旧 torch 无法导入时为 none：用版本号兜底判断
+        try:
+            v = subprocess.run([str(py), "-m", "pip", "show", "torch"], capture_output=True, text=True,
+                               timeout=30, encoding="utf-8", errors="replace")
+            low = (v.stdout or "").lower()
+            if "version:" in low:
+                before_variant = "gpu" if ("+cu" in low) else "cpu"
+        except Exception:  # noqa: BLE001
+            pass
 
     def _install_torch(kind: str) -> None:
         label = "安装 GPU 版 PyTorch" if kind == "gpu" else "安装 CPU 版 PyTorch"
@@ -1660,7 +2200,8 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
             args = ["torch==2.2.2+cu121", "torchvision==0.17.2+cu121",
                     "--index-url", src, "--extra-index-url", index]
         else:
-            args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "--index-url", src]
+            args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu",
+                    "--index-url", src, "--extra-index-url", index]
         pip_install(py, args, 46.0, 74.0, label)
 
     # 默认 auto：支持 GPU 时首选 CUDA 版；显式 cpu 时才装 CPU 版
@@ -1683,6 +2224,18 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
     else:
         log("计划安装 CPU 版 PyTorch（未检测到可用 GPU 或已手动选 CPU；可随时在 Web 设置中换装 GPU 版）")
         _install_torch("cpu")
+    # 若本次 torch 变体与安装前不同（CPU ↔ GPU 切换），先卸载旧变体的 PyG 扩展，
+    # 否则 pip 会认为它们「已满足」而保留不匹配的二进制（pt22cpu / pt22cu121）。
+    pyg_names = ["torch-scatter", "torch-sparse", "torch-cluster"]
+    if before_variant != "none" and before_variant != installed_kind:
+        log("检测到 PyTorch 变体由 " + before_variant.upper() + " 切换为 " + installed_kind.upper() +
+            "，先卸载旧版 PyG 扩展以按新变体重装")
+        try:
+            _pip_run(py, ["uninstall", "-y"] + pyg_names, 73.0, 74.0, "卸载旧版 PyG 扩展")
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log("卸载旧版 PyG 扩展失败（继续安装）：" + str(exc)[:200])
     # PyG 扩展（torch-scatter/sparse/cluster）在 PyPI 只有源码包，隔离构建会因缺 torch 失败；
     # 用与「实际装上的 torch 变体」匹配的 PyG 预编译 wheel 索引作为 find-links，让 pip 直接取现成轮子。
     pyg_links = ["-f", PYG_WHEEL[installed_kind]]
@@ -1737,6 +2290,169 @@ def _rehearse_install() -> None:
               status="done", done=True, can_cancel=False)
 
 
+def _ensure_python_for_install() -> Path:
+    """返回可用的便携 Python；不存在则下载并解压。"""
+    py = runtime_python()
+    if py is not None:
+        log("已存在便携 Python，跳过下载：" + str(py))
+        return py
+
+    def on_dl_percent(pct: float, detail: str) -> None:
+        # 下载阶段占总进度 2%~36%
+        set_state(percent=round(2.0 + pct * 0.34, 1), step="下载便携 Python", detail=detail)
+
+    archive = download_python(on_dl_percent)
+    set_state(percent=37.0, step="解压运行环境", detail="")
+    return extract_python(archive)
+
+
+def _do_gateway_install(mirror: str = "auto") -> None:
+    """「跳过完整安装」时只装最小网关依赖，随后以 skipped 状态退出交给 start.bat 拉起管理后台。
+
+    这样用户可以先进入管理后台（设置页可查看环境并补装 PyTorch / 模型依赖），
+    不必等 2.3GB 的 GPU 版 PyTorch 下载完。全新机器没有便携 Python 时仍需先下载约 35MB Python。
+    """
+    try:
+        _check_cancel()
+        gpu = detect_gpu()
+        set_state(status="installing", mode="gateway", effective_mode="gateway", mirror=mirror,
+                  gpu=gpu, error="", done=False, confirmed=True, can_cancel=True, cancelled=False,
+                  download=None, skipped=False)
+        log("已选择「先跳过完整安装，进入管理后台后补装」：仅安装最小网关依赖（不装 PyTorch / 模型链）")
+        py = _ensure_python_for_install()
+        _check_cancel()
+        set_state(percent=45.0, step="安装网关最小依赖", detail="正在测速并选择最快镜像", runtime_python=str(py))
+        mirror_name = pick_mirror(mirror)
+        index = MIRRORS.get(mirror_name, MIRRORS["pypi"])
+        set_state(mirror=mirror_name)
+        log("选用 PyPI 镜像：" + str(mirror_name) + "（" + index + "）")
+        set_state(step="安装网关最小依赖", detail="正在安装 FastAPI / uvicorn / rdkit 等核心包")
+        pip_install(py, ["-i", index] + GATEWAY_REQUIREMENTS, 46.0, 94.0, "安装网关最小依赖")
+        _check_cancel()
+        set_state(percent=96.0, step="校验网关依赖", detail="检查管理后台启动所需模块", download=None)
+        gw = check_gateway(py)
+        if not gw.get("ok"):
+            raise RuntimeError("网关最小依赖校验未通过，缺失模块：" + ", ".join(gw.get("missing") or []))
+        set_skip_flag("user_skip")
+        clear_confirmed()
+        log("网关最小依赖已就绪（" + str(gw.get("python")) + "）；PyTorch 与模型依赖可在管理后台「设置 → 本机运行环境」补装")
+        set_state(percent=100.0, step="已跳过完整安装", status="skipped", done=True, skipped=True,
+                  admin_ready=True, can_cancel=False, download=None,
+                  detail="管理后台即将启动；PyTorch 与模型依赖可在「设置 → 本机运行环境」补装",
+                  runtime_python=str(py), missing=[m for _, m in REQUIRED_PACKAGES
+                                                    if m not in [x for _, x in GATEWAY_PACKAGES]])
+    except InstallCancelled:
+        request_cancel()
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:500] or type(exc).__name__
+        log("网关最小依赖安装失败：" + msg)
+        log(traceback.format_exc(limit=6))
+        try:
+            BOOT_DIR.mkdir(parents=True, exist_ok=True)
+            PY_ERR_FILE.write_text(msg + "\n" + traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        set_state(status="error", error=msg, step="网关依赖安装失败", detail=msg, can_cancel=False)
+
+
+def repair_install(target: str = "full", mode: str = "auto", mirror: str = "auto",
+                   models_dir: str = "", force: bool = False) -> int:
+    """由管理后台「设置 → 补装/修复运行环境」调用（bootstrap.py --repair）。
+
+    与首次安装共用鉴定/下载/安装逻辑，但不启动 HTTP 服务、不受页面关闭检测影响；
+    进度写入 data/bootstrap/repair-status.json 供管理后台轮询。返回 0 成功，1 失败。
+    """
+    global REHEARSE
+
+    try:
+        gpu = detect_gpu()
+        want_gateway = target == "gateway"
+        if mode == "auto":
+            effective = "gpu" if gpu.get("can_gpu") else "cpu"
+        elif mode == "gpu":
+            effective = "gpu" if gpu.get("can_gpu", gpu.get("available")) else "cpu"
+        else:
+            effective = "cpu"
+        set_state(status="installing", percent=1.0, step="准备补装运行环境", detail="正在检查当前环境",
+                  mode=("gateway" if want_gateway else mode), effective_mode=("gateway" if want_gateway else effective),
+                  mirror=mirror, gpu=gpu, error="", done=False, skipped=False, confirmed=True,
+                  can_cancel=True, cancelled=False, download=None, logs=[],
+                  models_dir=models_dir or STATE.get("models_dir", ""))
+        log("补装/修复运行环境：目标=" + ("网关最小依赖" if want_gateway else "完整环境（PyTorch 与模型链）") +
+            " · 方案=" + ("GATEWAY" if want_gateway else effective.upper()) + " · 镜像=" + str(mirror))
+        py = _ensure_python_for_install()
+        _check_cancel()
+        deps = check_deps(py)
+        set_state(percent=30.0, step="检查当前环境",
+                  detail=("缺失模块：" + ", ".join(deps.get("missing") or [])) if deps.get("missing") else "核心依赖已齐全",
+                  runtime_python=str(py), missing=deps.get("missing") or [])
+        if want_gateway:
+            gw = check_gateway(py)
+            if gw.get("ok") and not force:
+                clear_confirmed()
+                set_state(status="done", percent=100.0, step="网关依赖已就绪",
+                          detail="管理后台所需核心依赖已齐全", done=True, can_cancel=False, download=None)
+                log("网关最小依赖已就绪，无需补装")
+                return 0
+            set_state(percent=45.0, step="安装网关最小依赖", detail="正在测速并选择最快镜像")
+            mirror_name = pick_mirror(mirror)
+            index = MIRRORS.get(mirror_name, MIRRORS["pypi"])
+            set_state(mirror=mirror_name)
+            pip_install(py, ["-i", index] + GATEWAY_REQUIREMENTS, 46.0, 94.0, "安装网关最小依赖")
+            set_state(percent=96.0, step="校验网关依赖", detail="检查管理后台启动所需模块", download=None)
+            gw2 = check_gateway(py)
+            if not gw2.get("ok"):
+                raise RuntimeError("网关最小依赖校验未通过，缺失模块：" + ", ".join(gw2.get("missing") or []))
+            clear_confirmed()
+            set_state(status="done", percent=100.0, step="补装完成", detail="网关最小依赖已就绪",
+                      done=True, can_cancel=False, download=None, missing=[])
+            log("网关最小依赖补装完成")
+            return 0
+
+        # 完整环境：与首次安装同一路径（可能重装 torch，按 selected mode）
+        if deps.get("ok") and not force and not (effective == "gpu" and not deps.get("cuda")):
+            clear_confirmed()
+            clear_skip_flag()
+            set_state(status="done", percent=100.0, step="环境已就绪",
+                      detail="全部依赖已齐全，无需补装", done=True, can_cancel=False, download=None)
+            log("环境已就绪，无需补装（如需强制重装请加 --force）")
+            return 0
+        set_state(percent=45.0, step="安装依赖", detail="正在测速并选择最快镜像")
+        install_deps(py, effective, mirror, gpu)
+        _check_cancel()
+        set_state(percent=96.0, step="校验安装结果", detail="导入核心模块并检查 CUDA", download=None)
+        _ensure_cuda_torch(py, effective, gpu, mirror)
+        final = check_deps(py)
+        if not final.get("ok"):
+            raise RuntimeError("依赖校验未通过，缺失模块：" + ", ".join(final.get("missing") or []))
+        clear_confirmed()
+        clear_skip_flag()
+        set_state(percent=100.0, step="补装完成", detail="全部依赖已就绪", status="done",
+                  done=True, can_cancel=False, download=None, missing=[],
+                  effective_mode=("gpu" if (effective == "gpu" and final.get("cuda")) else "cpu"))
+        log("补装完成并校验通过：" + str(final.get("python")) +
+            " · torch=" + str(final.get("torch_version") or "?") +
+            " · CUDA=" + str(final.get("cuda")))
+        return 0
+    except InstallCancelled:
+        try:
+            request_cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:500] or type(exc).__name__
+        log("补装失败：" + msg)
+        log(traceback.format_exc(limit=6))
+        try:
+            BOOT_DIR.mkdir(parents=True, exist_ok=True)
+            PY_ERR_FILE.write_text(msg + "\n" + traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        set_state(status="error", error=msg, step="补装失败", detail=msg, can_cancel=False)
+        return 1
+
+
 def do_install(mode: str = "auto", mirror: str = "auto", force: bool = False,
                models_dir: str = "") -> None:
     """安装主流程。
@@ -1779,13 +2495,7 @@ def do_install(mode: str = "auto", mirror: str = "auto", force: bool = False,
             return
 
         if py is None:
-            def on_dl_percent(pct: float, detail: str) -> None:
-                # 下载阶段占总进度 2%~36%
-                set_state(percent=round(2.0 + pct * 0.34, 1), step="下载便携 Python", detail=detail)
-
-            archive = download_python(on_dl_percent)
-            set_state(percent=37.0, step="解压运行环境", detail="")
-            py = extract_python(archive)
+            py = _ensure_python_for_install()
         else:
             log("已存在便携 Python，跳过下载：" + str(py))
 
@@ -1805,9 +2515,10 @@ def do_install(mode: str = "auto", mirror: str = "auto", force: bool = False,
             " · torch=" + str(final.get("torch_version") or "?") +
             " · CUDA=" + str(final.get("cuda")))
         clear_confirmed()
+        clear_skip_flag()
         set_state(percent=100.0, step="安装完成", detail="即将打开管理界面", status="done",
                   runtime_python=str(py), missing=[], done=True, can_cancel=False, download=None,
-                  effective_mode=("gpu" if (want_cuda and final.get("cuda")) else "cpu"))
+                  skipped=False, effective_mode=("gpu" if (want_cuda and final.get("cuda")) else "cpu"))
     except InstallCancelled:
         request_cancel()
     except Exception as exc:  # noqa: BLE001
@@ -1886,7 +2597,8 @@ def switch_torch(variant: str) -> int:
         _pip_run(py, ["uninstall", "-y"] + ["torch", "torchvision"] + pyg_names,
                  8.0, 20.0, "卸载 GPU 版 PyTorch 与 PyG 扩展")
         src = pick_torch_index("cpu")
-        pip_install(py, ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "--index-url", src],
+        pip_install(py, ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu",
+                         "--index-url", src, "--extra-index-url", pick_mirror_index()],
                     20.0, 72.0, "安装 CPU 版 PyTorch")
         pip_install(py, [p for p in pyg_names] + ["-f", PYG_WHEEL["cpu"]],
                     72.0, 90.0, "安装 CPU 版 PyG 扩展")
@@ -2013,6 +2725,24 @@ class Handler(BaseHTTPRequestHandler):
             log("已清理残留文件：" + (", ".join(removed) or "无"))
             self._send(200, json.dumps({"ok": True, "removed": removed}, ensure_ascii=False).encode("utf-8"), "application/json")
             return
+        if path == "/api/skip":
+            # 「跳过完整安装」：只装最小网关依赖，先让管理后台跑起来；PyTorch/模型依赖稍后在设置页补装
+            if _INSTALL_STARTED and STATE.get("status") in ("installing", "verifying", "done", "skipped"):
+                self._send(409, b'{"ok":false,"error":"installation already in progress"}', "application/json")
+                return
+            if STATE.get("status") in ("done", "skipped"):
+                self._send(409, b'{"ok":false,"error":"installation already finished"}', "application/json")
+                return
+            mirror = str(body.get("mirror") or "auto")
+            CANCEL.clear()
+            _INSTALL_STARTED = True
+            set_state(status="installing", percent=1.0, step="跳过完整安装", detail="准备下载便携 Python（约 35MB）与最小网关依赖（约 60MB）",
+                      error="", confirmed=True, cancelled=False, can_cancel=True, can_skip=False,
+                      skipped=False, mode="gateway", mirror=mirror, download=None)
+            log("用户已点击「跳过完整安装」：仅安装最小网关依赖，PyTorch 与模型依赖稍后在管理后台补装")
+            threading.Thread(target=_do_gateway_install, args=(mirror,), daemon=True).start()
+            self._send(200, b'{"ok": true}', "application/json")
+            return
         if path != "/api/start":
             self._send(404, b"not found")
             return
@@ -2032,7 +2762,7 @@ class Handler(BaseHTTPRequestHandler):
         _INSTALL_STARTED = True
         set_confirmed(mode, mirror, models_dir)
         set_state(status="installing", percent=1.0, step="正在启动安装", detail="",
-                  error="", confirmed=True, cancelled=False, can_cancel=True,
+                  error="", confirmed=True, cancelled=False, can_cancel=True, can_skip=False,
                   mode=mode, mirror=mirror)
         log("用户已点击「确定安装」，开始安装（模式=" + mode + "，镜像=" + mirror +
             ("，模型目录=" + models_dir if models_dir else "") + "）")
@@ -2102,6 +2832,10 @@ def serve(open_browser: bool = True) -> None:
             st = STATE.get("status")
             if st not in ("installing", "verifying", "extracting"):
                 continue
+            # 「跳过完整安装」是后台快速通道（且往往发生在 bootstrap.ps1 交接后尚未来得及
+            # 打开页面的窗口期），不因页面心跳缺失而中止，避免误杀；用户可点「终止」取消。
+            if STATE.get("mode") == "gateway":
+                continue
             alive = Handler.page_alive
             if alive > 0 and time.time() - alive > PAGE_ALIVE_TIMEOUT:
                 log("检测到安装页面已关闭（%.0f 秒无心跳），自动终止安装并清理残留" % PAGE_ALIVE_TIMEOUT)
@@ -2119,7 +2853,7 @@ def serve(open_browser: bool = True) -> None:
         """
         while True:
             time.sleep(0.5)
-            if STATE.get("status") == "done" and not REHEARSE:
+            if STATE.get("status") in ("done", "skipped") and not REHEARSE:
                 time.sleep(1.6)
                 log("安装器退出，正在启动管理界面…")
                 # 强制结束整个进程：ThreadingHTTPServer 的 handler 线程可能仍在阻塞 poll，
@@ -2145,11 +2879,16 @@ def _write_error_file(text: str) -> None:
 
 
 def main() -> int:
-    global BOOT_DIR, LOG_FILE, CONFIRM_FILE, REHEARSE, REHEARSE_PORT, _INSTALL_STARTED
+    global BOOT_DIR, LOG_FILE, CONFIRM_FILE, REHEARSE, REHEARSE_PORT, _INSTALL_STARTED, STATUS_FILE
     ap = argparse.ArgumentParser(description="RetroSyn 在线环境安装器")
     ap.add_argument("--check", action="store_true", help="仅检查环境，不启动 Web 服务")
     ap.add_argument("--force", action="store_true", help="强制重新校验/补装依赖（跳过确认）")
     ap.add_argument("--confirmed", action="store_true", help="已在前一步确认，直接进入安装")
+    ap.add_argument("--skip", action="store_true", help="跳过完整安装：仅安装最小网关依赖以便先进入管理后台，稍后在设置页补装")
+    ap.add_argument("--repair", action="store_true", help="由管理后台调用：后台补装/修复运行环境（不启动安装页）")
+    ap.add_argument("--repair-target", choices=["full", "gateway"], default="full", help="--repair 的目标：full=完整环境，gateway=仅网关最小依赖")
+    ap.add_argument("--mode", choices=["auto", "gpu", "cpu"], default="auto", help="--repair 的 PyTorch 方案（默认 auto：有可用 GPU 首选 GPU 版）")
+    ap.add_argument("--mirror", default="auto", help="--repair 使用的 PyPI 镜像（默认 auto：测速选最快）")
     ap.add_argument("--no-open", action="store_true", help="不要自动打开浏览器（由 bootstrap.ps1 交接时使用）")
     ap.add_argument("--rehearse", action="store_true", help="手动演练模式：模拟安装/终止/清理，不修改真实环境")
     ap.add_argument("--port", type=int, default=18081, help="演练模式使用的端口（默认 18081）")
@@ -2173,6 +2912,14 @@ def main() -> int:
                      " cwd=" + os.getcwd() + " py=" + sys.executable + "\n")
     except OSError:
         pass
+    if args.repair:
+        # 管理后台后台补装：进度持续写入独立状态文件供轮询，不启动 HTTP 安装页
+        STATUS_FILE = BOOT_DIR / "repair-status.json"
+        try:
+            STATUS_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return repair_install(target=args.repair_target, mode=args.mode, mirror=args.mirror, force=args.force)
     # 启动时清理上次中断留下的临时下载/解压文件，保证零残留（但保留 confirmed）
     stale = cleanup_residuals(remove_incomplete_runtime=False)
     if stale:
@@ -2212,7 +2959,18 @@ def main() -> int:
         print(json.dumps({"python": py and str(py), "deps": deps, "gpu": gpu, "ready": ready}, ensure_ascii=False, indent=2))
         return 0 if ready else 1
 
-    if ready:
+    if args.skip:
+        # Windows 无 Python 阶段（bootstrap.ps1）已解压便携 Python 并选择跳过完整安装
+        _INSTALL_STARTED = True
+        CANCEL.clear()
+        mirror = str(args.mirror or "auto")
+        set_state(status="installing", percent=1.0, step="跳过完整安装",
+                  detail="准备下载便携 Python（约 35MB）与最小网关依赖（约 60MB）",
+                  error="", confirmed=True, cancelled=False, can_cancel=True, can_skip=False,
+                  skipped=False, mode="gateway", mirror=mirror, download=None)
+        log("已在前一步选择「跳过完整安装」：仅安装最小网关依赖")
+        threading.Thread(target=_do_gateway_install, args=(mirror,), daemon=True).start()
+    elif ready:
         set_state(status="done", percent=100.0, step="环境已就绪", detail="正在启动管理界面…",
                   confirmed=True, done=True, can_cancel=False)
     else:
@@ -2236,7 +2994,7 @@ def main() -> int:
     serve(open_browser=not args.no_open)
     # 仅当环境真正就绪（启动时 ready，或本次安装成功 done）才返回 42 交给启动器拉起管理界面；
     # 用户终止/安装失败时返回非 0，避免 start.bat 无限重进安装页。
-    env_ready = bool(ready) or (STATE.get("status") == "done" and not REHEARSE)
+    env_ready = bool(ready) or (STATE.get("status") in ("done", "skipped") and not REHEARSE)
     if REHEARSE:
         return 0
     return 42 if env_ready else 1

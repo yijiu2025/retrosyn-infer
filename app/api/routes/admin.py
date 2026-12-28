@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -1002,6 +1003,22 @@ def environment() -> dict:
             }
     except Exception:  # noqa: BLE001
         pass
+    # 运行环境完整性（缺失模块 / 是否只装了网关最小依赖），供设置页提示「补装运行环境」
+    missing: List[str] = []
+    gateway_ok = False
+    try:
+        import importlib.util
+
+        gw_mods = ("fastapi", "uvicorn", "pydantic", "multipart", "httpx", "psutil", "numpy", "rdkit")
+        req_mods = ("fastapi", "uvicorn", "pydantic", "multipart", "httpx", "psutil", "numpy", "rdkit",
+                    "rdchiral", "syntheseus", "torch", "torch_scatter", "torch_sparse", "torch_cluster",
+                    "lightning", "torch_geometric")
+        missing = [m for m in req_mods if importlib.util.find_spec(m) is None]
+        gateway_ok = all(importlib.util.find_spec(m) is not None for m in gw_mods)
+    except Exception:  # noqa: BLE001
+        pass
+    skip_flag = (data / "bootstrap" / "skip.flag").is_file()
+    running_install = bool(_ENV_INSTALL.get("running")) or bool(_TORCH_SWITCH.get("running"))
     return {
         "ok": True,
         "version": config.VERSION,
@@ -1013,6 +1030,10 @@ def environment() -> dict:
         "gpu": gpu,
         "torch": torch_info,
         "can_install_gpu": _can_install_gpu(gpu),
+        "gateway_ok": gateway_ok,
+        "missing": missing,
+        "skipped_install": skip_flag,
+        "install_running": running_install,
         "paths": {
             "root": str(root),
             "root_native": str(config.root_native()),
@@ -1029,6 +1050,25 @@ def environment() -> dict:
 
 
 _TORCH_SWITCH: Dict[str, Any] = {"running": False, "target": "", "error": "", "started_at": 0.0, "done_at": 0.0, "result": ""}
+# 管理后台触发的「补装/修复运行环境」任务状态（实际由 bootstrap.py --repair 在后台执行）
+_ENV_INSTALL: Dict[str, Any] = {"running": False, "target": "", "error": "", "started_at": 0.0,
+                                "done_at": 0.0, "result": "", "step": "", "detail": "", "percent": 0.0,
+                                "logs": []}
+
+
+def _repair_status_file():
+    return config.data_dir() / "bootstrap" / "repair-status.json"
+
+
+def _read_repair_status() -> Dict[str, Any]:
+    """读取 bootstrap.py --repair 写入的进度状态文件（不存在/损坏时返回空 dict）。"""
+    path = _repair_status_file()
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8", errors="replace")) or {}
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def _nvidia_cuda_version() -> str:
@@ -1118,3 +1158,84 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
 
     threading.Thread(target=_run, daemon=True).start()
     return {"ok": True, "started": True, "variant": variant}
+
+
+@router.get("/environment/install")
+def get_env_install_state() -> dict:
+    """查询「补装/修复运行环境」任务进度（bootstrap.py --repair 写入 repair-status.json）。"""
+    prog = _read_repair_status()
+    return {
+        "ok": True,
+        **_ENV_INSTALL,
+        "progress": {
+            "status": prog.get("status", ""),
+            "percent": prog.get("percent", 0),
+            "step": prog.get("step", ""),
+            "detail": prog.get("detail", ""),
+            "error": prog.get("error", ""),
+            "logs": (prog.get("logs") or [])[-20:],
+            "download": prog.get("download"),
+        },
+    }
+
+
+@router.post("/environment/install")
+def start_env_install(body: Optional[Dict[str, Any]] = None) -> dict:
+    """管理后台一键补装/修复运行环境（跳过完整安装后补装 PyTorch 与模型依赖）。
+
+    body: {target: 'full'|'gateway', mode: 'auto'|'gpu'|'cpu', mirror: 'auto'|..., force: bool}
+    后台线程调用 `scripts/bootstrap.py --repair ...`，进度写入 data/bootstrap/repair-status.json。
+    """
+    body = body or {}
+    target = str(body.get("target") or "full").strip().lower()
+    if target not in ("full", "gateway"):
+        raise AppError("target 只能是 full 或 gateway", 400, "INVALID_TARGET")
+    mode = str(body.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "gpu", "cpu"):
+        raise AppError("mode 只能是 auto / gpu / cpu", 400, "INVALID_MODE")
+    mirror = str(body.get("mirror") or "auto").strip().lower() or "auto"
+    force = bool(body.get("force"))
+    if _ENV_INSTALL.get("running") or _TORCH_SWITCH.get("running"):
+        raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
+    script = config.ROOT / "scripts" / "bootstrap.py"
+    if not script.is_file():
+        raise AppError("缺少 scripts/bootstrap.py，无法补装运行环境", 500, "NO_BOOTSTRAP")
+    if target == "full" and mode in ("auto", "gpu"):
+        gpu = hardware.device_info(force_gpu=True).get("gpu") or {}
+        can_gpu = _can_install_gpu(gpu)
+        if mode == "gpu" and not can_gpu:
+            # 明确要求 GPU 但本机不可用：不直接报错，交回 bootstrap 按 CPU 回退（与安装页一致）
+            pass
+
+    _ENV_INSTALL.update(running=True, target=target, error="", result="", started_at=time.time(),
+                        done_at=0.0, step="正在启动补装任务", detail="", percent=0.0, logs=[])
+    # 清掉上次的进度文件，避免前端先读到旧状态
+    try:
+        _repair_status_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def _run() -> None:
+        try:
+            import subprocess
+
+            cmd = [sys.executable, str(script), "--repair", "--repair-target", target,
+                   "--mode", mode, "--mirror", mirror, "--no-open"]
+            if force:
+                cmd.append("--force")
+            proc = subprocess.run(cmd, cwd=str(config.ROOT), capture_output=True, text=True,
+                                  timeout=3600, encoding="utf-8", errors="replace")
+            ok = proc.returncode == 0
+            _ENV_INSTALL.update(running=False, done_at=time.time(),
+                                result="ok" if ok else "failed",
+                                error="" if ok else ((proc.stderr or proc.stdout or "")[-300:] or "补装失败"))
+            if not ok:
+                prog = _read_repair_status()
+                if prog.get("error"):
+                    _ENV_INSTALL["error"] = str(prog.get("error"))[:300]
+        except Exception as exc:  # noqa: BLE001
+            _ENV_INSTALL.update(running=False, done_at=time.time(), result="failed",
+                                error=str(exc)[:300])
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "started": True, "target": target, "mode": mode, "mirror": mirror}

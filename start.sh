@@ -210,9 +210,19 @@ if [ -z "$PY" ]; then
 fi
 
 # 便携 Python 存在但依赖不全：打开 Web 安装确认页，点击「确定安装」后补装
+# 例外：用户此前选择过「跳过完整安装」（data/bootstrap/skip.flag）时，只要管理后台最小依赖齐全
+# （fastapi/uvicorn/rdkit），就直接进入管理后台，不再拦回安装页；PyTorch / 模型依赖可在设置页补装。
+skip_flag_present() { [ -f data/bootstrap/skip.flag ]; }
+gateway_ready() {
+  "$PY" -c "import importlib.util as u,sys; sys.exit(0 if all(u.find_spec(m) for m in ('fastapi','uvicorn','rdkit')) else 1)" >/dev/null 2>&1
+}
 if ! "$PY" scripts/bootstrap.py --check >/dev/null 2>&1; then
-  echo "[RetroSyn] 环境依赖不完整，正在启动安装确认页：$PORT"
-  run_bootstrap "$@"
+  if skip_flag_present && gateway_ready; then
+    echo "[RetroSyn] 已跳过完整安装（仅网关最小依赖）：直接进入管理后台；PyTorch / 模型依赖请在「设置 → 本机运行环境」补装"
+  else
+    echo "[RetroSyn] 环境依赖不完整，正在启动安装确认页：$PORT"
+    run_bootstrap "$@"
+  fi
 fi
 
 echo "[RetroSyn] 环境就绪 · 管理界面地址：http://127.0.0.1:$PORT/admin"

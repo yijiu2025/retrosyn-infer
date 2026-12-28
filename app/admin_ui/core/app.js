@@ -1,6 +1,6 @@
 /* 管理后台入口：路由注册、鉴权门、全局动作与通用 oauth21 登录 */
 import { $, $$, esc, icon, toast, openModal, closeModal, setModalCloseHook, copyText } from './util.js';
-import { api, getToken, setToken, showGate, hideGate } from './api.js';
+import { api, getToken, setToken, showGate, hideGate, isGateSetup } from './api.js';
 import { state, setPages, navigate, refreshCloudStatus, updateCloudTopbar, installPointerGuards } from './state.js';
 import { checkUpdate, showUpdateModal } from './update.js';
 import * as overview from '../pages/overview.js';
@@ -107,7 +107,7 @@ function bindEvents() {
   const gateSubmit = async () => {
     const value = $('#gateInput').value || '';
     if (value.length < 6) { $('#gateError').textContent = '管理密码至少 6 位'; return; }
-    if (state.gateSetup) {
+    if (isGateSetup()) {
       const confirm = $('#gateConfirm').value || '';
       if (value !== confirm) { $('#gateError').textContent = '两次输入的密码不一致'; return; }
       try {

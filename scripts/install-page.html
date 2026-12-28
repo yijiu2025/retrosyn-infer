@@ -14,6 +14,7 @@ h2{margin:0 0 12px;font-size:16px;font-weight:600}
 .summary{color:var(--muted);font-size:13px;margin-bottom:10px}
 .plan{margin:0 0 4px;padding-left:20px;font-size:13px}.plan li{margin:4px 0}
 .hint{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:8px;padding:10px 12px;font-size:13px;margin-top:12px}
+.skiphint{background:#f5f3ff;border:1px solid #ddd6fe;color:#5b21b6;border-radius:8px;padding:10px 12px;font-size:13px;margin-top:12px;line-height:1.7}
 .track{height:10px;background:#edf0f5;border-radius:999px;overflow:hidden;margin:8px 0 12px}
 .fill{height:100%;width:0;background:linear-gradient(90deg,#2563eb,#3b82f6);border-radius:999px;transition:width .35s ease}
 .fill.done{background:var(--ok)}.fill.err{background:var(--err)}
@@ -55,6 +56,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
     <div class="summary" id="modelsHint" style="margin:6px 0 0"></div>
   </div>
   <div class="hint" id="confirmHint">当前尚未下载或安装任何内容。检测到可用 NVIDIA GPU 时默认首选 <b>GPU 版</b>（CUDA 12.1，推理更快）；无可用 GPU 时自动改用 <b>CPU 版</b>。也可手动切换下方「计算模式」。确认无误后，请点击下方「确定安装」。</div>
+  <div class="skiphint" id="skipHint">不想等 2.3GB 的 PyTorch 下载？可点击下方「跳过完整安装，先进入管理后台」：只安装便携 Python（约 35MB，已有则跳过）与最小网关依赖（约 60MB），约 1 分钟即可进入管理后台；管理后台可用，但<strong>推理/模型功能暂不可用</strong>。之后在管理后台「设置 → 本机运行环境」一键补装即可。</div>
 </div>
 <div id="progressWrap" style="display:none">
   <div class="meta"><div><div class="step" id="step">正在检查环境…</div><div class="detail" id="detail">请稍候</div></div><div class="pct" id="pct">0%</div></div>
@@ -72,6 +74,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
   <label>计算模式 <select id="mode"><option value="auto">自动选择（有可用 GPU 时首选 GPU，否则 CPU）</option><option value="gpu">GPU 优先（CUDA 12.1，约 2.3GB）</option><option value="cpu">CPU 模式（装完即可运行）</option></select></label>
   <label>下载镜像 <select id="mirror"><option value="auto">自动测速选最快（推荐）</option><option value="tsinghua">清华镜像</option><option value="ustc">中科大镜像</option><option value="aliyun">阿里云镜像</option><option value="tencent">腾讯云镜像</option><option value="pypi">PyPI 官方</option></select></label>
   <button id="start">确定安装</button>
+  <button id="skip" class="secondary" style="display:none">跳过完整安装，先进入管理后台</button>
   <button id="cancel" class="danger" style="display:none">终止安装并清理残留</button>
   <button id="cleanup" class="secondary" style="display:none">清理残留</button>
 </div>
@@ -80,7 +83,7 @@ pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:14px;max-height:
 <script>
 let lastLog = 0, redirected = false, lastStatus = '', lastPort = 8001;
 let queryApplied = false, autoStarted = false, pickingDir = false, adminWaiting = false, adminWaitStart = 0;
-let querySetMode = false, pageClosing = false;
+let querySetMode = false, pageClosing = false, skipPending = false;
 let adminTimer = null;
 const $ = id => document.getElementById(id);
 // 链接直达安装参数：?models_dir=/固定路径&mode=auto&mirror=pypi&auto=1&fixed_dir=1
@@ -104,7 +107,7 @@ function applyQuery(s){
     $('modelsHint').textContent = 'Linux 已预先固定模型权重目录，安装后可直接通过链接放入权重；也可在 Web「设置」中更改。';
   }
 }
-const BADGES = {checking:'检查中',confirm:'待确认',downloading:'下载中',extracting:'解压中',installing:'安装中',verifying:'校验中',done:'已完成',error:'安装失败',cancelled:'已终止'};
+const BADGES = {checking:'检查中',confirm:'待确认',downloading:'下载中',extracting:'解压中',installing:'安装中',verifying:'校验中',done:'已完成',error:'安装失败',cancelled:'已终止',skipped:'已跳过（仅网关）'};
 function renderPlan(s){
   const p = s.plan || {}, g = s.gpu || {};
   $('summary').textContent = '系统 ' + (s.os || '') + ' · 便携 Python ' + (s.runtime_python ? '已就绪' : '未安装（需在线下载）') + ' · GPU ' + (g.name || '未检测到');
@@ -166,7 +169,7 @@ async function poll(){
     if(s.port) lastPort = s.port;
     const st = s.status || 'checking';
     $('badge').textContent = BADGES[st] || st;
-    $('badge').className = 'badge' + (st === 'confirm' || st === 'cancelled' ? ' wait' : st === 'done' ? ' done' : st === 'error' ? ' error' : '');
+    $('badge').className = 'badge' + (st === 'confirm' || st === 'cancelled' ? ' wait' : (st === 'done' || st === 'skipped') ? ' done' : st === 'error' ? ' error' : '');
     const isConfirm = st === 'confirm' || st === 'checking' || st === 'cancelled';
     $('confirmPanel').style.display = isConfirm ? 'block' : 'none';
     $('progressWrap').style.display = isConfirm ? 'none' : 'block';
@@ -178,6 +181,10 @@ async function poll(){
     $('cancel').style.display = (st === 'installing' && s.can_cancel !== false) ? 'inline-block' : 'none';
     $('cleanup').style.display = (st === 'error' || st === 'cancelled') ? 'inline-block' : 'none';
     $('start').style.display = (st === 'done' && s.rehearse) ? 'none' : 'inline-block';
+    // 「跳过完整安装」只在待确认/检查中/已终止/失败后可点，且后端未禁止（正在安装或已完成时隐藏）
+    const canSkip = (isConfirm || st === 'error') && s.skipped !== true && (s.can_skip !== false || st === 'error');
+    $('skip').style.display = canSkip ? 'inline-block' : 'none';
+    $('skip').disabled = !canSkip || skipPending;
     if(isConfirm){
       if(adminTimer){ clearInterval(adminTimer); adminTimer = null; }
       adminWaiting = false;
@@ -195,7 +202,7 @@ async function poll(){
     }else{
       $('pct').textContent = Math.round(s.percent || 0) + '%';
       $('fill').style.width = (s.percent || 0) + '%';
-      $('fill').className = 'fill' + (st === 'done' ? ' done' : st === 'error' ? ' err' : '');
+      $('fill').className = 'fill' + ((st === 'done' || st === 'skipped') ? ' done' : st === 'error' ? ' err' : '');
       $('step').textContent = s.step || '';
       $('detail').textContent = s.detail || '';
       renderDownload(s);
@@ -203,7 +210,12 @@ async function poll(){
       if(g.name){ $('gpuinfo').style.display='block'; $('gpuinfo').textContent = '检测到 GPU：' + g.name + ' · 显存 ' + g.vram_gb + ' GB · 驱动 ' + g.driver + ' · CUDA ' + (g.cuda||'未知') + ' · 方案 ' + (s.effective_mode||'').toUpperCase(); }
       if(st === 'error'){ $('errbox').style.display='block'; $('errbox').textContent = s.error || '安装失败，请查看下方日志'; $('start').disabled=false; $('start').textContent='重新安装 / 修复'; }
       else $('errbox').style.display='none';
-      if(st === 'done'){
+      if(st === 'skipped'){
+        $('okbox').style.display='block';
+        $('okbox').textContent = '已跳过完整安装：管理后台最小依赖已就绪，正在启动并连接管理界面…（PyTorch 与模型依赖可在「设置 → 本机运行环境」补装）';
+        startAdminWait(s.port || lastPort, '已跳过完整安装，管理后台即将就绪（PyTorch/模型依赖可稍后在「设置 → 本机运行环境」补装）');
+        $('start').disabled=true; $('start').textContent='已跳过完整安装';
+      }else if(st === 'done'){
         $('okbox').style.display='block';
         if(s.rehearse){
           $('okbox').textContent = '演练完成：全程未下载、未修改真实 runtime 与依赖。可以关闭此页面。';
@@ -222,19 +234,20 @@ async function poll(){
   }catch(e){ if(!redirected){ $('detail').textContent = '安装器已退出，正在连接管理界面…'; startAdminWait(lastPort); } }
   setTimeout(poll, 700);
 }
-function startAdminWait(port){
+function startAdminWait(port, baseMsg){
   lastPort = port || lastPort || 8001;
   if(adminWaiting || redirected) return;
   adminWaiting = true;
   adminWaitStart = Date.now();
+  const base = baseMsg || '环境安装完成';
   tryOpenAdmin(lastPort);
   if(adminTimer) clearInterval(adminTimer);
   adminTimer = setInterval(() => {
     if(redirected){ clearInterval(adminTimer); adminTimer = null; return; }
     const waited = Math.round((Date.now() - adminWaitStart) / 1000);
     $('okbox').textContent = waited < 8
-      ? '环境安装完成，正在启动并连接管理界面…'
-      : '环境安装完成，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请查看右下角托盘图标（左键单击打开管理后台），或重新双击 start.bat；' +
+      ? base + '，正在启动并连接管理界面…'
+      : base + '，但管理界面尚未响应（已等待 ' + waited + ' 秒）。请查看右下角托盘图标（左键单击打开管理后台），或重新双击 start.bat；' +
         '也可手动访问 http://127.0.0.1:' + lastPort + '/admin 。';
     tryOpenAdmin(lastPort);
   }, 1500);
@@ -301,7 +314,18 @@ async function startInstall(force){
     if(!r.ok){ $('start').disabled = false; }
   } catch(e){ $('start').disabled = false; }
 }
+async function startSkip(){
+  skipPending = true;
+  $('skip').disabled = true;
+  $('start').disabled = true;
+  try {
+    const r = await fetch('/api/skip', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mirror:$('mirror').value})});
+    if(!r.ok){ skipPending = false; $('skip').disabled = false; $('start').disabled = false; }
+  } catch(e){ skipPending = false; $('skip').disabled = false; $('start').disabled = false; }
+}
 $('start').onclick = () => startInstall(lastStatus === 'error');
+$('skip').onclick = () => startSkip();
 $('mode').onchange = () => { $('mode').dataset.touched = '1'; };
 $('mode').onmousedown = () => { $('mode').dataset.touched = '1'; };
 $('cancel').onclick = async () => {

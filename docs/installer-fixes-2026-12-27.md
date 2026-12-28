@@ -252,3 +252,81 @@ chmod +x start.sh scripts/*.sh
 | `README.md` | 计算模式、GPU 优先、下载源说明同步 |
 | `scripts/build-portable.py` | 打包说明文案同步 |
 | `app/services/hardware.py` | 注释文案同步 |
+
+---
+
+## 6. 本轮修复（2026-12-28）：解析阶段无反馈 · 首次设置密码误走登录 · 跳过安装与设置页补装
+
+### 6.1 截图 1：安装 PyTorch 时长时间卡住、前端不可见
+
+**现象**：日志停在
+`安装 GPU 版 PyTorch（多线程下载）：torch==2.2.2+cu121 torchvision==0.17.2+cu121 --index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cu121 …`
+之后终端与安装页长时间无任何输出。
+
+**根因（已核实）**：
+
+1. `_pkg_report` 先以 `--quiet` 静默执行 `pip install --dry-run --report` 解析依赖；各 PyTorch 镜像（SJTU / 官方 / 清华等）均无可用 PEP 658 `.metadata`（SJTU cu121 `.metadata` 返回 404、官方 403、清华无属性 404）。
+2. 没有独立元数据时，pip 为读取 METADATA 必须**整包下载 2.45GB 的 torch 轮子**（本机 pip HTTP 缓存 body 实测 `2454824870` 字节即为此物）。
+3. 多线程下载路径 `_pkg_download_one` 传入空回调、`pkg_thread_download` 无字节级进度；`--quiet` 又吞掉了 pip 自己的进度输出，前端因此「什么都看不见、也不知道在干嘛」。
+
+**修复**：
+
+- `_pkg_report` 去掉静默：解析 `Downloading / Using cached / Progress X of Y / Collecting / ERROR / WARNING` 实时写入 `set_state(detail=…)` 与日志（节流）。
+- 新增 `_resolve_torch_fast`：直接抓 PEP 503 索引页锚点 `#sha256=`，按 `pkg-version` 前缀锁定 `torch`/`torchvision` 轮子 URL 与 sha256，普通依赖用 `_pkg_report_simple` 解析，**彻底绕过 2.45GB 整包下载**。实测日志：
+  `已按索引页直接锁定 torch-2.2.2+cu121-cp310-cp310-win_amd64.whl、torchvision-0.17.2+cu121-cp310-cp310-win_amd64.whl 与 0 个普通依赖，跳过整包下载轮子元数据`。
+- `pkg_thread_download` 增加字节级进度：`set_state(download={file,done,total,pct,done_total,total_seen,files})`，≥0.35s 节流刷新、≥8s 写日志；`_pkg_download_one` 下完做 sha256 校验。
+- pip 兼容与健壮性：旧版 pip（如 `venv` 自带 23.0.1）`--progress-bar` 只接受 `on|off`，传 `raw` 会 `invalid choice: 'raw'` 退出码 2 → 新增 `_pip_supports_progress_bar(py)`，不支持时自动降级为无进度条安装；`_pip_install_stream` 结束段改为 `rc=poll()` → 超时 `wait(60)` → 仍无退出则 kill 并给出明确错误，失败日志带 `rc/cmd/cwd` 与输出末尾 4 行。
+
+### 6.2 截图 2：首次设置管理密码报「管理密码不正确」
+
+**根因**：首次设置门调用 `showGate('', true)` 只改了 DOM 显示，没有同步状态 `state.gateSetup`；点击「设置密码并进入」时 `gateSubmit` 仍走 `/admin/api/auth/login`，而新库无密码 → `auth.py` 抛出 `AppError("管理密码不正确", 401, "BAD_PASSWORD")`。
+
+**修复**：`app/admin_ui/core/api.js` 增加模块级 `gateSetupMode` 与 `isGateSetup()`（`hideGate()` 时复位）；`app/admin_ui/core/app.js` 的 `gateSubmit` 按 `isGateSetup()` 分流到 `/admin/api/auth/setup`，否则走登录。
+
+### 6.3 「跳过完整安装 → 先进入管理后台 → 设置页补装环境」
+
+**安装页**：新增 `跳过完整安装，先进入管理后台` 按钮（待确认/出错时出现，正在安装或已完成时隐藏）与说明文案；后端新增 `POST /api/skip`（`bootstrap.py` 与 `bootstrap-web.ps1`/`bootstrap.ps1` 三处同步支持）。跳过路径 `_do_gateway_install`：
+
+1. `_ensure_python_for_install()`：新机器下载便携 Python（约 35MB，已有则跳过）；
+2. 选镜像（自动测速）；
+3. 安装 `GATEWAY_REQUIREMENTS` 最小网关依赖（实测 23+ 包，约 60MB：fastapi/uvicorn/pydantic/httpx/psutil/numpy/rdkit 等）；
+4. `check_gateway(py)` 校验；写 `data/bootstrap/skip.flag`（`{"at","reason":"user_skip"}`）、状态 `status="skipped", percent=100, skipped=True, admin_ready=True`；
+5. `_watch_done` 对 `("done","skipped")` 均以退出码 42 交回启动脚本。
+
+`start.bat` / `start.sh`：检测到 `skip.flag` 且 `fastapi,uvicorn,rdkit` 可导入即**直接进入管理后台**，不再因缺 `torch`/`pystray` 拦回安装页；若网关依赖本身也缺则清掉旧 `skip.flag` 重新进安装页避免死循环。完整安装/补装成功后 `clear_skip_flag()`。
+
+**管理后台**：
+
+- `app/api/routes/admin.py`：`/admin/api/environment` 增加 `missing / gateway_ok / skipped_install / install_running`；新增 `GET /admin/api/environment/install`（运行状态 + `repair-status.json` 的进度）与 `POST /admin/api/environment/install`（后台线程执行 `python scripts/bootstrap.py --repair --repair-target full|gateway --mode auto|gpu|cpu --mirror … --no-open`，与 `_TORCH_SWITCH`/重复任务互斥 409）。
+- `app/admin_ui/pages/settings.js`：「设置 → 本机运行环境」卡片新增 `补装 / 修复运行环境（推荐）` 按钮、缺失模块列表、进度文字框 `#envInstalling`；点击后每 2s 轮询进度，完成 toast 并刷新环境信息；补装/切换 GPU 期间禁用相关按钮。
+- `scripts/bootstrap.py --repair`：不启 HTTP 服务，进度持续写入 `data/bootstrap/repair-status.json`（临时文件 + `os.replace` 原子写）；`_watch_page_closed` 对 `mode=="gateway"` 跳过模式豁免；`install_deps` 在 PyTorch 变体切换（CPU↔GPU）时先卸载旧版 `torch-scatter/sparse/cluster` 再按新变体 `-f PYG_WHEEL[...]` 重装，修正了补装后 PyG 仍为 `+pt22cpu` 的问题（实测重装为 `+pt22cu121`，CUDA 算子 `scatter_sum` 正常）。
+
+**使用与限制**：
+
+- 全新机器点「跳过完整安装」仍需下载便携 Python（约 35MB）与最小网关依赖（约 60MB），约 1 分钟；已有 runtime 则只需装依赖。
+- 跳过后管理后台可用，但**推理 / 模型功能不可用**；进入后在「设置 → 本机运行环境」点「补装 / 修复运行环境」一键补装即可（GPU 约 2.3GB，会自动重装匹配的 PyG 扩展）。
+- 跳过模式不触发「关页终止」（避免交接窗口误杀），可随时点「终止」取消。
+
+### 验证记录
+
+| 验证项 | 结果 |
+| --- | --- |
+| 语法校验：`py_compile`（bootstrap.py / admin.py）、`node --check`（settings.js / app.js / api.js / install-page 内联脚本）、`bash -n start.sh`、PowerShell Parser（bootstrap.ps1 / bootstrap-web.ps1） | 全部通过 |
+| 演练 `--rehearse --port 18093`：`/api/status`、页面含 `api/skip`、`POST /api/skip` | 通过，state 转为 installing/gateway，日志正确 |
+| 空白 venv 端到端跳过安装（含旧版 pip 23.0.1 兼容） | 通过：23+ 网关包已装、torch/pystray 未装、`status=skipped`、写 `skip.flag`、`missing` 仅剩模型依赖 |
+| `--repair --repair-target gateway` | RC=0，`repair-status.json` 内容正确 |
+| `--repair --repair-target full`（GPU 2.45GB） | RC=0，状态 `done`「补装完成 / 全部依赖已就绪」；日志出现锁定轮子、多线程下载、sha256 校验；`check_deps` → `ok True missing [] cuda True torch 2.2.2+cu121`；PyG 重装为 `+pt22cu121` |
+| 临时 uvicorn 网关（18095）：`/v1/health`、`/admin/api/auth/status` | 均 200；`setup_required:false, password_configured:true` |
+
+### 本轮变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `scripts/bootstrap.py` | 解析可见化 + PEP 503 快速锁定 + 字节级进度 + sha256 校验；pip `--progress-bar` 兼容与 rc 健壮性；`/api/skip`、`--skip`、`--repair/--repair-target/--mode/--mirror`、`_do_gateway_install`、`skip.flag`、`repair-status.json`；PyG 变体切换重装 |
+| `scripts/install-page.html` | 跳过按钮与提示文案、`skipped` 状态展示、`startAdminWait` 基础文案参数 |
+| `scripts/bootstrap-web.ps1` | 新增 `/api/skip` 路由，`/api/start` 清 `skip.flag`，初始 state 增 `can_skip/skipped/skip_reason` |
+| `scripts/bootstrap.ps1` | `skip.flag` 监听与 `--skip` 交接、状态与日志区分、catch 清理 `skip.flag` |
+| `start.bat` / `start.sh` | `skip.flag` + 网关可导入时直通管理后台；重新进安装页时清 `skip.flag` |
+| `app/api/routes/admin.py` | `/environment` 增 `missing/gateway_ok/skipped_install/install_running`；新增 `GET/POST /environment/install` |
+| `app/admin_ui/pages/settings.js` | 补装按钮、缺失模块展示、进度轮询 `pollEnvInstall` |
+| `app/admin_ui/core/api.js` / `app.js` | 首次设置门 `isGateSetup()` 分支修复，不再误走登录 |

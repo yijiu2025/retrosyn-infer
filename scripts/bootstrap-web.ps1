@@ -14,6 +14,7 @@ $statusFile = Join-Path $boot 'status.json'
 $startFlag = Join-Path $boot 'start.flag'
 $cancelFlag = Join-Path $boot 'cancel.flag'
 $cleanupFlag = Join-Path $boot 'cleanup.flag'
+$skipFlag = Join-Path $boot 'skip.flag'
 $confirmFile = Join-Path $boot 'confirmed'
 $pageFile = Join-Path $ScriptsDir 'install-page.html'
 $aliveFile = Join-Path $boot 'web-alive.stamp'
@@ -218,6 +219,7 @@ try {
                     mode = 'auto'; mirror = 'auto'; gpu = @{}; plan = @{}
                     runtime_python = ''; missing = @(); logs = @(); error = ''
                     confirmed = $false; can_cancel = $false; cancelled = $false; rehearse = $false
+                    can_skip = $true; skipped = $false; skip_reason = ''
                     models_dir = $cachedModelsDir; done = $false; os = [Environment]::OSVersion.VersionString
                 }
                 if (Test-Path $statusFile) {
@@ -240,6 +242,18 @@ try {
                 Write-TextNoBom $cleanupFlag '1'
                 Remove-Item -Force -ErrorAction SilentlyContinue $startFlag, $cancelFlag
                 Send-Response $client 200 '{"ok":true}' 'application/json; charset=utf-8'
+            } elseif ($path -eq '/api/skip' -and $req.method -eq 'POST') {
+                # 「跳过完整安装」：标记 skip.flag 并触发 bootstrap.ps1 走跳过路径（仅下载便携 Python → 网关最小依赖）
+                $mirror = 'auto'
+                try {
+                    $r = $req.body | ConvertFrom-Json
+                    if ($r.mirror) { $mirror = [string]$r.mirror }
+                } catch {}
+                Write-TextNoBom $skipFlag (([PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); reason = 'user_skip'; mirror = $mirror }) | ConvertTo-Json -Compress)
+                Write-TextNoBom $confirmFile (([PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); mode = 'gateway'; mirror = $mirror; models_dir = '' }) | ConvertTo-Json -Compress)
+                Remove-Item -Force -ErrorAction SilentlyContinue $cancelFlag
+                Write-TextNoBom $startFlag '1'
+                Send-Response $client 200 '{"ok":true,"skipped":true}' 'application/json; charset=utf-8'
             } elseif ($path -eq '/api/start' -and $req.method -eq 'POST') {
                 $mode = 'auto'; $mirror = 'auto'; $modelsDir = ''
                 try {
@@ -249,6 +263,7 @@ try {
                     if ($r.models_dir) { $modelsDir = [string]$r.models_dir }
                 } catch {}
                 Write-TextNoBom $confirmFile (([PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); mode = $mode; mirror = $mirror; models_dir = $modelsDir }) | ConvertTo-Json -Compress)
+                Remove-Item -Force -ErrorAction SilentlyContinue $skipFlag
                 Write-TextNoBom $startFlag '1'
                 Send-Response $client 200 '{"ok":true}' 'application/json; charset=utf-8'
             } elseif ($path -eq '/api/pick-folder' -and $req.method -eq 'POST') {

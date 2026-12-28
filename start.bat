@@ -21,6 +21,12 @@ if not exist "%PY%" (
   goto check_env
 )
 
+rem 已选择「跳过完整安装」（skip.flag）且最小网关依赖齐全：不再因缺少 torch/pystray 拦回安装页
+if exist "%~dp0data\bootstrap\skip.flag" (
+  "%PY%" -c "import fastapi,uvicorn,rdkit" >nul 2>&1
+  if not errorlevel 1 goto app
+)
+
 rem 快速检测：只查核心模块（含托盘依赖），避免启动前 import torch 拖慢首次打开浏览器
 "%PY%" -c "import fastapi,uvicorn,rdkit,pystray" >nul 2>&1
 if errorlevel 1 goto install_deps
@@ -63,6 +69,10 @@ pause
 exit /b %RC%
 
 :install_deps
+if exist "%~dp0data\bootstrap\skip.flag" (
+  rem 跳过完整安装后仍有依赖缺失（如网关最小依赖也被删了）：重新进入安装页时清掉旧标记，避免循环
+  del /q "%~dp0data\bootstrap\skip.flag" >nul 2>&1
+)
 echo [RetroSyn] 环境依赖不完整，正在启动安装确认页（点击「确定安装」后才开始安装）...
 >>"%~dp0data\bootstrap\install.log" echo start.bat: 调用 bootstrap.py
 "%PY%" scripts\bootstrap.py

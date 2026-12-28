@@ -10,11 +10,13 @@ const GROUPS = [
 ];
 
 export async function load() {
-  const [data, feedback, environment] = await Promise.all([
+  const [data, feedback, environment, envInstall] = await Promise.all([
     api('/admin/api/settings/boot'),
     api('/admin/api/feedback'),
-    api('/admin/api/environment').catch(() => null)
+    api('/admin/api/environment').catch(() => null),
+    api('/admin/api/environment/install').catch(() => null)
   ]);
+  if (environment && envInstall) environment.install = envInstall;
   if (state.page !== 'settings') return;
   window.RS_WINDOWS = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '') ||
     String((data && data.platform && data.platform.os) || '').toLowerCase().includes('win') ||
@@ -65,6 +67,46 @@ function pollTorchSwitch() {
     } catch (err) { /* 忽略轮询错误 */ }
     if (tries > 600) { clearInterval(timer); if (hint) hint.classList.add('hidden'); }
   }, 3000);
+}
+
+let envInstallTimer = null;
+function stopEnvInstallPoll() {
+  if (envInstallTimer) { clearInterval(envInstallTimer); envInstallTimer = null; }
+}
+function pollEnvInstall() {
+  if (envInstallTimer) return;
+  const box = $('#envInstalling');
+  let tries = 0;
+  const render = (running, step, percent, detail, err) => {
+    if (!box) return;
+    box.style.display = '';
+    const pct = percent != null ? ' · ' + Number(percent || 0).toFixed(1) + '%' : '';
+    box.textContent = (err ? '补装失败：' + err : (step || '正在补装运行环境') + pct + (detail ? ' · ' + detail : ''));
+  };
+  envInstallTimer = setInterval(async () => {
+    tries += 1;
+    try {
+      const out = await api('/admin/api/environment/install');
+      const pr = out.progress || {};
+      if (out.running) {
+        render(true, pr.step || '正在补装运行环境', pr.percent || 0, pr.detail || '');
+        return;
+      }
+      stopEnvInstallPoll();
+      if (out.result === 'ok') {
+        if (box) box.style.display = 'none';
+        toast('运行环境补装完成，正在刷新环境信息…', 'ok');
+        await load();
+      } else {
+        const msg = out.error || pr.error || pr.detail || '未知错误';
+        render(false, '补装失败', 0, '', msg);
+        toast('补装失败：' + msg, 'error');
+        await load();
+      }
+    } catch (err) {
+      if (tries > 600) { stopEnvInstallPoll(); if (box) box.style.display = 'none'; }
+    }
+  }, 2000);
 }
 
 function fieldHtml(name, meta) {
@@ -165,6 +207,29 @@ export function paint(data) {
           else if (out.ok === false) { toast('原生目录选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径', 'error'); }
         } catch (err) { toast(err.message, 'error'); }
         finally { pickDir.disabled = false; }
+        return;
+      }
+      if (e.target.closest('#envRepair')) {
+        const btn = e.target.closest('#envRepair');
+        if (btn.disabled) return;
+        const env = (state.data.settings || {}).environment || {};
+        const skipped = !!env.skipped_install;
+        const msg = skipped
+          ? '将补装完整运行环境（PyTorch 与模型依赖；GPU 可用时默认首选 GPU 版，约 2.3GB，可能需几分钟）。期间请勿关闭服务，继续？'
+          : '将重新校验并补装缺失的运行环境依赖（可能需几分钟）。继续？';
+        if (!confirm(msg)) return;
+        btn.disabled = true;
+        const box = $('#envInstalling');
+        if (box) { box.style.display = ''; box.textContent = '正在启动补装任务…'; }
+        try {
+          await api('/admin/api/environment/install', { method: 'POST', body: { target: 'full', mode: 'auto', mirror: 'auto' } });
+          toast('已开始补装运行环境，完成后会提示', 'ok');
+          pollEnvInstall();
+        } catch (err) {
+          toast(err.message, 'error');
+          btn.disabled = false;
+          if (box) box.style.display = 'none';
+        }
         return;
       }
       if (e.target.closest('#torchToGpu')) {
@@ -298,18 +363,41 @@ export function paint(data) {
   const torchVariant = tc.variant || 'none';
   const torchLabel = torchVariant === 'gpu' ? 'GPU 版（CUDA）' : torchVariant === 'cpu' ? 'CPU 版' : '未安装';
   const canGpu = !!env.can_install_gpu;
+  const envInstall = (s.environment || {}).install || {};
+  const skipped = !!env.skipped_install;
+  const missingMods = Array.isArray(env.missing) ? env.missing : [];
+  const envBusy = !!env.install_running || !!envInstall.running;
+  if (envBusy) pollEnvInstall();
+  const needsRepair = skipped || missingMods.length > 0;
+  const envInstallState = {
+    running: envBusy,
+    target: envInstall.target || '',
+    percent: envInstall.percent || 0,
+    step: envInstall.step || '',
+    detail: envInstall.detail || '',
+    error: envInstall.error || '',
+    result: envInstall.result || '',
+  };
+  window.RS_ENV_INSTALL = envInstallState;
+  const titleHint = skipped
+    ? '当前为「跳过完整安装」模式：仅装了管理后台最小依赖，推理 / 模型功能需要补装完整环境后才能使用'
+    : (missingMods.length ? '检测到缺失模块：' + missingMods.join(', ') : '默认安装 CPU 版即可运行；GPU 版按需安装，也可卸载回到 CPU');
   $('#stEnv').innerHTML = '<div class="card"><div class="card-head"><h3 class="card-title">本机运行环境</h3>' +
-    '<span class="card-sub">默认安装 CPU 版即可运行；GPU 版按需安装，也可卸载回到 CPU</span></div>' +
+    '<span class="card-sub">' + esc(titleHint) + '</span></div>' +
     '<div class="kv small">' +
     '<span class="k">Python</span><span class="mono">' + esc(env.python || (s.platform || {}).python || '—') + ' · ' + esc(env.portable_runtime ? '便携 runtime/' : '系统 Python') + '</span>' +
     '<span class="k">PyTorch</span><span>' + esc(torchLabel) + (tc.version ? ' · <span class="mono">' + esc(tc.version) + '</span>' : '') + '</span>' +
     '<span class="k">GPU</span><span>' + (gpu.name ? esc(gpu.name) + ' · 显存 ' + num(gpu.memory_total_mb ? gpu.memory_total_mb / 1024 : 0) + ' GB · 驱动 ' + esc(gpu.driver || '—') : '未检测到 NVIDIA GPU（使用 CPU 推理）') + '</span>' +
+    (missingMods.length ? '<span class="k">缺失模块</span><span class="mono">' + esc(missingMods.slice(0, 12).join(', ') + (missingMods.length > 12 ? ' …' : '')) + '</span>' : '') +
     '</div>' +
     '<div class="btn-row">' +
+    '<button class="btn sm primary" id="envRepair"' + (envBusy ? ' disabled' : '') + '>' + (needsRepair ? '补装 / 修复运行环境（推荐）' : '重新校验并补装运行环境') + '</button>' +
     (torchVariant === 'gpu'
-      ? '<button class="btn sm" id="torchToCpu">卸载 GPU 版并回到 CPU 版</button>'
-      : '<button class="btn sm primary" id="torchToGpu"' + (canGpu ? '' : ' disabled title="本机未检测到可用 NVIDIA GPU"') + '>安装 GPU 版（CUDA 12.1，约 2.3GB）</button>') +
+      ? '<button class="btn sm" id="torchToCpu"' + (envBusy ? ' disabled' : '') + '>卸载 GPU 版并回到 CPU 版</button>'
+      : '<button class="btn sm primary" id="torchToGpu"' + (canGpu && !envBusy ? '' : ' disabled title="' + (envBusy ? '环境任务进行中' : '本机未检测到可用 NVIDIA GPU') + '"') + '>安装 GPU 版（CUDA 12.1，约 2.3GB）</button>') +
     '<span id="torchSwitching" class="small muted hidden">正在切换 PyTorch 变体，可能需要几分钟…</span></div>' +
+    '<div id="envInstalling" class="small muted" style="margin-top:8px' + (envBusy ? '' : ';display:none') + '">' +
+    (envBusy ? esc((envInstallState.step || '正在补装运行环境') + ' · ' + (envInstallState.percent || 0).toFixed(1) + '%' + (envInstallState.detail ? ' · ' + envInstallState.detail : '')) : '') + '</div>' +
     '<div class="kv small" style="margin-top:10px">' +
     '<span class="k">中文路径兼容</span><span>' + esc(aliasText(paths.root_alias)) + ' · UTF-8 模式 ' + (env.utf8_mode ? '已开启' : '子进程已开启') + '</span>' +
     '<span class="k">设备码</span><span class="mono">' + esc((s.feedback || {}).device_code || '—') + '</span>' +

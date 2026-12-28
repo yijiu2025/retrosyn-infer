@@ -17,6 +17,7 @@ $statusFile = Join-Path $boot 'status.json'
 $startFlag = Join-Path $boot 'start.flag'
 $cancelFlag = Join-Path $boot 'cancel.flag'
 $cleanupFlag = Join-Path $boot 'cleanup.flag'
+$skipFlag = Join-Path $boot 'skip.flag'
 $confirmFile = Join-Path $boot 'confirmed'
 $logFile = Join-Path $boot 'install.log'
 $port = 8001
@@ -483,6 +484,7 @@ $script:STATE = [ordered]@{
     status = 'confirm'; percent = 0; step = '等待确认安装'
     detail = '检查完成，点击「确定安装」后才会开始下载与安装'
     mode = $recommended; mirror = 'auto'; confirmed = $false; can_cancel = $false; cancelled = $false
+    can_skip = $true; skipped = $false
     rehearse = $false; models_dir = ''; done = $false
     gpu = [ordered]@{ available = $available; name = $gpuName; vram_gb = $vram; driver = $driver; cuda = $cuda; recommended = $recommended; can_gpu = $canGpu; reason = $gpuReason }
     plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $torchLabel; packages = 39; estimated_mb = $estMb; mirror = 'auto'; effective_mode = $recommended; gpu_optional = $true }
@@ -644,6 +646,7 @@ function Invoke-DownloadArchive {
 
 $deadline = (Get-Date).AddHours(2)
 $handoffToBootstrap = $false
+$skipMode = $false
 try {
     while ($true) {
         while (-not (Test-Path $startFlag)) {
@@ -652,6 +655,10 @@ try {
                 $removed = Clear-InstallResiduals
                 Set-BootState 'confirm' 0 '残留已清理' '点击「确定安装」后才会开始下载与安装' @{ confirmed = $false; can_cancel = $false; error = '' }
                 Add-BootLog ('已清理残留：' + ($removed -join ', '))
+            }
+            if (Test-Path $skipFlag) {
+                # 用户点了「跳过完整安装」：用 skip.flag 触发后续分支（该标记同时驱动 start.bat 跳过完整检查）
+                if (-not (Test-Path $startFlag)) { Write-TextNoBom $startFlag '1' }
             }
             if ((Get-Date) -gt $deadline) { throw '等待确认超时，请重新运行 start.bat' }
             if ($webProc.HasExited) { throw ('Web 服务异常退出，代码 ' + $webProc.ExitCode) }
@@ -663,6 +670,7 @@ try {
         try { [IO.File]::WriteAllText($aliveFile, [string](Get-Date).Ticks, (New-Object System.Text.UTF8Encoding($false))) } catch {}
         $modelsDir = ''
         $modeSel = 'auto'
+        $skipMode = Test-Path $skipFlag
         if (Test-Path $confirmFile) {
             try {
                 $cdata = [IO.File]::ReadAllText($confirmFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -670,12 +678,17 @@ try {
                 if ($cdata.mode) { $modeSel = [string]$cdata.mode }
             } catch {}
         }
+        if ($skipMode) { $modeSel = 'gateway' }
         # 模式决定口径：auto = 按检测结果（支持 GPU 即 GPU 首选）；gpu = 强制 GPU（不可用则回退 CPU）；cpu = 强制 CPU
         $planMode = if ($modeSel -eq 'cpu') { 'cpu' } elseif ($modeSel -eq 'gpu') { if ($canGpu) { 'gpu' } else { 'cpu' } } else { $recommended }
         $planTorch = if ($planMode -eq 'gpu') { 'GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，已选 GPU 方案）' } else { 'CPU 版 PyTorch 2.2.2（装完即可运行）' }
         $planEst = if ($planMode -eq 'gpu') { 2382 } else { 295 }
-        Set-BootState 'installing' 2 '正在下载便携 Python' '准备连接下载源' @{ confirmed = $true; can_cancel = $true; cancelled = $false; error = ''; models_dir = $modelsDir; mode = $modeSel; effective_mode = $planMode; plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $planTorch; packages = 39; estimated_mb = $planEst; mirror = 'auto'; effective_mode = $planMode; gpu_optional = $true } }
-        Add-BootLog ('用户已点击「确定安装」，开始在线下载便携 Python 3.10（模式=' + $modeSel + '，方案=' + $planMode.ToUpper() + '）')
+        Set-BootState 'installing' 2 '正在下载便携 Python' '准备连接下载源' @{ confirmed = $true; can_cancel = $true; cancelled = $false; error = ''; models_dir = $modelsDir; mode = $modeSel; effective_mode = $planMode; can_skip = $false; plan = [ordered]@{ need_python = $true; python_mb = 35; torch = $planTorch; packages = 39; estimated_mb = $planEst; mirror = 'auto'; effective_mode = $planMode; gpu_optional = $true } }
+        if ($skipMode) {
+            Add-BootLog '用户已点击「跳过完整安装」：先下载便携 Python，随后仅安装最小网关依赖（不装 PyTorch / 模型链）'
+        } else {
+            Add-BootLog ('用户已点击「确定安装」，开始在线下载便携 Python 3.10（模式=' + $modeSel + '，方案=' + $planMode.ToUpper() + '）')
+        }
 
         try {
             Invoke-DownloadArchive
@@ -702,7 +715,7 @@ try {
         } catch {
             $msg = $_.Exception.Message
             $removed = Clear-InstallResiduals
-            Remove-Item -Force -ErrorAction SilentlyContinue $cancelFlag, $cleanupFlag, $confirmFile, $aliveFile
+            Remove-Item -Force -ErrorAction SilentlyContinue $cancelFlag, $cleanupFlag, $confirmFile, $aliveFile, $skipFlag
             if ($msg -like '*用户已终止安装*') {
                 $reason = if ($script:PageClosed) { '用户关闭安装页面' } else { '用户终止安装' }
                 Set-BootState 'cancelled' 0 '已终止安装' '残留文件已清理，可重新点击「确定安装」' @{ status = 'cancelled'; confirmed = $false; cancelled = $true; can_cancel = $false; error = '' }
@@ -728,19 +741,27 @@ try {
 if ($handoffToBootstrap) {
     $pyExe = Join-Path $rt 'python.exe'
     # 把用户选择的模式写回 confirmed，让 bootstrap.py 按同一模式继续（auto 时按配置自动选 GPU/CPU）
-    try {
-        $c = [PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); mode = $modeSel; mirror = 'auto'; models_dir = $modelsDir }
-        Write-TextNoBom $confirmFile ($c | ConvertTo-Json -Compress)
-    } catch {}
-    Set-BootState 'installing' 37 '安装依赖' '正在启动依赖安装器…' @{ runtime_python = $pyExe }
-    Add-BootLog '交接给 bootstrap.py 继续安装 PyTorch 与全部依赖（浏览器页面无需重新打开）'
+    if (-not $skipMode) {
+        try {
+            $c = [PSCustomObject]@{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); mode = $modeSel; mirror = 'auto'; models_dir = $modelsDir }
+            Write-TextNoBom $confirmFile ($c | ConvertTo-Json -Compress)
+        } catch {}
+    }
+    if ($skipMode) {
+        Set-BootState 'installing' 37 '跳过完整安装' '正在安装最小网关依赖（不装 PyTorch / 模型链）…' @{ runtime_python = $pyExe; mode = 'gateway'; effective_mode = 'gateway'; can_cancel = $true }
+        Add-BootLog '交接给 bootstrap.py：跳过完整安装，仅安装最小网关依赖（PyTorch 与模型依赖可在管理后台「设置 → 本机运行环境」补装）'
+    } else {
+        Set-BootState 'installing' 37 '安装依赖' '正在启动依赖安装器…' @{ runtime_python = $pyExe }
+        Add-BootLog '交接给 bootstrap.py 继续安装 PyTorch 与全部依赖（浏览器页面无需重新打开）'
+    }
     try {
         # 用独立进程调用 bootstrap.py，确保退出码与错误文件可靠传递
         $pyExePath = Join-Path $rt 'python.exe'
         $bootScript = Join-Path $PSScriptRoot 'bootstrap.py'
         $psiPy = New-Object System.Diagnostics.ProcessStartInfo
         $psiPy.FileName = $pyExePath
-        $psiPy.Arguments = '"' + $bootScript + '" --confirmed --no-open'
+        $bootArgs = if ($skipMode) { '"' + $bootScript + '" --skip --no-open' } else { '"' + $bootScript + '" --confirmed --no-open' }
+        $psiPy.Arguments = $bootArgs
         $psiPy.UseShellExecute = $false
         $p = [System.Diagnostics.Process]::Start($psiPy)
         $p.WaitForExit()
