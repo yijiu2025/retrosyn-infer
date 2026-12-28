@@ -9,16 +9,20 @@
   （与命令行工具、catalog 的目录名保持同一份真相）；
 - 支持指定 key，或按文件名 / 压缩包结构自动识别模型（`models.json` → 逆向；
   `*.ckpt/*.pt/*.pth` → 正向）；
+- 解压前校验：zip 结构/路径穿越、解压炸弹上限（总解压体积、压缩比）、磁盘余量、
+  可选官方 MD5（勾选 strict_md5 时与 `MODELS[key]["md5"]` 比对）、
+  `models.json` 合法性与类名/子模型目录、权重/词表/模板库/规则库文件是否齐全且唯一；
 - 解压到临时目录 `<dirname>.importing`，完成后校验权重文件，再原子替换正式目录；
   失败或取消时清理临时目录，若覆盖旧目录则恢复旧版本；
 - 全程后台线程执行，状态写入进程内字典供 `/admin/api/models/import/status` 轮询；
-- 不校验 zip 的官方 MD5（用户可能用自建镜像或重新打包），只校验结构合法性
-  与解压后的权重文件是否齐全；
-- 导入完成后清除 `catalog` 的安装/大小缓存，管理后台模型卡片立即可加载。
+- 默认不强制 zip 的官方 MD5（用户可能用自建镜像或重新打包），只校验结构合法性
+  与解压后的权重文件是否齐全；需要时可在导入前勾选「严格校验官方 MD5」；
+- 导入完成后清除 `catalog` 的安装/缓存，管理后台模型卡片立即可加载。
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import threading
 import time
@@ -27,6 +31,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app import config
+
+# --------------------------------------------------------------------------- schemas（与 retrochimera.inference 同名类）
+# 这里不 import retrochimera（依赖 torch/rdkit），用静态表校验 models.json 中的类名。
+_REVERSE_MODEL_CLASSES = {
+    "SmilesTransformerModel",
+    "TemplateLocalizationModel",
+    "TemplateClassificationModel",
+    "RetroChimeraModel",
+    "BasicTemplateClassificationModel",
+    "RetroChimeraDeNovoModel",
+    "RetroChimeraEditModel",
+}
+_FORWARD_MODEL_CLASSES = {
+    "SmilesTransformerForwardModel",
+    "ForwardChimeraDeNovoModel",
+}
+#: 解压炸弹上限：单文件 16GB、总解压 32GB、总压缩比 120x（正常模型 zips 约 1.2~1.9x）
+_MAX_FILE_BYTES = 16 * 1024 * 1024 * 1024
+_MAX_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
+_MAX_RATIO = 120.0
+_DISK_MARGIN_BYTES = 512 * 1024 * 1024
+_MODELS_JSON_MAX_BYTES = 8 * 1024 * 1024
+_RULEBASE_MAX_PREVIEW = 2 * 1024 * 1024  # 规则库只读前 2MB 校验 JSON 行
+_LOWER_LIMIT = 1024 * 1024  # 小于 1MB 的 zip 不计算压缩比
 
 # --------------------------------------------------------------------------- 复用 download_model
 _DM: Any = None
@@ -155,9 +183,16 @@ def detect_key(zip_path: Path, zip_names: Optional[List[str]] = None) -> str:
     models = dm.MODELS
     stem = _norm(zip_path.stem)
     # 1) 文件名本身：retrochimera_uspto50k.zip / uspto50k.zip / uspto50k (1).zip
-    for key, meta in models.items():
-        if stem.startswith(_norm(key)) or stem.startswith(_norm(str(meta.get("dirname")))) or \
-                _norm(key) in stem or _norm(str(meta.get("dirname"))) in stem:
+    #    按 key/dirname 的归一化长度降序匹配，避免短 key（pistachio）抢先命中长 key
+    #    （forward_pistachio / forwardchimera_denovo_pistachio）的子串。
+    ordered = sorted(models.items(),
+                     key=lambda kv: max(len(_norm(str(kv[0]))), len(_norm(str(kv[1].get("dirname") or "")))),
+                     reverse=True)
+    for key, meta in ordered:
+        nk = _norm(key)
+        nd = _norm(str(meta.get("dirname") or ""))
+        if (nk and stem.startswith(nk)) or (nd and stem.startswith(nd)) or \
+                (nk and nk in stem) or (nd and nd in stem):
             return key
     if zip_names is None:
         try:
@@ -189,7 +224,10 @@ def detect_key(zip_path: Path, zip_names: Optional[List[str]] = None) -> str:
 
 
 def _scan_zip(zip_path: Path) -> Dict[str, Any]:
-    """校验压缩包并计算解压清单（剥掉单层顶层目录，与 download_model.extract_zip 规则一致）。"""
+    """校验压缩包并计算解压清单（剥掉单层顶层目录，与 download_model.extract_zip 规则一致）。
+
+    同时做解压炸弹防护：单文件体积、总解压体积、总压缩比超阈值直接拒绝（ImportError_）。
+    """
     try:
         zf = zipfile.ZipFile(zip_path)
     except zipfile.BadZipFile as exc:
@@ -204,12 +242,15 @@ def _scan_zip(zip_path: Path) -> Dict[str, Any]:
         bad = [n for n in names if n.startswith("/") or n.startswith("\\") or ".." in Path(n.replace("\\", "/")).parts]
         if bad:
             raise ImportError_("压缩包包含非法路径：" + bad[0], "BAD_ZIP_PATH", 400)
+        here = {i.filename.replace("\\", "/"): i for i in infos}
         tops = {n.replace("\\", "/").split("/", 1)[0] for n in names if n.strip("/\\")}
         single_dir = len(tops) == 1 and any("/" in n.replace("\\", "/") for n in names)
         prefix = (next(iter(tops)) + "/") if single_dir else ""
         entries: List[zipfile.ZipInfo] = []
         rel_names: List[str] = []
+        rel_to_info: Dict[str, zipfile.ZipInfo] = {}
         bytes_total = 0
+        compress_total = 0
         for info in infos:
             name = info.filename.replace("\\", "/")
             if name.endswith("/"):
@@ -220,13 +261,197 @@ def _scan_zip(zip_path: Path) -> Dict[str, Any]:
                 continue
             entries.append(info)
             rel_names.append(name)
+            rel_to_info[name] = info
             bytes_total += max(0, int(info.file_size or 0))
+            compress_total += max(0, int(info.compress_size or 0))
         if not entries:
             raise ImportError_("压缩包内没有可解压的文件", "EMPTY_ZIP", 400)
-        return {"entries": entries, "names": rel_names, "all_names": names, "bytes_total": bytes_total}
+        # 解压炸弹防护（GB 级官方包实测压缩比约 1.2~1.9x）
+        big = [n for n, i in rel_to_info.items() if int(i.file_size or 0) > _MAX_FILE_BYTES]
+        if big:
+            raise ImportError_(f"压缩包内文件体积异常（超过 16GB）：{big[0]}，疑似损坏或解压炸弹", "ZIP_BOMB", 400)
+        if bytes_total > _MAX_TOTAL_BYTES:
+            raise ImportError_(
+                f"压缩包解压后体积异常（{bytes_total / 1073741824:.1f} GB，超过上限 32 GB），拒绝解压",
+                "ZIP_BOMB", 400)
+        ratio = float(bytes_total) / max(1, compress_total)
+        if bytes_total > _LOWER_LIMIT and ratio > _MAX_RATIO:
+            raise ImportError_(
+                f"压缩比异常（{ratio:.0f}x），疑似解压炸弹：压缩包只有 {zip_path.stat().st_size / 1048576:.1f} MB，"
+                f"却声明解压出 {bytes_total / 1048576:.1f} MB", "ZIP_BOMB", 400)
+        return {
+            "entries": entries, "names": rel_names, "all_names": names,
+            "rel_to_info": rel_to_info, "bytes_total": bytes_total,
+            "compress_total": compress_total, "ratio": ratio,
+        }
 
 
-def prepare(zip_path: str, key: str = "", force: bool = False) -> Dict[str, Any]:
+def _read_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
+    """读取 zip 条目内容（最多 limit 字节，防止超大文件占用内存）。"""
+    with zf.open(info) as fh:
+        return fh.read(limit + 1)
+
+
+def _parse_sums(text: str) -> List[float]:
+    out: List[float] = []
+    for tok in text.replace(",", " ").split():
+        try:
+            v = float(tok)
+        except ValueError:
+            return []
+        if v != v or v in (float("inf"), float("-inf")):
+            return []
+        out.append(v)
+    return out
+
+
+def _validate_subdir(kind: str, cls_name: str, rel_names: List[str], subdir: str) -> List[str]:
+    """校验子模型目录内的文件是否满足加载器要求（与 retrochimera.inference 一致）。"""
+    prefix = (subdir.rstrip("/") + "/") if subdir else ""
+    files = [n[len(prefix):] for n in rel_names if n.startswith(prefix) and "/" not in n[len(prefix):]]
+    lows = [f.lower() for f in files]
+    probs: List[str] = []
+
+    def need_unique(exts: tuple, what: str) -> None:
+        hits = [f for f in files if f.lower().endswith(exts)]
+        if not hits:
+            probs.append(f"子目录 {subdir or '(根目录)'} 缺少 {what}（{' / '.join(exts)}）")
+        elif len(hits) > 1:
+            probs.append(f"子目录 {subdir or '(根目录)'} 有多个 {what}（{'、'.join(hits[:4])}），加载器要求唯一一个")
+
+    if cls_name in ("SmilesTransformerModel", "SmilesTransformerForwardModel",
+                    "RetroChimeraDeNovoModel", "ForwardChimeraDeNovoModel"):
+        need_unique((".ckpt", ".pt", ".pth"), "模型权重")
+        need_unique((".txt",), "词表文件（vocab.txt）")
+    elif cls_name in ("TemplateLocalizationModel", "TemplateClassificationModel",
+                      "BasicTemplateClassificationModel", "RetroChimeraEditModel"):
+        need_unique((".ckpt", ".pt", ".pth"), "模型权重")
+        if "template_lib.json" not in lows:
+            probs.append(f"子目录 {subdir or '(根目录)'} 缺少规则库 template_lib.json")
+    return probs
+
+
+def _validate_template_lib(raw: bytes, where: str) -> List[str]:
+    """抽样校验 template_lib.json（JSON Lines：每行含 smarts / rule_id）。"""
+    text = raw.decode("utf-8", "replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return [f"{where}/template_lib.json 为空"]
+    probs: List[str] = []
+    for idx, line in enumerate(lines[:3], 1):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            probs.append(f"{where}/template_lib.json 第 {idx} 行不是合法 JSON（规则库可能损坏）")
+            break
+        if not isinstance(obj, dict) or "smarts" not in obj or "rule_id" not in obj:
+            probs.append(f"{where}/template_lib.json 第 {idx} 行缺少 smarts / rule_id 字段（规则库格式不符）")
+            break
+    return probs
+
+
+def _validate_models_json(zf: zipfile.ZipFile, rel_to_info: Dict[str, zipfile.ZipInfo],
+                          rel_names: List[str]) -> Dict[str, Any]:
+    """解析并校验 models.json：类名、权重列表、子目录与子模型文件。"""
+    out: Dict[str, Any] = {"problems": [], "warnings": [], "classes": {}, "subdirs": []}
+    probs: List[str] = out["problems"]
+    warns: List[str] = out["warnings"]
+    info = rel_to_info.get("models.json")
+    if info is None:
+        probs.append("压缩包根目录缺少 models.json")
+        return out
+    if int(info.file_size or 0) > _MODELS_JSON_MAX_BYTES:
+        probs.append(f"models.json 过大（{int(info.file_size or 0) / 1048576:.1f} MB），疑似损坏")
+        return out
+    try:
+        raw = _read_zip_member(zf, info, _MODELS_JSON_MAX_BYTES)
+        if len(raw) > _MODELS_JSON_MAX_BYTES:
+            probs.append("models.json 超过 8 MB 上限")
+            return out
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError as exc:
+        probs.append(f"models.json 不是合法 JSON：{str(exc)[:120]}")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        probs.append(f"无法读取 models.json：{str(exc)[:120]}")
+        return out
+    if not isinstance(data, dict) or not data:
+        probs.append("models.json 内容格式不正确（应为 {子模型目录: [类名, 权重列表]}）")
+        return out
+    subs = set()
+    for key, val in data.items():
+        if not isinstance(key, str) or not key or "/" in key or "\\" in key or key in (".", ".."):
+            probs.append(f"models.json 含非法子模型目录名：{key!r}")
+            continue
+        subs.add(key)
+        if not (isinstance(val, list) and len(val) == 2):
+            probs.append(f"models.json 中 {key} 的值格式不正确（应为 [类名, 权重列表]）")
+            continue
+        cls_name, weights = val[0], val[1]
+        if not isinstance(cls_name, str) or cls_name not in _REVERSE_MODEL_CLASSES:
+            probs.append(f"models.json 中 {key} 引用了未知模型类：{cls_name!r}（可用：{'、'.join(sorted(_REVERSE_MODEL_CLASSES))}）")
+            continue
+        out["classes"][key] = cls_name
+        if isinstance(weights, list):
+            if not weights or not all(isinstance(w, (int, float)) and not isinstance(w, bool) for w in weights):
+                probs.append(f"models.json 中 {key} 的权重列表为空或含非数字项")
+        elif isinstance(weights, str):
+            if not _parse_sums(weights):
+                probs.append(f"models.json 中 {key} 的权重不是有效数字列表")
+        else:
+            probs.append(f"models.json 中 {key} 的权重应为数字列表")
+        prefix = key + "/"
+        if not any(n.startswith(prefix) for n in rel_names):
+            probs.append(f"models.json 引用了子模型目录 {key}/，但压缩包内不存在该目录")
+            continue
+        out["subdirs"].append(key)
+        probs.extend(_validate_subdir("reverse", cls_name, rel_names, key))
+        if cls_name in ("TemplateLocalizationModel", "TemplateClassificationModel",
+                        "BasicTemplateClassificationModel", "RetroChimeraEditModel"):
+            lib = rel_to_info.get(key + "/template_lib.json")
+            if lib is not None:
+                try:
+                    raw_lib = _read_zip_member(zf, lib, _RULEBASE_MAX_PREVIEW)
+                    probs.extend(_validate_template_lib(raw_lib, key))
+                except Exception as exc:  # noqa: BLE001
+                    probs.append(f"无法读取 {key}/template_lib.json：{str(exc)[:80]}")
+    if out["subdirs"] and "smiles_transformer" not in subs and "template_localization" not in subs:
+        warns.append("models.json 未包含 smiles_transformer / template_localization 这两个标准子模型，请确认模型包是否正确")
+    return out
+
+
+def _validate_forward_root(rel_names: List[str]) -> List[str]:
+    """校验正向模型包（根目录应唯一 combined.ckpt 与唯一 vocab.txt）。"""
+    probs: List[str] = []
+    roots = [n for n in rel_names if "/" not in n]
+    ck = [n for n in roots if n.lower().endswith((".ckpt", ".pt", ".pth"))]
+    txt = [n for n in roots if n.lower().endswith(".txt")]
+    if not ck:
+        probs.append("正向模型包缺少权重文件（应包含 combined.ckpt / *.pt / *.pth）")
+    elif len(ck) > 1:
+        probs.append("正向模型包有多个权重文件（" + "、".join(ck[:4]) + "），加载器要求唯一一个 *.ckpt")
+    if not txt:
+        probs.append("正向模型包缺少词表文件 vocab.txt（加载器要求唯一的 *.txt）")
+    elif len(txt) > 1:
+        probs.append("正向模型包有多个 *.txt 文件（" + "、".join(txt[:4]) + "），加载器要求唯一词表")
+    return probs
+
+
+def _content_checks(zip_path: Path, scan: Dict[str, Any], key: str, kind: str) -> Dict[str, Any]:
+    """打开压缩包做结构内容校验（models.json / 子模型文件 / 正向词表）。"""
+    out: Dict[str, Any] = {"problems": [], "warnings": [], "classes": {}}
+    with zipfile.ZipFile(zip_path) as zf:
+        if kind == "forward":
+            out["problems"] = _validate_forward_root(scan["names"])
+        else:
+            res = _validate_models_json(zf, scan["rel_to_info"], scan["names"])
+            out["problems"] = res["problems"]
+            out["warnings"] = res["warnings"]
+            out["classes"] = res["classes"]
+    return out
+
+
+def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
     """导入前同步校验（不修改磁盘）；返回识别结果与计划，校验失败抛 ImportError_。"""
     dm = _download_module()
     src = Path(str(zip_path or "").strip().strip('"')).expanduser()
@@ -270,11 +495,61 @@ def prepare(zip_path: str, key: str = "", force: bool = False) -> Dict[str, Any]
             raise ImportError_(
                 f"压缩包内容与 {key} 不匹配：未在压缩包内找到 models.json，请确认是否选错了模型包",
                 "WRONG_CONTENT", 422)
+    # 深度结构校验：models.json 类名/权重列表、子模型目录、权重/词表/规则库文件唯一性、正向词表
+    content = _content_checks(src, scan, key, kind)
+    if content["problems"]:
+        raise ImportError_(
+            "压缩包内容校验未通过：" + "；".join(content["problems"][:6]),
+            "WRONG_CONTENT", 422)
+    # 磁盘余量（解压到目标目录旁的临时目录，再原子替换）
+    try:
+        disk = shutil.disk_usage(str(target.parent))
+        free = int(disk.free)
+    except OSError:
+        free = 0
+    need = int(scan["bytes_total"]) + _DISK_MARGIN_BYTES
+    if free and free < need:
+        raise ImportError_(
+            f"目标磁盘空间不足：解压需要约 {need / 1073741824:.1f} GB（含 0.5 GB 余量），"
+            f"当前可用 {free / 1073741824:.1f} GB（{target.parent}）",
+            "NO_SPACE", 400)
+    # 可选严格 MD5：与官方 zip 的 MD5 比对（默认不强制，允许自建/重打包）
+    md5_check: Dict[str, Any] = {"mode": "skipped", "expected": str(meta.get("md5") or ""), "actual": ""}
+    if strict_md5:
+        expected = str(meta.get("md5") or "").strip().lower()
+        if expected:
+            actual = str(dm.md5_of(src) or "").lower()
+            md5_check.update(mode="verified", actual=actual)
+            if actual != expected:
+                raise ImportError_(
+                    f"压缩包 MD5 与官方不一致（期望 {expected[:12]}…，实际 {actual[:12]}…），"
+                    "文件可能损坏或不是官方包；如确认是自己重新打包的，可关闭「严格校验官方 MD5」后重试",
+                    "MD5_MISMATCH", 422)
+        else:
+            md5_check.update(mode="unavailable")
     installed = bool(dm.is_installed(target, kind))
     if installed and not force:
         raise ImportError_(
             f"{key} 已安装（{target}）；如需覆盖重装请勾选「覆盖已安装模型」后重试",
             "ALREADY_INSTALLED", 409)
+    checks: List[Dict[str, Any]] = []
+
+    def _add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    _add("路径", True, str(src))
+    _add("压缩包结构", True,
+         f"{len(scan['names'])} 个文件，解压后约 {scan['bytes_total'] / 1048576:.1f} MB（压缩比 {scan['ratio']:.1f}x）")
+    _add("内容结构", True,
+         ("正向模型：权重 + 词表齐全" if kind == "forward"
+          else "models.json 合法，子模型：" + "、".join(f"{k}→{v}" for k, v in (content.get("classes") or {}).items())))
+    _add("磁盘余量", True,
+         f"可用 {free / 1073741824:.1f} GB，需要约 {need / 1073741824:.1f} GB（{target.parent}）")
+    if strict_md5:
+        _add("官方 MD5", md5_check["mode"] != "unavailable",
+             {"verified": "与官方 MD5 一致", "unavailable": "该模型未登记官方 MD5，跳过比对"}.get(md5_check["mode"], "跳过"))
+    else:
+        _add("官方 MD5", True, "未启用严格校验（允许自建/重打包）")
     return {
         "key": key,
         "label": str(meta.get("label") or key),
@@ -287,17 +562,68 @@ def prepare(zip_path: str, key: str = "", force: bool = False) -> Dict[str, Any]
         "bytes_total": int(scan["bytes_total"]),
         "installed": installed,
         "force": bool(force),
+        "strict_md5": bool(strict_md5),
+        "md5": md5_check,
+        "checks": checks,
+        "problems": [],
+        "warnings": list(content.get("warnings") or []),
+        "classes": content.get("classes") or {},
     }
 
 
+def check(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
+    """只读预检（供 /admin/api/models/import/check 调用）：永不抛 ImportError_，问题放入 problems。"""
+    try:
+        plan = prepare(zip_path, key, force, strict_md5)
+    except ImportError_ as exc:
+        return {
+            "ok": False,
+            "ok_import": False,
+            "source": str(zip_path or ""),
+            "key": str(key or ""),
+            "problems": [exc.message],
+            "warnings": [],
+            "checks": [],
+            "code": exc.code,
+            "status": exc.status,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "ok_import": False,
+            "source": str(zip_path or ""),
+            "key": str(key or ""),
+            "problems": [f"预检失败：{str(exc)[:200] or type(exc).__name__}"],
+            "warnings": [],
+            "checks": [],
+            "code": "CHECK_FAILED",
+            "status": 500,
+        }
+    busy = False
+    with _STATE_LOCK:
+        busy = bool(_STATE["running"])
+    out = dict(plan)
+    out.update({
+        "ok": True,
+        "ok_import": True,
+        "problems": [],
+        "already_running": busy,
+        "code": "",
+        "status": 200,
+    })
+    if busy:
+        out["warnings"] = list(out.get("warnings") or []) + ["已有模型导入任务正在运行，需等待完成后再开始导入"]
+    return out
+
+
 # --------------------------------------------------------------------------- 执行
-def start(zip_path: str, key: str = "", force: bool = False) -> Dict[str, Any]:
+def start(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
     """同步完成校验后启动后台解压线程；返回任务状态初始快照。"""
     global _THREAD
     with _STATE_LOCK:
         if _STATE["running"]:
             raise ImportError_("已有模型导入任务在运行，请等待完成", "IMPORT_BUSY", 409)
-    plan = prepare(zip_path, key, force)
+    plan = prepare(zip_path, key, force, strict_md5)
     _CANCEL.clear()
     _set(running=True, key=plan["key"], label=plan["label"], dirname=plan["dirname"],
          source=plan["source"], target=plan["target"], phase="preparing", percent=1.0,
@@ -307,6 +633,8 @@ def start(zip_path: str, key: str = "", force: bool = False) -> Dict[str, Any]:
          started_at=time.time(), done_at=0.0, logs=[])
     _log(f"开始导入模型 {plan['key']} ← {plan['source']}（{plan['zip_bytes'] / 1048576:.1f} MB，"
          f"{plan['files_total']} 个文件）")
+    if plan.get("md5", {}).get("mode") == "verified":
+        _log("官方 MD5 校验通过：" + str(plan["md5"].get("actual") or "")[:12] + "…")
     th = threading.Thread(target=_worker, args=(plan,), name="model-import", daemon=True)
     _THREAD = th
     th.start()
@@ -448,3 +776,8 @@ def cancel_sync(timeout: float = 10.0) -> Dict[str, Any]:
     if th is not None and th.is_alive():
         th.join(timeout=timeout)
     return status()
+
+
+def needs_models_running_check(loaded_keys: List[str], key: str) -> bool:
+    """辅助：目标模型正在运行/加载时不允许覆盖安装（由路由层传入 loaded_keys）。"""
+    return bool(loaded_keys) and str(key) in (loaded_keys or [])

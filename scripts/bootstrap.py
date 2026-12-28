@@ -719,6 +719,10 @@ def detect_gpu() -> Dict[str, Any]:
             info["reason"] = "nvidia-smi 不可用，将安装 CPU 版"
             return info
         cuda_match = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", text)
+        if not cuda_match:
+            # 新版驱动（NVIDIA-SMI 5xx/6xx）改为 "CUDA UMD Version: x.y" / "CUDA Driver Version: x.y"
+            cuda_match = re.search(
+                r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)", text)
         if cuda_match:
             info["cuda"] = cuda_match.group(1)
         q = subprocess.run(
@@ -3022,13 +3026,24 @@ def pick_mirror_index() -> str:
 _GPU_PKG_PYG = ("torch-scatter", "torch-sparse", "torch-cluster")
 _GPU_PKG_TORCH_RE = re.compile(r"^2\.2\.2\+(cu\d+)$", re.I)
 _GPU_PKG_VISION_RE = re.compile(r"^0\.17\.2\+(cu\d+)$", re.I)
+# 离线 GPU 包预检的安全阈值（防解压炸弹 / 磁盘写满）：wheel 自身是压缩包，正常压缩比约 1.0。
+_GPU_PKG_MAX_TOTAL_BYTES = 6 * 1024 * 1024 * 1024    # 全部 wheel 解压前体积上限
+_GPU_PKG_MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024     # 单个 wheel 体积上限
+_GPU_PKG_MAX_RATIO = 20.0                            # 压缩比上限（仅对 >1GB 的包生效）
+_GPU_PKG_DISK_FACTOR = 2.2                           # 安装到 site-packages 后约为 wheel 的 2.2 倍（torch 还含共享库展开）
+_GPU_PKG_DISK_MARGIN = 300 * 1024 * 1024             # 额外余量
+_GPU_PKG_SHA256_NAMES = ("SHA256SUMS", "SHA256SUMS.txt")
 
 
 def _wheel_parse(filename: str) -> Optional[Dict[str, Any]]:
-    """解析 wheel 文件名（PEP 427）：name-version(-build)-python-abi-platform.whl。"""
-    if not filename.lower().endswith(".whl"):
+    """解析 wheel 文件名（PEP 427）：name-version(-build)-python-abi-platform.whl。
+
+    兼容文件名被 URL 编码的情况（如 `2.2.2%2Bcu121` → `2.2.2+cu121`）。
+    """
+    if not str(filename).lower().endswith(".whl"):
         return None
-    parts = filename[:-4].split("-")
+    base = urllib.parse.unquote(Path(str(filename).replace("\\", "/")).name)
+    parts = base[:-4].split("-")
     if len(parts) == 6:
         name, ver, build = parts[0], parts[1], parts[2]
     elif len(parts) == 5:
@@ -3289,6 +3304,338 @@ def _plan_gpu_install(wheels: List[Path], installed: Dict[str, str]) -> Dict[str
     }
 
 
+def _gpu_pkg_disk_target() -> Path:
+    """离线 GPU 包安装后占用的磁盘位置（用于校验剩余空间）。"""
+    return RUNTIME_DIR if RUNTIME_DIR.is_dir() else ROOT
+
+
+def _parse_gpu_manifest(raw: Any, name: str) -> Dict[str, Any]:
+    """解析 SHA256SUMS 清单文本（每行 `<64位hex>  <文件名>`，支持 * 前缀与引号）。"""
+    text = raw.decode("utf-8-sig", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    entries: Dict[str, str] = {}
+    bad: List[str] = []
+    for ln, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            bad.append(str(ln))
+            continue
+        fname = parts[1].strip().strip('"')
+        if fname.startswith("*"):
+            fname = fname[1:]
+        entries[Path(fname.replace("\\", "/")).name] = parts[0].lower()
+    return {"name": name, "entries": entries, "bad_lines": bad}
+
+
+def _find_gpu_manifest(source: Path) -> Optional[Dict[str, Any]]:
+    """查找安装包内的 SHA256SUMS / SHA256SUMS.txt（zip 内或目录内）；没有返回 None。"""
+    limit = 2 * 1024 * 1024
+    try:
+        if source.is_dir():
+            for p in source.rglob("*"):
+                if p.is_file() and p.name.upper() in ("SHA256SUMS", "SHA256SUMS.TXT"):
+                    if p.stat().st_size > limit:
+                        return {"name": p.name, "entries": {}, "bad_lines": [], "error": "校验清单文件过大"}
+                    return _parse_gpu_manifest(p.read_bytes(), p.name)
+            return None
+        with zipfile.ZipFile(source) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                base = Path(info.filename.replace("\\", "/")).name
+                if base.upper() in ("SHA256SUMS", "SHA256SUMS.TXT"):
+                    if int(info.file_size or 0) > limit:
+                        return {"name": base, "entries": {}, "bad_lines": [], "error": "校验清单文件过大"}
+                    return _parse_gpu_manifest(zf.read(info), base)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _zip_entry_sha256(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    """流式计算 zip 内单个条目的 SHA256。"""
+    import hashlib
+
+    h = hashlib.sha256()
+    with zf.open(info) as fh:
+        while True:
+            _check_cancel()
+            buf = fh.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _verify_gpu_pkg_manifest(manifest: Dict[str, Any], wheel_items: List[Dict[str, Any]],
+                             deep: bool = True) -> List[str]:
+    """按清单校验 wheel（结构覆盖 + 可选 SHA256 逐文件比对）；返回问题列表。"""
+    problems: List[str] = []
+    if manifest.get("error"):
+        return [f"{manifest.get('name') or 'SHA256SUMS'}：{manifest['error']}"]
+    name = str(manifest.get("name") or "SHA256SUMS")
+    bad = manifest.get("bad_lines") or []
+    if bad:
+        problems.append(f"{name} 第 {', '.join(bad[:5])} 行格式不合法（应为「<sha256>  <文件名>」）")
+    entries = manifest.get("entries") or {}
+    uncovered = [str(w["file"]) for w in wheel_items if str(w["file"]) not in entries]
+    if uncovered:
+        problems.append(f"{name} 未覆盖以下 wheel：" + "、".join(uncovered[:6]) +
+                        (" 等" if len(uncovered) > 6 else ""))
+    if not deep:
+        return problems
+    for item in wheel_items:
+        exp = entries.get(str(item["file"]))
+        if not exp:
+            continue
+        try:
+            if item.get("path") is not None:
+                got = _sha256_file(Path(item["path"]))
+            elif item.get("zf") is not None and item.get("info") is not None:
+                got = _zip_entry_sha256(item["zf"], item["info"])
+            else:
+                continue
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{item['file']}：无法读取（{str(exc)[:120]}）")
+            continue
+        if got.lower() != str(exp).lower():
+            problems.append(
+                f"{item['file']}：SHA256 不匹配（清单 {str(exp)[:16]}…，实际 {got[:16]}…），文件可能损坏")
+    return problems
+
+
+def check_gpu_package(source: str, deep: bool = True) -> Dict[str, Any]:
+    """只读预检离线 GPU 安装包（zip 或 wheel 目录），不修改任何文件、不联网。
+
+    校验项：路径 → 压缩包完整/路径穿越/解压炸弹 → 磁盘余量 → 可选 SHA256SUMS 清单
+    （覆盖全部 wheel，deep 时逐文件比对哈希）→ wheel 标签与版本矩阵（torch 2.2.2+cu121、
+    torchvision 0.17.2+cu121、PyG 三件套 +pt22cu121，或当前环境已装匹配 GPU 版 PyG）。
+    永不抛异常（取消除外）：返回 {ok, problems, warnings, checks, wheels, plan, ...}，
+    供管理后台同步展示（POST /admin/api/environment/gpu-package/check）。
+    """
+    out: Dict[str, Any] = {
+        "ok": False, "source": "", "kind": "", "problems": [], "warnings": [],
+        "checks": [], "wheels": [], "plan": {}, "total_mb": 0.0,
+        "disk_free_gb": 0.0, "need_gb": 0.0, "sha256_manifest": "",
+    }
+    problems: List[str] = out["problems"]
+    warnings: List[str] = out["warnings"]
+    checks: List[Dict[str, Any]] = out["checks"]
+
+    def add_check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    raw = str(source or "").strip().strip('"')
+    if not raw:
+        problems.append("请先选择或填写 GPU 安装包（.zip 或 wheel 目录）路径")
+        add_check("路径", False, "未填写路径")
+        return out
+    src = Path(raw).expanduser()
+    out["source"] = str(src)
+    if not src.exists():
+        problems.append("找不到 GPU 安装包：" + str(src))
+        add_check("路径", False, "文件或目录不存在")
+        return out
+    if src.is_dir():
+        out["kind"] = "dir"
+    elif src.is_file():
+        out["kind"] = "zip"
+    else:
+        problems.append("不是有效的文件或目录：" + str(src))
+        add_check("路径", False, "既不是文件也不是目录")
+        return out
+    if out["kind"] == "zip" and src.suffix.lower() != ".zip":
+        problems.append("GPU 安装包仅支持 .zip（内含 .whl）或包含 .whl 的目录：" + str(src))
+        add_check("路径", False, "后缀不是 .zip")
+        return out
+    add_check("路径", True, ("目录 " if out["kind"] == "dir" else "压缩包 ") + str(src))
+
+    # 1) 收集 wheel 条目（zip 内或目录内），并做结构与规模检查
+    wheel_items: List[Dict[str, Any]] = []
+    zf: Optional[zipfile.ZipFile] = None
+    try:
+        if out["kind"] == "zip":
+            try:
+                zf = zipfile.ZipFile(src)
+            except zipfile.BadZipFile:
+                problems.append("文件不是有效的 zip 压缩包（可能下载不完整或已损坏）")
+                add_check("压缩包结构", False, "不是有效的 zip 文件")
+                return out
+            except OSError as exc:
+                problems.append(f"无法读取压缩包：{exc}")
+                add_check("压缩包结构", False, "无法读取文件")
+                return out
+            infos = zf.infolist()
+            if not infos:
+                problems.append("压缩包是空的")
+                add_check("压缩包结构", False, "压缩包为空")
+                return out
+            names = [i.filename.replace("\\", "/") for i in infos]
+            bad = [n for n in names if n.startswith("/") or ".." in Path(n).parts]
+            if bad:
+                problems.append("压缩包包含非法路径：" + bad[0])
+            wheel_infos = [i for i in infos if i.filename.lower().endswith(".whl") and not i.is_dir()]
+            if not wheel_infos:
+                if any(n.endswith("torch/__init__.py") or "/torch/__init__.py" in n
+                       or n.endswith("torch/version.py") or "/torch/lib/" in n for n in names):
+                    problems.append(
+                        "这个 zip 是已安装好的 GPU 包目录树（类似原项目的 gpu-pkgs.zip：内含 torch/ 等模块而非 .whl），"
+                        "且原项目的包是 cp39 编译，与本节点运行时（Python 3.10）不兼容，无法导入。"
+                        "请准备包含 cp310 wheel 的 GPU 安装包（torch 2.2.2+cu121、torchvision 0.17.2+cu121 与 "
+                        "torch_scatter / torch_sparse / torch_cluster 的 +pt22cu121 wheel）。")
+                else:
+                    problems.append("压缩包内没有 .whl 文件；GPU 安装包应包含 torch、torchvision 与 PyG 扩展的 .whl 轮子")
+                add_check("压缩包结构", False, "压缩包内没有可用的 .whl 文件")
+                return out
+            seen: Dict[str, int] = {}
+            for info in wheel_infos:
+                raw_name = info.filename.replace("\\", "/")
+                base = Path(raw_name).name
+                size = max(0, int(info.file_size or 0))
+                if raw_name.startswith("/") or ".." in Path(raw_name).parts:
+                    # 非法路径条目本身就是问题，不参与后续兼容性判断（解压时会被拒绝）
+                    continue
+                if base in seen:
+                    warnings.append(f"压缩包内有重名 wheel，安装时只使用第一个：{base}")
+                    continue
+                seen[base] = size
+                wheel_items.append({"file": base, "size": size, "info": info, "path": None,
+                                    "compress": max(0, int(info.compress_size or 0))})
+            if not wheel_items:
+                problems.append("压缩包内没有可用的 .whl 文件（可能全部位于非法路径下）")
+                add_check("压缩包结构", False, "没有可用的 .whl 文件")
+                return out
+            total = sum(int(w["size"]) for w in wheel_items)
+            ratio = float(total) / max(1, sum(int(w.get("compress") or 0) for w in wheel_items))
+            out["total_mb"] = round(total / 1048576.0, 1)
+            oversized = [w["file"] for w in wheel_items if int(w["size"]) > _GPU_PKG_MAX_FILE_BYTES]
+            if oversized:
+                problems.append("wheel 体积异常（单文件超过 4GB）：" + "、".join(oversized[:3]) + "，疑似损坏或解压炸弹")
+            if total > _GPU_PKG_MAX_TOTAL_BYTES:
+                problems.append(f"压缩包内 wheel 解压后合计 {out['total_mb']:.1f} MB，超过上限 6144 MB，拒绝解压")
+            if total > 1024 * 1024 * 1024 and ratio > _GPU_PKG_MAX_RATIO:
+                problems.append(f"压缩比异常（{ratio:.1f}x），疑似解压炸弹：压缩包只有 {src.stat().st_size / 1048576:.1f} MB，"
+                                f"却声明解压出 {out['total_mb']:.1f} MB")
+            if not problems:
+                add_check("压缩包结构", True, f"{len(wheel_items)} 个 wheel，合计 {out['total_mb']:.1f} MB")
+            manifest = _find_gpu_manifest(src)
+        else:
+            all_wheels = sorted(p for p in src.rglob("*.whl") if p.is_file())
+            if not all_wheels:
+                if any(src.glob("**/torch/__init__.py")) or (src / "torch" / "__init__.py").is_file():
+                    problems.append(
+                        "这是已安装好的 GPU 包目录树（含 torch/ 等模块，类似原项目的 gpu-pkgs），并非 wheel 安装包；"
+                        "且原项目的包编译于其它 Python 版本（如 cp39），无法用于当前运行时。"
+                        "请导入包含 cp310 wheel 的 zip 或目录。")
+                else:
+                    problems.append("目录内没有找到任何 .whl 文件：" + str(src))
+                add_check("压缩包结构", False, "目录内没有可用的 .whl 文件")
+                return out
+            seen = {}
+            for p in all_wheels:
+                if p.name in seen:
+                    problems.append(f"目录内有重名 wheel（不同子目录）：{p.name}，无法确定使用哪一个")
+                    continue
+                seen[p.name] = p.stat().st_size
+                wheel_items.append({"file": p.name, "size": p.stat().st_size, "info": None,
+                                    "path": str(p), "compress": 0})
+            total = sum(int(w["size"]) for w in wheel_items)
+            out["total_mb"] = round(total / 1048576.0, 1)
+            oversized = [w["file"] for w in wheel_items if int(w["size"]) > _GPU_PKG_MAX_FILE_BYTES]
+            if oversized:
+                problems.append("wheel 体积异常（单文件超过 4GB）：" + "、".join(oversized[:3]))
+            if total > _GPU_PKG_MAX_TOTAL_BYTES:
+                problems.append(f"目录内 wheel 合计 {out['total_mb']:.1f} MB，超过上限 6144 MB")
+            if not problems:
+                add_check("压缩包结构", True, f"{len(wheel_items)} 个 wheel，合计 {out['total_mb']:.1f} MB")
+            manifest = _find_gpu_manifest(src)
+
+        # 2) 磁盘余量（解压临时目录 + 安装到 site-packages，约 wheel 体积的 2.2 倍 + 余量）
+        disk_target = _gpu_pkg_disk_target()
+        free = 0
+        try:
+            free = int(shutil.disk_usage(str(disk_target)).free)
+        except OSError:
+            free = 0
+        need = int(total * _GPU_PKG_DISK_FACTOR) + _GPU_PKG_DISK_MARGIN
+        out["disk_free_gb"] = round(free / 1073741824.0, 1)
+        out["need_gb"] = round(need / 1073741824.0, 1)
+        if free and free < need:
+            problems.append(f"磁盘空间不足：安装后预计需要约 {out['need_gb']:.1f} GB，当前可用 {out['disk_free_gb']:.1f} GB"
+                            f"（{disk_target}）")
+            add_check("磁盘余量", False, f"可用 {out['disk_free_gb']:.1f} GB，需要约 {out['need_gb']:.1f} GB")
+        else:
+            add_check("磁盘余量", True, f"可用 {out['disk_free_gb']:.1f} GB，需要约 {out['need_gb']:.1f} GB")
+
+        # 3) 可选 SHA256SUMS 清单（结构覆盖 + deep 时逐文件比对）
+        if manifest is None:
+            out["sha256_manifest"] = "absent"
+            add_check("SHA256 清单", True, "未提供 SHA256SUMS（可选；有清单时会做逐文件哈希校验）")
+        else:
+            m_problems = _verify_gpu_pkg_manifest(manifest, wheel_items, deep=deep)
+            if m_problems:
+                out["sha256_manifest"] = "invalid"
+                problems.extend(m_problems)
+                add_check("SHA256 清单", False, f"{manifest.get('name') or 'SHA256SUMS'} 校验未通过")
+            else:
+                out["sha256_manifest"] = "verified"
+                add_check("SHA256 清单", True,
+                          f"{manifest.get('name') or 'SHA256SUMS'} 已覆盖全部 {len(wheel_items)} 个 wheel"
+                          + ("，逐文件 SHA256 校验通过" if deep else ""))
+
+        # 4) wheel 文件名 / 标签 / 版本矩阵（复用安装时的同一套规划逻辑）
+        paths_for_plan = [Path(w["path"]) if w.get("path") else Path(w["file"]) for w in wheel_items]
+        infos_parsed: List[Dict[str, Any]] = []
+        for w in wheel_items:
+            info = _wheel_parse(str(w["file"]))
+            if info is None:
+                problems.append(f"{w['file']}：不是标准 wheel 文件名")
+                continue
+            ok_tag, why = _wheel_tag_check(info)
+            if not ok_tag:
+                problems.append(f"{w['file']}：{why}")
+            infos_parsed.append({"file": w["file"], "name": info["name"], "version": info["version"],
+                                 "mb": round(int(w["size"]) / 1048576.0, 1)})
+        out["wheels"] = infos_parsed
+        if not problems:
+            has_pyg = any((_wheel_parse(str(w["file"])) or {}).get("norm") in _GPU_PKG_PYG for w in wheel_items)
+            installed: Dict[str, str] = {}
+            if not has_pyg:
+                py = runtime_python()
+                if py is not None:
+                    installed = _installed_dist_versions(py, list(_GPU_PKG_PYG))
+            try:
+                plan = _plan_gpu_install(paths_for_plan, installed)
+                out["plan"] = {k: plan.get(k) for k in ("torch", "torchvision", "cuda", "pyg", "specs")}
+                specs = plan.get("specs") or []
+                add_check("wheel 兼容性与版本", True, "确定安装：" + "、".join(str(s) for s in specs))
+            except RuntimeError as exc:
+                msg = str(exc)
+                problems.extend([ln.strip() for ln in msg.splitlines() if ln.strip()][:8])
+                add_check("wheel 兼容性与版本", False, "wheel 版本或平台标签不匹配（详见问题列表）")
+        else:
+            add_check("wheel 兼容性与版本", False, "前置校验未通过，已跳过")
+        out["ok"] = not problems
+        return out
+    except InstallCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"预检 GPU 安装包时出错：{str(exc)[:300] or type(exc).__name__}")
+        add_check("预检", False, "内部错误")
+        out["ok"] = False
+        return out
+    finally:
+        if zf is not None:
+            try:
+                zf.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def install_gpu_package(source: str) -> int:
     """离线导入 GPU 安装包（bootstrap.py --install-gpu-package <zip|目录>）。
 
@@ -3323,12 +3670,31 @@ def install_gpu_package(source: str) -> int:
         log("本机 GPU 检测：" + json.dumps(gpu, ensure_ascii=False))
         if not gpu.get("available"):
             log("提示：当前未检测到可用 NVIDIA GPU；仍会安装 GPU 版 PyTorch，但 torch.cuda.is_available() 可能为 False")
+        # 同步预检（与 /admin/api/environment/gpu-package/check 同一套逻辑）：
+        # 压缩包结构 / 路径穿越 / 解压炸弹 / 磁盘余量 / SHA256SUMS 清单 / wheel 版本矩阵。
+        # 这里 deep=False 只做清单结构校验；实际文件 SHA256 在解压后按写入磁盘的文件比对，
+        # 避免对 GB 级 zip 重复解压两遍。
+        chk = check_gpu_package(str(src), deep=False)
+        _check_cancel()
+        for cname, cok, cdet in [(c["name"], c["ok"], c["detail"]) for c in chk.get("checks") or []]:
+            log("预检 · " + cname + "：" + ("通过" if cok else "未通过") + ("（" + cdet + "）" if cdet else ""))
+        if not chk.get("ok"):
+            raise RuntimeError("GPU 安装包校验未通过：\n  " + "\n  ".join(chk.get("problems") or ["未知问题"]))
+        src_manifest = _find_gpu_manifest(src)
         tmp_root.mkdir(parents=True, exist_ok=True)
         wheel_dir, wheels = _prepare_gpu_wheels(src, tmp_root)
         _check_cancel()
         set_state(percent=30.0, step="校验 GPU 安装包",
                   detail=f"已收集 {len(wheels)} 个 wheel，正在校验版本与平台标签")
         log("已收集 wheel：" + ", ".join(w.name for w in wheels[:10]) + (" ..." if len(wheels) > 10 else ""))
+        # SHA256SUMS 清单：按解压后的实际文件逐文件校验（目录模式同时覆盖源目录内的清单）
+        manifest = _find_gpu_manifest(wheel_dir) or src_manifest
+        if manifest is not None:
+            final_items = [{"file": w.name, "path": str(w)} for w in wheels]
+            m_problems = _verify_gpu_pkg_manifest(manifest, final_items, deep=True)
+            if m_problems:
+                raise RuntimeError("GPU 安装包 SHA256 校验未通过：\n  " + "\n  ".join(m_problems))
+            log("SHA256SUMS 逐文件校验通过：" + str(manifest.get("name") or "SHA256SUMS"))
         installed: Dict[str, str] = {}
         has_pyg_wheels = any((_wheel_parse(w.name) or {}).get("norm") in _GPU_PKG_PYG for w in wheels)
         if not has_pyg_wheels:
@@ -3669,7 +4035,16 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=18081, help="演练模式使用的端口（默认 18081）")
     ap.add_argument("--switch-torch", choices=["cpu", "gpu"], help="按需切换 PyTorch 变体后退出（gpu=装 CUDA 版；cpu=卸载 GPU 版回到 CPU）")
     ap.add_argument("--install-gpu-package", default="", help="由管理后台调用：离线导入 GPU 安装包（包含 cp310 GPU wheel 的 .zip 或目录）后退出")
+    ap.add_argument("--check-gpu-package", default="", help="只读预检 GPU 安装包（zip 或 wheel 目录），输出 JSON 后退出")
+    ap.add_argument("--no-deep", action="store_true", help="--check-gpu-package 时跳过逐文件 SHA256 计算（只校验清单结构与覆盖）")
     args = ap.parse_args()
+    if args.check_gpu_package:
+        try:
+            res = check_gpu_package(args.check_gpu_package, deep=not args.no_deep)
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "problems": ["预检失败：" + str(exc)[:300]], "warnings": [], "checks": []}
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if args.switch_torch:
         BOOT_DIR.mkdir(parents=True, exist_ok=True)
         return switch_torch(args.switch_torch)

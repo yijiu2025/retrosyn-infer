@@ -981,3 +981,107 @@ function ensureShell() {
 1. `git pull` 后**重启网关/托盘进程**（`folder_picker.py` 是后端模块，旧进程内存里还是旧代码；`settings.js` 是静态文件随取随新，`/admin` 的静态资源已带 `Cache-Control: no-store`，普通刷新即可）；
 2. 浏览器 `Ctrl+F5` 强刷一次，再进「系统设置」→ 运行环境 → 导入离线 GPU 安装包 → 选择文件…，对话框会自动弹到最前；
 3. 若某次仍看不到弹窗，先按 `Alt+Tab` 或看任务栏是否有「选择文件」对话框（说明置前被系统前台锁拒绝了，重新点一次即可）。
+
+---
+
+## 15. 离线 GPU 包与模型 zip 导入的预检 · PyTorch 改为 CPU/GPU 双态切换并切换前检查设备与环境（2026-12-28）
+
+**用户反馈**：「导入离线 GPU 包或者其他有没有对包的验证」「补，模型导入也要检查，然后改回 CPU 版按钮应该做成 CPU 版本和 GPU 版的切换，切换前要先检查设备支不支持，环境完善没有。」
+
+本轮把「离线导入」和「PyTorch 变体切换」这两个会改 `runtime/` 的破坏性操作，全部改成**先只读检查、不通过就明示原因并阻止**。
+
+### 15.1 离线 GPU 包预检（`scripts/bootstrap.py`）
+
+- 新增 `check_gpu_package(source, deep=True)`：返回 `{ok, source, kind, checks[], problems[], warnings[], wheels[], plan, total_mb, disk_free_gb, need_gb, sha256_manifest}`。
+  - 支持 **zip** 与**目录**两种来源；`kind` 自动识别（wheel 集合 / 已安装目录树）。
+  - 挤压/炸弹防护：全部 wheel 体积上限 6 GB、单个 4 GB、压缩比上限 20（仅对 >1 GB 的包生效）；路径穿越、绝对路径、软链接条目直接拒绝。
+  - 解析 wheel 文件名（PEP 427，且兼容文件名被 URL 编码成 `2.2.2%2Bcu121` 的情况）：必须是 `cp310`，`torch` 必须 `2.2.2+cu121`、`torchvision` 必须 `0.17.2+cu121`，PyG 三件套（`torch-scatter/torch-sparse/torch-cluster`）必须是 `+pt22cu121` 标签。
+  - 磁盘余量按 `wheel 总大小 × 2.2 + 300 MB` 估算，不足直接判失败。
+  - 可选 `SHA256SUMS` / `SHA256SUMS.txt` 逐文件校验（存在才校验，不强制）；`deep=True` 时读取 zip 内每个 wheel 的 SHA256。
+  - 本机无可用 NVIDIA GPU（或驱动 CUDA < 12.1）时只作 **warning**，不阻断（允许在无 GPU 机器上提前导入，之后换卡即可用）。
+  - 解压后按实际文件再做一次 `deep=True` 复核，防止「预检后文件被替换 / 解压不完整」。
+- CLI 新增 `--check-gpu-package <path> [--no-deep]`，可离线手工预检。
+- 接口：`POST /admin/api/environment/gpu-package/check`（只读）；`POST /admin/api/environment/gpu-package` 在真正导入前先做一次服务端兜底 `deep=False` 预检，不通过直接返回错误码。
+
+### 15.2 模型 zip 导入预检（`app/services/model_import.py`）
+
+- 新增 `prepare(zip_path, key='', force=False, strict_md5=False)`（失败抛结构化 `ImportError_`，带 `code` 与 HTTP 状态码）与永不抛异常的 `check(...)`（返回 `{ok, code, status, problems, warnings, checks, ...plan, already_running}`）。
+- 检查项：
+  1. **来源**：空路径 `NO_SOURCE`、不存在 `SOURCE_NOT_FOUND`、是目录 `SOURCE_IS_DIR`、非 zip 文件 `NOT_ZIP` / 空包 `EMPTY_ZIP` / 损坏 `BAD_ZIP` / 读不了 `ZIP_UNREADABLE` / 非法路径 `BAD_ZIP_PATH`；
+  2. **安全阈值**：解压后单文件 16 GB、整体 32 GB、压缩比 120（`ZIP_BOMB`）；路径穿越 / 绝对路径 / 软链接一律拒绝；
+  3. **型号识别**：按归一化 key / dirname **长度降序**匹配（修复了 `forwardchimera_denovo_pistachio.zip` 先命中 `pistachio` 的老 bug），无法识别报 `UNKNOWN_MODEL`（422）；
+  4. **内容结构**：`models.json` 必须是 `{子目录: [类名, 权重列表]}` 且类名在白名单里（反向 `SmilesTransformerModel / TemplateLocalizationModel / TemplateClassificationModel / RetroChimeraModel / BasicTemplateClassificationModel / RetroChimeraDeNovoModel / RetroChimeraEditModel`；正向 `SmilesTransformerForwardModel / ForwardChimeraDeNovoModel`）；每个子目录必须满足加载器要求（`AbstractSmilesTransformerModel`：唯一 `*.ckpt` + 唯一 `*.txt`；`Template*`：唯一权重 + `template_lib.json`；正向包根目录 `combined.ckpt` + `vocab.txt`）；`template_lib.json` 按 JSON Lines 校验（`smarts/rule_id/rule_hash/name/n_support`，预览上限 2 MB）；不匹配报 `WRONG_CONTENT`（422）；
+  5. **磁盘余量**：解压后大小 + 512 MB 余量（`NO_SPACE`）；
+  6. **可选 MD5**：`strict_md5=True` 时与 `scripts/download_model.py::MODELS` 里的官方 md5 比对，不符报 `MD5_MISMATCH`（422）；
+  7. **已安装**：未勾选覆盖（`force=False`）且目标目录已存在报 `ALREADY_INSTALLED`（409）。
+- 接口：`POST /admin/api/models/import/check`（只读，供前端预检；额外校验目标模型是否正在运行 → `already_running`）；`POST /admin/api/models/import` 透传 `strict_md5`，服务端在 `start()` 里同样走 `prepare()` 兜底。
+
+### 15.3 PyTorch 切换器：单按钮 → CPU 版 / GPU 版 双态分段控件（`app/admin_ui/pages/settings.js` + `admin.css`）
+
+- 原「改回 CPU 版 / 安装 GPU 版」单按钮改为分段控件：`PyTorch 版本  [● CPU 版] [ GPU 版 ]`，当前态高亮并带「当前」标签；点另一态触发切换流程。未安装 PyTorch 时两态均可点（由切换检查判定能否安装），已装某版本时另一态按设备能力置灰。
+- 点击另一态后先调 `POST /admin/api/environment/torch/check`（`{variant, probe_net:true}`），在 `#torchCheckBox` 渲染逐项检查结果（通过 / 未通过 + 原因 + 提示）；**只要 `ok=false` 就弹窗列出全部问题并阻止切换**；`same`（已是目标版本）时只 toast「无需切换」；通过后 `confirm()` 展示 from→to、下载体积与警告，确认才调 `POST /admin/api/environment/torch`。
+- 进度轮询复用既有 `GET /admin/api/environment/torch`（`pollTorchSwitch`），切换中/完成后禁用切换器并刷新环境状态。
+
+### 15.4 切换前的只读检查（`app/api/routes/admin.py::_torch_switch_check`）
+
+`GET /admin/api/environment/torch/check?variant=&probe_net=` 与 `POST /admin/api/environment/torch/check`（`{variant, probe_net?}`）共用；非法 `variant` 返回 400 `INVALID_VARIANT`。检查项按顺序：
+
+| # | 检查项 | 说明 |
+| --- | --- | --- |
+| 1 | 当前版本 | `torch_probe.torch_module_info()`：GPU 版 / CPU 版 / 未安装 + 版本；`same=true` 时后续仍逐项检查但会提示「无需切换」 |
+| 2 | 任务互斥 | 补装运行环境 / PyTorch 切换 / 离线 GPU 包 / 模型 zip 导入 / 模型在线下载 任一在跑即失败（409 `ENV_TASK_BUSY`） |
+| 3 | 模型状态 | 有正在运行或加载中的模型即失败（409 `MODELS_RUNNING`，旧 torch 的 DLL 被模型进程持有） |
+| 4 | 设备支持 | GPU 版必须有 NVIDIA GPU 且驱动 CUDA ≥ 12.1（读不到版本不阻断，明确低于才拒绝，400 `NO_GPU`）；CPU 版无设备要求，若当前是 GPU 版则提示「切回后推理变慢」 |
+| 5 | 便携运行时 | `runtime/` 目录存在且 `runtime_python()` 可用（400 `ENV_INCOMPLETE`） |
+| 6 | 环境依赖 | 网关进程与便携 runtime 双侧 `find_spec` 检查 16 个模块（`fastapi/uvicorn/pydantic/multipart/httpx/psutil/numpy/rdkit/rdchiral/syntheseus/torch_scatter/torch_sparse/torch_cluster/lightning/torch_geometric`），缺失即失败（400 `ENV_INCOMPLETE`）；子进程 30 秒超时，不 `import torch`，避免卡住 |
+| 7 | 磁盘余量 | 目标盘（便携 runtime 所在卷）可用空间：GPU 版需 5.5 GB、CPU 版需 2.5 GB，不足失败（400 `NO_SPACE`） |
+| 8 | 下载源 | 仅提示不阻断：并发探测镜像与官方 `TORCH_INDEX`、`PYG_WHEEL`（各 6 秒超时，结果缓存 60 秒），不可达只记 warning，并提示可改用离线 GPU 包 |
+
+- 附加提示（warnings）：已是目标版本；未安装 PyTorch 时会先安装；GPU 版已装但 `torch.cuda.is_available()` 为 False 时提示检查驱动；`data/bootstrap/wheels` 已缓存 cu121 wheel 时提示可用离线包。
+- `POST /admin/api/environment/torch` 先查 `_env_task_busy()`，再复用同一份检查（`probe_net=False`）；不通过时**按未通过的检查项名称**映射错误码（`磁盘余量→NO_SPACE`、`模型状态→MODELS_RUNNING`、`任务互斥→ENV_TASK_BUSY`、`设备支持→NO_GPU`、`环境依赖/便携运行时→ENV_INCOMPLETE`、其余 `TORCH_CHECK_FAILED`），响应 `detail` 带 `{problems, checks}`；`same` 直接返回 `{ok:true, started:false, already:true, message}` 不再起子进程。
+- 切换线程结束（无论成败）都清 `_TORCH_NET_CACHE` 并失效 `hardware` / `torch_probe` 缓存。
+
+### 15.5 附带修复：新版 nvidia-smi 的 `CUDA UMD Version:` 解析
+
+NVIDIA-SMI 616.92 输出 `CUDA UMD Version: 13.4`（不再有 `CUDA Version:`），旧正则读不到驱动 CUDA 版本，导致设备检查显示「驱动 CUDA 未知」。`app/services/torch_probe.py::nvidia_cuda_version` 与 `scripts/bootstrap.py::detect_gpu` 均增加回退正则：
+
+```python
+r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
+```
+
+实测本机（RTX 4070）返回 `'13.4'`。
+
+### 15.6 前端：模型导入预检（两处入口）
+
+- `pages/settings.js`（系统设置 → 模型权重）与 `pages/models.js`（模型管理 → 选择 zip 导入）均新增：路径输入旁的「开始导入」提交前自动预检；选中 zip 后**自动发起一次预检**；面板内展示逐项 `通过/未通过`、问题（红）与提示（灰）；不通过时 toast 第一条问题并阻止启动导入。
+- 新增「严格校验官方 MD5」开关（默认关；自建 / 重打包不要勾）；路径、型号、覆盖、严格 MD5 任一变化都会清空旧预检结果（`resetImportCheckUi` / `impCheckSig`），避免拿旧结果提交。
+
+### 15.7 验证记录（Windows / 便携 runtime / 隔离 FastAPI TestClient）
+
+| 项 | 结果 |
+| --- | --- |
+| `./runtime/python.exe -m py_compile app/api/routes/admin.py app/services/model_import.py app/services/torch_probe.py scripts/bootstrap.py` | 通过 |
+| `node --input-type=module --check < app/admin_ui/pages/settings.js` / `models.js` | 通过 |
+| GPU 包预检单测（正常包 / 缺 torch / 错版本 / cp39 / 非 wheel / 路径穿越 / 炸弹 / 磁盘不足 / SHA256SUMS 匹配与不匹配 / 目录来源 / 无 GPU warning） | 13 组全 PASS |
+| 模型 zip 导入单测（21+ 组：来源类 8 种、型号识别（含 `forwardchimera_denovo_pistachio.zip`）、`models.json` 白名单、缺权重 / 缺词表 / 缺 `template_lib.json`、`template_lib.json` 非法行、路径穿越、炸弹、磁盘不足、MD5 严格模式、已安装覆盖、真实 `F:/retrochimera/models/retrochimera_uspto50k.zip`） | 全 PASS（真实包：5 文件、解压约 407.2 MB、压缩比 1.5x、磁盘余量 34.2 GB / 需 0.9 GB） |
+| `POST /admin/api/models/import/check` 路由（通过 / `UNKNOWN_MODEL` / 空路径 400 / 真实包 / `strict_md5` 不符 `MD5_MISMATCH` / 模型运行中阻止） | 全 PASS |
+| `POST /admin/api/environment/torch/check`（`probe_net=false` 0.64 s；`probe_net=true` 7.23 s，3 个下载源全部可达） | 通过，返回 8 项全绿 + 预期 warning |
+| 切换阻止分支（无 GPU→400 `NO_GPU`、模型运行中→409 `MODELS_RUNNING`、任务互斥→409 `ENV_TASK_BUSY`、磁盘不足→400 `NO_SPACE`、缺依赖→400 `ENV_INCOMPLETE`、已是当前版→`already:true` 不起线程） | 21 组断言全 PASS（期间发现并修复：磁盘不足提示含 GPU/CUDA 字样时错误码被误判为 `NO_GPU`，已改为按未通过检查项名称映射） |
+
+### 15.8 变更文件
+
+- `scripts/bootstrap.py`（GPU 包预检 + `detect_gpu` CUDA 版本回退正则 + CLI `--check-gpu-package`）
+- `app/services/model_import.py`（`prepare/check` 全套校验、`detect_key` 长度排序、`strict_md5`）
+- `app/services/torch_probe.py`（`nvidia_cuda_version` 兼容 `CUDA UMD Version:`）
+- `app/api/routes/admin.py`（GPU 包/模型导入预检接口、`_torch_switch_check`、`GET+POST /environment/torch/check`、重写 `POST /environment/torch`）
+- `app/admin_ui/admin.css`（PyTorch 分段切换器、检查结果列表样式）
+- `app/admin_ui/pages/settings.js`（模型 zip 预检 + PyTorch 双态切换器 + 独立检查结果区重绘）
+- `app/admin_ui/pages/models.js`（模型导入预检 + `strict_md5`）
+- `app/admin_ui/index.html`（静态资源版本 `?v=0.4.0`）
+- 本文件 §15。
+
+### 15.9 现场更新提示
+
+1. `git pull` 后**重启网关/托盘进程**（`bootstrap.py`、`model_import.py`、`admin.py`、`torch_probe.py` 都是后端模块，旧进程内存里还是旧代码）；
+2. 浏览器 `Ctrl+F5` 强刷一次（静态资源版本已升到 `0.4.0`）；
+3. 进「系统设置 → 运行环境」，点 PyTorch 版本切换器的另一态，会先显示设备/环境逐项检查结果，通过后再确认切换；模型 zip 导入（两处入口）选完文件会自动预检。

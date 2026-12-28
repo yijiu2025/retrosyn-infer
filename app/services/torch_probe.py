@@ -216,6 +216,13 @@ def nvidia_cuda_version(force: bool = False) -> str:
                 **proc.no_window_kwargs(),
             )
             m = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", (r.stdout or "") + (r.stderr or ""))
+            if not m:
+                # 新版驱动（NVIDIA-SMI 5xx/6xx）不再打印 "CUDA Version: x.y"，改为
+                # "CUDA UMD Version: x.y" / "CUDA Driver Version: x.y"（数值同驱动支持的最高 CUDA）
+                m = re.search(
+                    r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)",
+                    (r.stdout or "") + (r.stderr or ""),
+                )
             cuda = m.group(1) if m else ""
     except Exception:  # noqa: BLE001
         cuda = ""

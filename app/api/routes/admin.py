@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -253,11 +254,65 @@ def get_model_import_status() -> dict:
     return {"ok": True, **model_import.status(), "models": model_import.models_meta()}
 
 
+@router.post("/models/import/check")
+def check_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
+    """同步预检模型 zip 导入（只读，不启动解压）。
+
+    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool, strict_md5?: bool}
+    校验 zip 结构/解压炸弹/磁盘余量/models.json 与子模型文件齐全/可选官方 MD5；
+    若目标模型正在运行或加载中，返回 ok=False（需先卸载）。
+    """
+    payload = body or {}
+    raw = str(payload.get("path") or "").strip().strip('"')
+    if not raw:
+        raise AppError("请先选择或填写模型压缩包（.zip）路径", 400, "NO_SOURCE")
+    key = str(payload.get("key") or "auto")
+    force = bool(payload.get("force"))
+    strict_md5 = bool(payload.get("strict_md5"))
+    res = model_import.check(raw, key, force, strict_md5)
+    loaded = _models_in_use_keys()
+    problems: List[str] = list(res.get("problems") or [])
+    checks: List[Dict[str, Any]] = list(res.get("checks") or [])
+    if res.get("ok") and loaded and str(res.get("key") or "") in loaded:
+        checks.append({"name": "模型状态", "ok": False,
+                       "detail": "目标模型 " + str(res.get("key")) + " 正在运行或加载中"})
+        problems.append("目标模型 " + str(res.get("key")) + " 正在运行或加载中，请先在「模型管理」卸载后再覆盖导入")
+    elif res.get("ok"):
+        checks.append({"name": "模型状态", "ok": True,
+                       "detail": "目标模型未在运行" if res.get("key") not in loaded else "有其它模型在运行（不影响导入）"})
+    if res.get("already_running"):
+        checks.append({"name": "导入任务", "ok": False, "detail": "已有模型导入任务正在运行"})
+    ok = bool(res.get("ok")) and not problems and not res.get("already_running")
+    return {
+        "ok": ok,
+        "ok_import": ok,
+        "source": str(res.get("source") or raw),
+        "key": res.get("key", ""),
+        "label": res.get("label", ""),
+        "dirname": res.get("dirname", ""),
+        "kind": res.get("kind", ""),
+        "target": res.get("target", ""),
+        "zip_bytes": res.get("zip_bytes", 0),
+        "bytes_total": res.get("bytes_total", 0),
+        "files_total": res.get("files_total", 0),
+        "installed": bool(res.get("installed")),
+        "force": bool(res.get("force")),
+        "strict_md5": bool(res.get("strict_md5")),
+        "md5": res.get("md5") or {},
+        "classes": res.get("classes") or {},
+        "checks": checks,
+        "problems": problems,
+        "warnings": list(res.get("warnings") or []),
+        "code": res.get("code", ""),
+        "status": res.get("status", 200),
+    }
+
+
 @router.post("/models/import")
 def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
     """从本机 zip 压缩包导入模型权重。
 
-    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool}
+    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool, strict_md5?: bool}
     校验通过后启动后台解压线程（解到临时目录 → 校验权重 → 原子替换正式目录）。
     """
     payload = body or {}
@@ -266,6 +321,7 @@ def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
             str(payload.get("path") or ""),
             str(payload.get("key") or "auto"),
             bool(payload.get("force")),
+            bool(payload.get("strict_md5")),
         )
     except model_import.ImportError_ as exc:
         raise AppError(exc.message, exc.status, exc.code) from exc
@@ -1149,6 +1205,47 @@ _GPU_PKG: Dict[str, Any] = {"running": False, "path": "", "error": "", "started_
                             "logs": []}
 
 
+_BOOTSTRAP_MOD: Any = None
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _bootstrap_module() -> Any:
+    """按路径懒加载 scripts/bootstrap.py（纯标准库脚本，可安全导入网关进程）。
+
+    只用于只读预检（wheel 标签/版本矩阵/磁盘与清单校验），不会在网关内执行安装或 import torch。
+    """
+    global _BOOTSTRAP_MOD
+    if _BOOTSTRAP_MOD is not None:
+        return _BOOTSTRAP_MOD
+    with _BOOTSTRAP_LOCK:
+        if _BOOTSTRAP_MOD is not None:
+            return _BOOTSTRAP_MOD
+        import importlib.util
+
+        script = config.ROOT / "scripts" / "bootstrap.py"
+        if not script.is_file():
+            raise AppError("缺少 scripts/bootstrap.py，无法校验 GPU 安装包", 500, "NO_BOOTSTRAP")
+        spec = importlib.util.spec_from_file_location("_retrosin_bootstrap", str(script))
+        if spec is None or spec.loader is None:
+            raise AppError("无法加载 scripts/bootstrap.py", 500, "NO_BOOTSTRAP")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BOOTSTRAP_MOD = mod
+        return mod
+
+
+def _models_in_use_keys() -> List[str]:
+    """返回正在运行（ready）或加载中（loading）的模型 key 列表。"""
+    try:
+        mgr = _mgr()
+        keys = list(mgr.loaded_keys() or [])
+        if not keys:
+            keys = [str(m.get("key")) for m in (mgr.status_list() or []) if m.get("state") == "loading"]
+        return [str(x) for x in keys if x]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _gpu_pkg_status_file():
     return config.data_dir() / "bootstrap" / "gpu-package-status.json"
 
@@ -1219,17 +1316,364 @@ def _can_install_gpu(gpu: Optional[Dict[str, Any]] = None) -> bool:
     return True
 
 
+_TORCH_TARGETS = {
+    "cpu": ("torch==2.2.2+cpu", "torchvision==0.17.2+cpu", "CPU 版 PyTorch（约 0.8 GB 下载）"),
+    "gpu": ("torch==2.2.2+cu121", "torchvision==0.17.2+cu121", "GPU 版 PyTorch（CUDA 12.1，约 2.3 GB 下载）"),
+}
+_TORCH_NET_CACHE: Dict[str, Any] = {}  # variant -> {"at": float, "data": {...}}（只缓存网络探测结果）
+_TORCH_NET_TTL = 60.0  # 秒：避免切换弹窗/页面刷新时反复探测网络
+
+
+def _torch_net_probe(mod: Any, variant: str) -> Dict[str, Any]:
+    """探测切换 PyTorch 变体所需的下载源是否可达（只读、短超时，结果缓存 60 秒）。
+
+    切换会用到两类源：PyTorch 轮子索引（SJTU 镜像 / 官方，任一可达即可）与 PyG 预编译
+    扩展索引（data.pyg.org）；extra-index 的 PyPI 镜像由 bootstrap 自动测速，这里只做提示。
+    返回 {ok, torch_ok, pyg_ok, sources[{url,ok,detail,pyg?}], warnings[]}。
+    """
+    import concurrent.futures
+
+    key = "gpu" if variant == "gpu" else "cpu"
+    now = time.time()
+    cached = _TORCH_NET_CACHE.get(key)
+    if cached and now - float(cached.get("at") or 0.0) < _TORCH_NET_TTL:
+        return json.loads(json.dumps(cached.get("data") or {}, ensure_ascii=False))
+
+    timeout = 6.0
+    urls = list(mod.TORCH_INDEX.get(key) or [])
+    pyg = str((mod.PYG_WHEEL or {}).get(key) or "")
+
+    def _probe(url: str) -> Dict[str, Any]:
+        try:
+            _data, _headers = mod._http_get(url, timeout, limit=1)
+            return {"url": url, "ok": True, "detail": ""}
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if len(msg) > 120:
+                msg = msg[:120]
+            return {"url": url, "ok": False, "detail": msg or type(exc).__name__}
+
+    todo = urls + ([pyg] if pyg else [])
+    results: List[Dict[str, Any]] = []
+    if todo:
+        try:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(todo)))
+            try:
+                futs = [ex.submit(_probe, u) for u in todo]
+                for fut in futs:
+                    try:
+                        results.append(fut.result(timeout=timeout + 2.0))
+                    except Exception as exc:  # noqa: BLE001
+                        results.append({"url": "", "ok": False, "detail": str(exc)[:120]})
+            finally:
+                ex.shutdown(wait=False)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"url": "", "ok": False, "detail": str(exc)[:120]})
+    by_url = {r["url"]: r for r in results if r.get("url")}
+    torch_rows = [by_url.get(u) or {"url": u, "ok": False, "detail": "未探测"} for u in urls]
+    torch_ok = any(r.get("ok") for r in torch_rows)
+    pyg_row = by_url.get(pyg) if pyg else None
+    pyg_ok = bool(pyg_row and pyg_row.get("ok"))
+    warnings: List[str] = []
+    if not torch_ok:
+        warnings.append("PyTorch 下载源（SJTU 镜像与官方源）当前均无法访问，切换可能因下载失败而中止；"
+                        "可改用「导入离线 GPU 包」或稍后重试")
+    if pyg and not pyg_ok:
+        warnings.append("PyG 扩展索引（data.pyg.org）当前无法访问，torch-scatter / torch-sparse / torch-cluster "
+                        "可能安装失败；请检查网络或代理后重试")
+    data = {
+        "ok": torch_ok,
+        "torch_ok": torch_ok,
+        "pyg_ok": pyg_ok if pyg else True,
+        "sources": torch_rows + ([{"url": pyg, "ok": pyg_ok, "detail": (pyg_row or {}).get("detail", ""),
+                                   "pyg": True}] if pyg else []),
+        "warnings": warnings,
+    }
+    _TORCH_NET_CACHE[key] = {"at": now, "data": json.loads(json.dumps(data, ensure_ascii=False))}
+    return data
+
+
+def _runtime_missing_modules(py_exe: Any, req_mods: List[str]) -> List[str]:
+    """在便携 runtime 的 Python 中检查依赖是否可 import（只 find_spec，不 import torch，约 0.3 秒）。"""
+    import subprocess
+
+    code = (
+        "import importlib.util, json\n"
+        "mods = " + json.dumps(list(req_mods)) + "\n"
+        "missing = []\n"
+        "for m in mods:\n"
+        "    try:\n"
+        "        if importlib.util.find_spec(m) is None: missing.append(m)\n"
+        "    except Exception: missing.append(m)\n"
+        "print(json.dumps({'missing': missing}))\n"
+    )
+    try:
+        r = subprocess.run([str(py_exe), "-c", code], capture_output=True, text=True, timeout=30,
+                           encoding="utf-8", errors="replace", **proc.no_window_kwargs())
+        if r.returncode != 0:
+            return []
+        data = json.loads((r.stdout or "").strip().splitlines()[-1])
+        return [str(m) for m in (data.get("missing") or [])]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _torch_switch_check(variant: str, probe_net: bool = True) -> Dict[str, Any]:
+    """切换 PyTorch 变体（CPU ↔ GPU）前的只读检查：设备、环境、模型状态、磁盘、网络。
+
+    variant=cpu|gpu。返回 {ok, ok_switch, variant, current, checks[], problems[], warnings[], ...}；
+    只读、不修改磁盘；设备检测走 hardware 2 秒缓存（force_gpu 首次约 2~3 秒），网络探测另缓存 60 秒。
+    """
+    from pathlib import Path as _Path
+
+    variant = "gpu" if str(variant).strip().lower() == "gpu" else "cpu"
+
+    checks: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    warnings: List[str] = []
+
+    def _add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    # 1) 当前 PyTorch 状态
+    mod = torch_probe.torch_module_info()
+    cur_variant = str(mod.get("variant") or "none")
+    cur_version = str(mod.get("version") or "")
+    cur_installed = bool(mod.get("installed"))
+    same = cur_installed and cur_variant == variant
+    cur_label = {"gpu": "GPU 版", "cpu": "CPU 版", "none": "未安装"}.get(cur_variant, cur_variant)
+    _add("当前版本", True, f"{cur_label} torch {cur_version or '—'}；目标：{variant.upper()} 版")
+
+    # 2) 任务互斥（补装 / 切换 / 离线 GPU 包 / 模型导入 / 模型下载）
+    busy_parts: List[str] = []
+    if _ENV_INSTALL.get("running"):
+        busy_parts.append("补装运行环境")
+    if _TORCH_SWITCH.get("running"):
+        busy_parts.append("PyTorch 切换")
+    if _GPU_PKG.get("running"):
+        busy_parts.append("离线 GPU 包导入")
+    if model_import.busy():
+        busy_parts.append("模型 zip 导入")
+    if model_download.busy():
+        busy_parts.append("模型在线下载")
+    if busy_parts:
+        msg = "已有环境任务在运行：" + "、".join(busy_parts) + "，请等待完成后再切换"
+        _add("任务互斥", False, msg)
+        problems.append(msg)
+    else:
+        _add("任务互斥", True, "当前没有其它环境任务在运行")
+
+    # 3) 模型状态：正在运行/加载的模型会持有旧版 torch 的 DLL，切换前必须先卸载
+    loaded = _models_in_use_keys()
+    if loaded:
+        msg = ("有模型正在运行或加载中（" + "、".join(loaded[:6]) +
+               "），请先在「模型管理」卸载后再切换 PyTorch 版本")
+        _add("模型状态", False, msg)
+        problems.append(msg)
+    else:
+        _add("模型状态", True, "没有正在运行或加载中的模型")
+
+    # 4) 设备支持（GPU 版必须）
+    gpu: Dict[str, Any] = {}
+    try:
+        gpu = (hardware.device_info(force_gpu=True).get("gpu") or {})
+    except Exception:  # noqa: BLE001
+        gpu = {}
+    gpu_name = str(gpu.get("name") or "")
+    cuda_raw = str(gpu.get("cuda") or _nvidia_cuda_version() or "").strip()
+    gpu_supported = False
+    if variant == "gpu":
+        if not gpu_name:
+            msg = "本机未检测到 NVIDIA GPU，无法安装 GPU 版 PyTorch（请使用 CPU 版）"
+            _add("设备支持", False, msg)
+            problems.append(msg)
+        else:
+            cuda_ok = True
+            if cuda_raw:
+                try:
+                    if tuple(int(x) for x in cuda_raw.split(".")[:2]) < (12, 1):
+                        cuda_ok = False
+                except ValueError:
+                    pass
+            if not cuda_ok:
+                msg = (f"本机 GPU 驱动 CUDA 版本 {cuda_raw} 低于 12.1（{gpu_name}），"
+                       "无法运行 CUDA 12.1 版 PyTorch；请升级 NVIDIA 驱动或改用 CPU 版")
+                _add("设备支持", False, msg)
+                problems.append(msg)
+            else:
+                gpu_supported = True
+                detail = f"{gpu_name} · 驱动 CUDA {cuda_raw or '未知（未读到版本，不阻断）'}"
+                if gpu.get("memory_total_mb"):
+                    detail += f" · 显存 {int(gpu.get('memory_total_mb')) / 1024:.1f} GB"
+                _add("设备支持", True, detail)
+    else:
+        gpu_supported = True
+        if gpu_name:
+            _add("设备支持", True, f"CPU 版无设备要求（本机 GPU：{gpu_name}，切换后将不再使用 GPU 加速）")
+            if cur_variant == "gpu":
+                warnings.append("切回 CPU 版后推理速度会明显变慢（GPU 加速将不可用）；之后可随时再切回 GPU 版")
+        else:
+            _add("设备支持", True, "CPU 版无设备要求（本机未检测到 NVIDIA GPU）")
+
+    # 5) 便携运行时与环境完整性
+    root = config.ROOT
+    runtime_dir = root / "runtime"
+    script = root / "scripts" / "bootstrap.py"
+    boot_mod: Any = None
+    py_exe: Optional[_Path] = None
+    try:
+        boot_mod = _bootstrap_module()
+        py_exe = boot_mod.runtime_python()
+    except Exception:  # noqa: BLE001
+        boot_mod = None
+    runtime_ok = False
+    if not runtime_dir.is_dir():
+        msg = "未找到便携运行时目录 runtime/（可能是系统 Python 环境），无法在后台切换 PyTorch 版本"
+        _add("便携运行时", False, msg)
+        problems.append(msg)
+    elif py_exe is None:
+        msg = f"便携运行时缺少 Python 可执行文件（{runtime_dir}），请先完成首次环境安装"
+        _add("便携运行时", False, msg)
+        problems.append(msg)
+    else:
+        runtime_ok = True
+        _add("便携运行时", True, f"{py_exe}（Python {sys.version.split()[0]}）")
+
+    # 6) 环境依赖（网关进程与便携 runtime 各自检查，避免只装网关最小依赖）
+    req_mods = ["fastapi", "uvicorn", "pydantic", "multipart", "httpx", "psutil", "numpy", "rdkit",
+                "rdchiral", "syntheseus", "torch", "torch_scatter", "torch_sparse", "torch_cluster",
+                "lightning", "torch_geometric"]
+    gw_missing: List[str] = []
+    try:
+        import importlib.util
+
+        gw_missing = [m for m in req_mods if importlib.util.find_spec(m) is None]
+    except Exception:  # noqa: BLE001
+        gw_missing = []
+    rt_missing: List[str] = []
+    if py_exe is not None:
+        rt_missing = _runtime_missing_modules(py_exe, req_mods)
+    env_missing = sorted(set(gw_missing) | set(rt_missing))
+    if env_missing:
+        msg = ("运行环境缺少依赖：" + "、".join(env_missing[:10]) +
+               "；请先点击「补装运行环境 / 校验并修复环境」补齐后再切换 PyTorch 版本")
+        _add("环境依赖", False, msg)
+        problems.append(msg)
+    else:
+        _add("环境依赖", True, "PyTorch 与模型依赖齐全")
+
+    # 7) 磁盘余量（目标盘：便携 runtime 所在卷；切换是卸载旧版后重新安装，需要完整下载空间）
+    _torch_req, _tv_req, target_desc = _TORCH_TARGETS[variant]
+    need_gb = 5.5 if variant == "gpu" else 2.5
+    disk_target = runtime_dir if runtime_dir.is_dir() else root
+    try:
+        disk = shutil.disk_usage(str(disk_target))
+        free_gb = disk.free / 1073741824
+    except OSError:
+        free_gb = 0.0
+    if free_gb and free_gb < need_gb:
+        msg = (f"磁盘空间不足：切换到{target_desc}需要约 {need_gb:.1f} GB 可用空间"
+               f"（下载 + 解压 + 依赖），当前 {disk_target} 所在磁盘仅剩 {free_gb:.1f} GB")
+        _add("磁盘余量", False, msg)
+        problems.append(msg)
+    elif free_gb:
+        _add("磁盘余量", True, f"可用 {free_gb:.1f} GB，需要约 {need_gb:.1f} GB（{disk_target}）")
+    else:
+        _add("磁盘余量", True, "无法读取磁盘余量（跳过检查）")
+
+    # 8) 网络下载源可达性（仅提示，不阻断：镜像偶发超时也会自动换源）
+    net: Dict[str, Any] = {"ok": True, "torch_ok": True, "pyg_ok": True, "sources": [], "warnings": []}
+    if probe_net and boot_mod is not None and script.is_file() and runtime_ok:
+        try:
+            net = _torch_net_probe(boot_mod, variant)
+        except Exception as exc:  # noqa: BLE001
+            net = {"ok": True, "torch_ok": True, "pyg_ok": True, "sources": [],
+                   "warnings": [f"网络探测失败（不影响切换，可稍后重试）：{str(exc)[:100]}"]}
+        if not net.get("torch_ok"):
+            _add("下载源", True, "PyTorch 下载源当前不可达（仅提示，可改用离线 GPU 包）")
+        elif not net.get("pyg_ok"):
+            _add("下载源", True, "PyTorch 源可达，PyG 扩展索引不可达（仅提示，扩展可能安装失败）")
+        else:
+            _add("下载源", True, "PyTorch 与 PyG 下载源可达")
+        warnings.extend(list(net.get("warnings") or []))
+    else:
+        _add("下载源", True, "未探测（非必需）")
+
+    # 9) 目标态：已经是该版本时提示无需切换
+    if same:
+        warnings.append(f"当前已经是 {variant.upper()} 版 PyTorch（torch {cur_version}），无需切换")
+    elif cur_variant == "none":
+        warnings.append("当前尚未安装 PyTorch；切换会先安装目标版本（CPU 版约 0.8 GB，GPU 版约 2.3 GB）")
+    # GPU 版已安装但 CUDA 不可用（驱动过旧 / 显卡不支持 / 未装驱动）：明确提示
+    if variant == "gpu" and same and gpu_name:
+        cuda_ok_flag, probing = torch_probe.cuda_available(cur_version)
+        if not probing and not cuda_ok_flag:
+            warnings.append(
+                "当前 GPU 版 PyTorch 已安装，但 torch.cuda.is_available() 为 False（CUDA 不可用）："
+                "请检查 NVIDIA 驱动版本是否满足 CUDA 12.1，或改用 CPU 版")
+
+    # 10) 离线包提示：本机缓存目录已有目标版本 torch wheel 时给出快捷方式
+    if variant == "gpu" and not problems:
+        try:
+            cache_dir = config.data_dir() / "bootstrap" / "wheels"
+            cached = list(cache_dir.glob("torch-2.2.2*cu121*.whl")) if cache_dir.is_dir() else []
+            if cached:
+                warnings.append(f"本机缓存目录已有 GPU 版 torch wheel（{cache_dir}），网络慢时可改用「导入离线 GPU 包」")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "ok": not problems,
+        "ok_switch": not problems and not same,
+        "variant": variant,
+        "current": {"variant": cur_variant, "version": cur_version, "installed": cur_installed},
+        "same": bool(same),
+        "target": {"variant": variant, "torch": _torch_req, "torchvision": _tv_req, "desc": target_desc},
+        "gpu": {"name": gpu_name, "cuda": cuda_raw, "supported": bool(gpu_supported)},
+        "checks": checks,
+        "problems": problems,
+        "warnings": warnings,
+        "net": net,
+        "disk_free_gb": round(free_gb, 1),
+        "need_gb": need_gb,
+    }
+
+
 @router.get("/environment/torch")
 def get_torch_state() -> dict:
     """查询 torch 变体切换任务进度（CPU ↔ GPU）。"""
     return {"ok": True, **_TORCH_SWITCH}
 
 
+@router.get("/environment/torch/check")
+def check_torch_switch_get(variant: str = "", probe_net: bool = True) -> dict:
+    """切换 PyTorch 变体前的只读检查（GET 版，variant=cpu|gpu）。"""
+    var = str(variant or "").strip().lower()
+    if var not in ("gpu", "cpu"):
+        raise AppError("variant 只能是 gpu 或 cpu", 400, "INVALID_VARIANT")
+    return _torch_switch_check(var, probe_net=bool(probe_net))
+
+
+@router.post("/environment/torch/check")
+def check_torch_switch(body: Optional[Dict[str, Any]] = None) -> dict:
+    """切换 PyTorch 变体（CPU ↔ GPU）前的只读检查：设备是否支持、环境是否完善。
+
+    body: {variant: 'gpu'|'cpu', probe_net?: bool}；返回 {ok, ok_switch, checks, problems,
+    warnings, ...}，ok=False 时前端应明示原因并阻止切换。
+    """
+    payload = body or {}
+    var = str(payload.get("variant") or "").strip().lower()
+    if var not in ("gpu", "cpu"):
+        raise AppError("variant 只能是 gpu 或 cpu", 400, "INVALID_VARIANT")
+    return _torch_switch_check(var, probe_net=payload.get("probe_net", True) is not False)
+
+
 @router.post("/environment/torch")
 def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
     """按需切换 PyTorch 变体：variant=gpu 安装 CUDA 版；variant=cpu 卸载 GPU 版回到 CPU。
 
-    由 bootstrap 脚本的 switch_torch 执行（复用同一套多线程下载与镜像测速）。
+    切换前先做与 /environment/torch/check 相同的只读检查（任务互斥、模型状态、设备、运行时、
+    依赖、磁盘），不通过直接返回对应错误码；通过后由 bootstrap 脚本的 switch_torch 执行。
     """
     body = body or {}
     variant = str(body.get("variant") or "").strip().lower()
@@ -1237,16 +1681,36 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
         raise AppError("variant 只能是 gpu 或 cpu", 400, "INVALID_VARIANT")
     if _env_task_busy():
         raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
-    if variant == "gpu":
-        gpu = hardware.device_info(force_gpu=True).get("gpu") or {}
-        if not _can_install_gpu(gpu):
-            raise AppError("本机未检测到可用 NVIDIA GPU（或驱动 CUDA 低于 12.1），无法安装 GPU 版",
-                           400, "NO_GPU")
+    chk = _torch_switch_check(variant, probe_net=False)
+    if not chk.get("ok"):
+        probs = list(chk.get("problems") or [])
+        msg = probs[0] if probs else "当前环境不满足切换条件"
+        checks_bad = [c for c in (chk.get("checks") or []) if not c.get("ok")]
+        names_bad = [str(c.get("name") or "") for c in checks_bad]
+        code = "TORCH_CHECK_FAILED"
+        status = 400
+        # 按未通过的检查项名称映射错误码（不要按提示文本猜，磁盘不足的提示里也会出现 GPU/CUDA）
+        if "磁盘余量" in names_bad:
+            code, status = "NO_SPACE", 400
+        elif "模型状态" in names_bad:
+            code, status = "MODELS_RUNNING", 409
+        elif "任务互斥" in names_bad:
+            code, status = "ENV_TASK_BUSY", 409
+        elif "设备支持" in names_bad:
+            code, status = "NO_GPU", 400
+        elif "环境依赖" in names_bad or "便携运行时" in names_bad:
+            code, status = "ENV_INCOMPLETE", 400
+        raise AppError("无法切换 PyTorch 版本：" + msg, status, code,
+                       detail={"problems": probs, "checks": chk.get("checks") or []})
+    if chk.get("same"):
+        return {"ok": True, "started": False, "already": True, "variant": variant,
+                "message": f"当前已经是 {variant.upper()} 版 PyTorch，无需切换"}
     script = config.ROOT / "scripts" / "bootstrap.py"
     if not script.is_file():
         raise AppError("缺少 scripts/bootstrap.py，无法切换 PyTorch 变体", 500, "NO_BOOTSTRAP")
     _TORCH_SWITCH.update(running=True, target=variant, error="", result="",
                          started_at=time.time(), done_at=0.0)
+    _TORCH_NET_CACHE.pop(variant, None)  # 切换会改变环境，旧的可达性缓存作废
 
     def _run() -> None:
         try:
@@ -1260,6 +1724,7 @@ def switch_torch_variant(body: Optional[Dict[str, Any]] = None) -> dict:
                                  error="" if p.returncode == 0 else (p.stderr or p.stdout or "")[-300:])
             hardware.invalidate_cache()
             torch_probe.invalidate()
+            _TORCH_NET_CACHE.clear()
         except Exception as exc:  # noqa: BLE001
             _TORCH_SWITCH.update(running=False, done_at=time.time(), result="failed",
                                  error=str(exc)[:300])
@@ -1371,6 +1836,67 @@ def get_gpu_package_state() -> dict:
     }
 
 
+@router.post("/environment/gpu-package/check")
+def check_gpu_package(body: Optional[Dict[str, Any]] = None) -> dict:
+    """同步预检离线 GPU 安装包（zip 或 wheel 目录），不修改磁盘、不启动安装。
+
+    body: {path: 'D:/xxx/gpu-package-cu121-cp310.zip', deep?: bool}
+    校验压缩包结构/路径穿越/解压炸弹、磁盘余量、可选 SHA256SUMS 清单、wheel 平台标签与
+    版本矩阵（复用 bootstrap.check_gpu_package），并附带当前环境是否适合导入的提示。
+    """
+    from pathlib import Path as _Path
+
+    payload = body or {}
+    raw = str(payload.get("path") or "").strip().strip('"')
+    deep = payload.get("deep", True) is not False
+    if not raw:
+        raise AppError("请先选择或填写 GPU 安装包（.zip 或 wheel 目录）路径", 400, "NO_SOURCE")
+    mod = _bootstrap_module()
+    try:
+        res = mod.check_gpu_package(raw, deep=deep)
+    except Exception as exc:  # noqa: BLE001
+        raise AppError(f"预检 GPU 安装包失败：{str(exc)[:200]}", 500, "GPU_PKG_CHECK_FAILED") from exc
+    src = _Path(raw).expanduser()
+    checks: List[Dict[str, Any]] = list(res.get("checks") or [])
+    problems: List[str] = list(res.get("problems") or [])
+    warnings: List[str] = list(res.get("warnings") or [])
+    if _env_task_busy():
+        checks.append({"name": "环境任务", "ok": False, "detail": "已有环境任务（补装/切换/导入）在运行，请等待完成"})
+        problems.append("已有环境任务在运行，请等待完成后再导入 GPU 安装包")
+    loaded = _models_in_use_keys()
+    if loaded:
+        checks.append({"name": "模型状态", "ok": False, "detail": "有模型正在运行或加载中：" + "、".join(loaded[:6])})
+        problems.append("有模型正在运行或加载中（" + "、".join(loaded[:6]) +
+                        "），请先在「模型管理」卸载后再导入 GPU 安装包")
+    gpu = hardware.device_info(force_gpu=True).get("gpu") or {}
+    if gpu.get("name"):
+        if _can_install_gpu(gpu):
+            checks.append({"name": "本机 GPU", "ok": True,
+                           "detail": f"{gpu.get('name')} · 驱动 CUDA {str(gpu.get('cuda') or _nvidia_cuda_version() or '未知')}"})
+        else:
+            msg = f"本机 GPU 驱动 CUDA 版本 {gpu.get('cuda') or '未知'} 低于 12.1，安装 GPU 版后 torch.cuda 可能不可用"
+            checks.append({"name": "本机 GPU", "ok": True, "detail": msg})
+            warnings.append(msg)
+    else:
+        warnings.append("未检测到 NVIDIA GPU：仍可导入离线 GPU 包，但 torch.cuda.is_available() 将为 False（只能以 CPU 运行）")
+        checks.append({"name": "本机 GPU", "ok": True, "detail": "未检测到 NVIDIA GPU（仅提示，不阻止导入）"})
+    return {
+        "ok": not problems,
+        "ok_install": bool(res.get("ok")) and not _env_task_busy() and not loaded,
+        "source": str(src),
+        "kind": res.get("kind", ""),
+        "checks": checks,
+        "problems": problems,
+        "warnings": warnings,
+        "wheels": res.get("wheels") or [],
+        "plan": res.get("plan") or {},
+        "total_mb": res.get("total_mb", 0.0),
+        "disk_free_gb": res.get("disk_free_gb", 0.0),
+        "need_gb": res.get("need_gb", 0.0),
+        "sha256_manifest": res.get("sha256_manifest", ""),
+    }
+
+
 @router.post("/environment/gpu-package")
 def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
     """离线导入 GPU 安装包（含 torch/torchvision cu121 与 PyG 三件套的 cp310 wheel 的 zip 或目录）。
@@ -1393,16 +1919,21 @@ def start_gpu_package_install(body: Optional[Dict[str, Any]] = None) -> dict:
     if _env_task_busy():
         raise AppError("已有环境任务在运行，请稍候", 409, "ENV_TASK_BUSY")
     # 模型正在运行/加载时替换 torch 会让 worker 与新库不匹配，先要求卸载
-    try:
-        loaded = _mgr().loaded_keys()
-        if not loaded:
-            st_models = _mgr().status_list()
-            loaded = [m.get("key") for m in st_models if m.get("state") == "loading"]
-    except Exception:  # noqa: BLE001
-        loaded = []
+    loaded = _models_in_use_keys()
     if loaded:
-        raise AppError("有模型正在运行或加载中（" + "、".join(str(x) for x in loaded) +
+        raise AppError("有模型正在运行或加载中（" + "、".join(loaded) +
                        "），请先在「模型管理」卸载后再导入 GPU 安装包", 409, "MODELS_RUNNING")
+    # 服务端兜底预检：与 /gpu-package/check 同一套逻辑（压缩包结构 / 解压炸弹 / 磁盘 / 清单 / wheel 版本），
+    # deep=False 只做清单结构校验，逐文件 SHA256 在 bootstrap 解压后按实际文件比对。
+    try:
+        chk = _bootstrap_module().check_gpu_package(str(src), deep=False)
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise AppError(f"预检 GPU 安装包失败：{str(exc)[:200]}", 500, "GPU_PKG_CHECK_FAILED") from exc
+    if not chk.get("ok"):
+        raise AppError("GPU 安装包校验未通过：" + "；".join((chk.get("problems") or ["未知问题"])[:4]),
+                       400, "GPU_PKG_INVALID", detail={"problems": chk.get("problems") or []})
     script = config.ROOT / "scripts" / "bootstrap.py"
     if not script.is_file():
         raise AppError("缺少 scripts/bootstrap.py，无法导入 GPU 安装包", 500, "NO_BOOTSTRAP")

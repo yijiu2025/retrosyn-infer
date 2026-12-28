@@ -27,9 +27,40 @@ const MD_PHASE = {
 };
 const mdDlUi = {
   timer: null, impTimer: null, open: false, models: [], modelsDir: '',
-  impPath: '', impKey: '', impForce: false, impHint: '', impHintClass: 'muted',
+  impPath: '', impKey: '', impForce: false, impStrict: false, impHint: '', impHintClass: 'muted',
+  impCheck: null, impChecking: false, impCheckedSig: '',
   last: null, impLast: null
 };
+
+function mdImpCheckSig() {
+  return [String(mdDlUi.impPath || '').trim(), mdDlUi.impKey || 'auto',
+    mdDlUi.impForce ? '1' : '0', mdDlUi.impStrict ? '1' : '0'].join('|');
+}
+
+/* 模型导入校验结果（checks / problems / warnings）—— 设置页「模型权重」与模型管理页共用样式 */
+function mdImportCheckHtml(chk, checking) {
+  if (checking) {
+    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
+  }
+  if (!chk) return '';
+  const checks = Array.isArray(chk.checks) ? chk.checks : [];
+  const problems = Array.isArray(chk.problems) ? chk.problems : [];
+  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
+  if (!checks.length && !problems.length && !warnings.length) return '';
+  let html = '<div class="st-progress" style="margin-top:8px">';
+  html += '<div class="torch-check-list">' + checks.map(c =>
+    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
+    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
+    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
+  if (problems.length) {
+    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
+  }
+  if (warnings.length) {
+    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
+  }
+  html += '</div>';
+  return html;
+}
 
 function mdModels() {
   const raw = mdDlUi.models || (mdDlUi.impLast && mdDlUi.impLast.models) || [];
@@ -123,10 +154,13 @@ function mdImpFormHtml() {
   const running = !!im.running;
   const models = mdModels();
   const key = mdDlUi.impKey || '';
+  const checking = !!mdDlUi.impChecking;
+  const chk = mdDlUi.impCheck;
+  const stale = !!(chk && mdDlUi.impCheckedSig !== mdImpCheckSig());
   const hint = mdDlUi.impHint || (mdDlUi.modelsDir ? '将解压到：' + mdDlUi.modelsDir : '');
   return '<div class="st-panel">' +
     '<div class="st-panel-title">导入离线 zip 安装包</div>' +
-    '<div class="st-panel-sub">先解压到临时目录并校验权重齐全，再替换正式目录；大模型解压可能需要几十秒，可离开本页，任务在后台继续。</div>' +
+    '<div class="st-panel-sub">先校验压缩包（结构、models.json、权重 / 词表 / 规则库齐全、磁盘余量），再解压到临时目录并原子替换正式目录；大模型解压可能需要几十秒，可离开本页，任务在后台继续。</div>' +
     '<div class="field"><label for="mdZipPath">压缩包路径' +
       (key ? '（安装为 <span class="mono">' + esc(key) + '</span>）' : '') + '</label>' +
       '<div class="row"><div class="grow"><input type="text" id="mdZipPath" value="' + esc(mdDlUi.impPath || '') +
@@ -142,10 +176,47 @@ function mdImpFormHtml() {
       '<div class="field"><label>选项</label>' +
         '<label class="switch"><input type="checkbox" id="mdZipForce"' + (mdDlUi.impForce ? ' checked' : '') + (running ? ' disabled' : '') + '>' +
         '<span class="track"></span><span>覆盖已安装模型</span></label>' +
-        '<div class="field-hint">不勾选时目标已安装会拒绝导入；勾选后先校验成功再替换，失败自动恢复旧目录。</div></div>' +
+        '<label class="switch" style="margin-left:12px"><input type="checkbox" id="mdZipStrict"' + (mdDlUi.impStrict ? ' checked' : '') + (running ? ' disabled' : '') + '>' +
+        '<span class="track"></span><span>严格校验官方 MD5</span></label>' +
+        '<div class="field-hint">不勾选「覆盖」时目标已安装会拒绝导入；「严格 MD5」会与官方压缩包比对（4GB 包需多等几秒），自建/重打包请勿勾选。</div></div>' +
     '</div>' +
-    '<div class="btn-row"><button class="btn primary sm" id="mdZipGo"' + (running ? ' disabled' : '') + '>开始导入</button>' +
+    '<div id="mdZipCheckBox">' + (stale ? '' : mdImportCheckHtml(chk, checking)) + '</div>' +
+    '<div class="btn-row"><button class="btn primary sm" id="mdZipGo"' + ((running || checking) ? ' disabled' : '') + '>开始导入</button>' +
       '<button class="btn sm ghost" id="mdZipClose">收起</button></div></div>';
+}
+
+/* 设置页模型 zip 导入：只读预检（/admin/api/models/import/check），返回校验结果 */
+async function checkMdZipImport() {
+  const path = String(mdDlUi.impPath || '').trim();
+  if (!path) { mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; return null; }
+  const sig = mdImpCheckSig();
+  mdDlUi.impChecking = true;
+  mdDlUi.impHint = '正在校验压缩包…';
+  mdDlUi.impHintClass = 'muted';
+  if (state.page === 'settings') paintMdDlUi(true);
+  try {
+    const out = await api('/admin/api/models/import/check', {
+      method: 'POST', timeoutMs: 240000,
+      body: { path, key: mdDlUi.impKey || 'auto', force: !!mdDlUi.impForce, strict_md5: !!mdDlUi.impStrict }
+    });
+    mdDlUi.impCheck = out;
+    mdDlUi.impCheckedSig = sig;
+    mdDlUi.impChecking = false;
+    mdDlUi.impHint = out.ok
+      ? ('校验通过：' + (out.label || out.key || '') + (out.bytes_total ? ' · 解压后约 ' + fmtBytes(out.bytes_total) : '') + '，可以开始导入')
+      : '校验未通过，请根据下方提示修正后重试';
+    mdDlUi.impHintClass = out.ok ? 'ok-text' : 'err-text';
+    return out;
+  } catch (err) {
+    mdDlUi.impCheck = { ok: false, checks: [], problems: [err.message], warnings: [] };
+    mdDlUi.impCheckedSig = sig;
+    mdDlUi.impChecking = false;
+    mdDlUi.impHint = err.message;
+    mdDlUi.impHintClass = 'err-text';
+    return mdDlUi.impCheck;
+  } finally {
+    if (state.page === 'settings') paintMdDlUi(true);
+  }
 }
 
 function paintMdDlUi(force) {
@@ -276,12 +347,29 @@ function ensureShell() {
       const span = el.parentElement.querySelector('.switch-text');
       if (span) span.textContent = el.checked ? '开启' : '关闭';
     }
-    if (el.id === 'mdZipKey') mdDlUi.impKey = el.value;
-    else if (el.id === 'mdZipForce') mdDlUi.impForce = !!el.checked;
+    if (el.id === 'mdZipKey') { mdDlUi.impKey = el.value; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
+    else if (el.id === 'mdZipForce') { mdDlUi.impForce = !!el.checked; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
+    else if (el.id === 'mdZipStrict') { mdDlUi.impStrict = !!el.checked; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
   });
   root.addEventListener('input', e => {
-    if (e.target.id === 'gpuPkgPath') gpuPkgUi.path = e.target.value;
-    else if (e.target.id === 'mdZipPath') mdDlUi.impPath = e.target.value;
+    if (e.target.id === 'gpuPkgPath') {
+      gpuPkgUi.path = e.target.value;
+      if (gpuPkgUi.check && gpuPkgUi.checkedPath && gpuPkgUi.checkedPath !== gpuPkgUi.path.trim()) {
+        // 路径改动了：隐藏旧校验结果并恢复「开始离线导入」按钮（以输入框为准，不整块重绘）
+        const box = $('#gpuPkgPanelCheck');
+        const go = $('#gpuPkgGo');
+        if (box) box.innerHTML = '';
+        if (go) go.disabled = false;
+      }
+    }
+    else if (e.target.id === 'mdZipPath') {
+      mdDlUi.impPath = e.target.value;
+      if (mdDlUi.impCheck && mdDlUi.impCheckedSig && mdDlUi.impCheckedSig !== mdImpCheckSig()) {
+        // 路径改动了：隐藏旧校验结果（以输入框为准，不整块重绘）
+        const box = $('#mdZipCheckBox');
+        if (box) box.innerHTML = '';
+      }
+    }
   });
   root.addEventListener('click', onRootClick);
 }
@@ -296,7 +384,7 @@ function setWindowsFlag(data, environment) {
 }
 
 function releaseSkeleton() {
-  ['#mdRows', '#mdDlStatus', '#mdZipFormWrap', '#gpuPkgPanelWrap', '#gpuPkgStatus', '#envInstalling'].forEach(sel => {
+  ['#mdRows', '#mdDlStatus', '#mdZipFormWrap', '#gpuPkgPanelWrap', '#gpuPkgStatus', '#envInstalling', '#torchCheckBox'].forEach(sel => {
     const el = $(sel);
     if (el) el.dataset.sig = '';
   });
@@ -338,6 +426,12 @@ export async function load() {
   const pEnv = api('/admin/api/environment', { timeoutMs: 15000 })
     .then(env => {
       setWindowsFlag(null, env);
+      const curTv = String(((env || {}).torch || {}).variant || '');
+      if (torchUi.check && torchUi.checkVariant && torchUi.checkVariant === curTv) {
+        // 当前版本已经变成目标版本（切换完成/别处切换）：清掉旧检查结果
+        torchUi.check = null;
+        torchUi.checkVariant = '';
+      }
       done({ environment: { ...(cur.environment || {}), ...env }, _envError: '' });
     })
     .catch(err => {
@@ -407,6 +501,105 @@ function openChangePwdModal() {
       toast('密码已更新，旧会话已失效', 'ok');
     } catch (err) { toast(err.message, 'error'); }
   });
+}
+
+/* ---------- PyTorch 版本切换（CPU 版 ↔ GPU 版，切换前先检查设备与环境） ---------- */
+const torchUi = { checking: false, check: null, checkVariant: '' };
+
+function torchCheckHtml(chk, checking, variant) {
+  if (checking) {
+    return '<div class="torch-check"><div class="st-progress">' +
+      '<span class="muted">正在检查设备支持与环境是否完善（显卡 / 驱动 CUDA / 依赖 / 磁盘 / 下载源）…</span></div></div>';
+  }
+  if (!chk) return '';
+  const checks = Array.isArray(chk.checks) ? chk.checks : [];
+  const problems = Array.isArray(chk.problems) ? chk.problems : [];
+  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
+  if (!checks.length && !problems.length && !warnings.length) return '';
+  let html = '<div class="torch-check"><div class="st-progress">';
+  html += '<div class="torch-check-list">' + checks.map(c =>
+    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
+    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
+    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
+  if (problems.length) {
+    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
+  }
+  if (warnings.length) {
+    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
+  }
+  html += '</div></div>';
+  return html;
+}
+
+async function runTorchCheck(variant) {
+  torchUi.checking = true;
+  torchUi.check = null;
+  torchUi.checkVariant = variant;
+  const box = $('#torchCheckBox');
+  if (box) box.innerHTML = torchCheckHtml(null, true, variant);
+  try {
+    const out = await api('/admin/api/environment/torch/check', {
+      method: 'POST', timeoutMs: 60000, body: { variant, probe_net: true }
+    });
+    torchUi.check = out;
+    torchUi.checking = false;
+    return out;
+  } catch (err) {
+    torchUi.check = { ok: false, checks: [], problems: [err.message], warnings: [] };
+    torchUi.checking = false;
+    return torchUi.check;
+  }
+}
+
+async function switchTorchVariant(variant, btn) {
+  const targetName = variant === 'gpu' ? 'GPU 版' : 'CPU 版';
+  const cur = ((state.data.settings || {}).environment || {}).torch || {};
+  const curName = cur.variant === 'gpu' ? 'GPU 版' : cur.variant === 'cpu' ? 'CPU 版' : '未安装';
+  if (btn) btn.disabled = true;
+  let chk = null;
+  try {
+    chk = await runTorchCheck(variant);
+    const box = $('#torchCheckBox');
+    if (box) box.innerHTML = torchCheckHtml(chk, false, variant);
+    if (state.page === 'settings') paint(state.data.settings || {});
+    if (!chk || !chk.ok) {
+      const probs = (chk && chk.problems) || ['当前环境不满足切换条件'];
+      openModal('无法切换到 ' + targetName,
+        '<div class="small muted" style="margin-bottom:6px">切换前检查未通过，以下问题需要先解决：</div>' +
+        '<div class="err-text">' + probs.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>' +
+        '<div class="small muted" style="margin-top:8px">修复后可再次点击版本切换器重试。</div>',
+        '<button class="btn" data-modal-close>知道了</button>');
+      toast('无法切换到 ' + targetName + '：' + (probs[0] || '检查未通过'), 'error');
+      return;
+    }
+    if (chk.same || chk.ok_switch === false) {
+      toast(chk.warnings && chk.warnings[0] ? chk.warnings[0] : ('当前已经是 ' + targetName + '，无需切换'), 'ok');
+      return;
+    }
+    const warns = (chk.warnings || []).filter(w => !/无需切换/.test(w));
+    const msg = '将把 PyTorch 从「' + curName + '」切换为「' + targetName + '」（' + ((chk.target && chk.target.desc) || '') +
+      '）：先卸载现有 torch / torchvision / PyG 扩展，再下载安装目标版本，期间模型无法加载。' +
+      (warns.length ? '\n\n注意：\n• ' + warns.join('\n• ') : '') + '\n\n可能需要几分钟，继续？';
+    if (!confirm(msg)) return;
+    const hint = $('#torchSwitching');
+    if (hint) hint.classList.remove('hidden');
+    const out = await api('/admin/api/environment/torch', { method: 'POST', body: { variant } });
+    if (out && out.already) {
+      toast(out.message || ('当前已经是 ' + targetName + '，无需切换'), 'ok');
+      if (hint) hint.classList.add('hidden');
+      return;
+    }
+    toast('已开始切换到 ' + targetName + '，完成后会刷新状态', 'ok');
+    pollTorchSwitch();
+  } catch (err) {
+    toast(err.message, 'error');
+    const hint = $('#torchSwitching');
+    if (hint) hint.classList.add('hidden');
+  } finally {
+    // 重绘后按钮状态由服务端环境状态决定；这里把本次点击的按钮恢复可点（若仍未激活）
+    const b = document.querySelector('.torch-seg-btn[data-torch-variant="' + variant + '"]');
+    if (b && !b.classList.contains('active')) b.disabled = false;
+  }
 }
 
 function pollTorchSwitch() {
@@ -508,7 +701,57 @@ function pollEnvInstall() {
 const GPU_PKG_HINT = '需包含适配便携 Python 3.10（cp310 · win_amd64）的离线 wheel：torch 2.2.2+cu121、torchvision 0.17.2+cu121，' +
   '以及 PyG 扩展 torch_scatter / torch_sparse / torch_cluster（+pt22cu121）。支持 .zip 或 wheel 所在目录，全程不联网。';
 
-const gpuPkgUi = { timer: null, open: false, path: '', hint: '', hintClass: 'muted' };
+const gpuPkgUi = { timer: null, open: false, path: '', hint: '', hintClass: 'muted', check: null, checking: false, checkedPath: '' };
+
+function gpuPkgCheckHtml(chk) {
+  if (!chk) return '';
+  const checks = Array.isArray(chk.checks) ? chk.checks : [];
+  const problems = Array.isArray(chk.problems) ? chk.problems : [];
+  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
+  if (!checks.length && !problems.length && !warnings.length) return '';
+  let html = '<div class="st-progress" style="margin-top:8px">';
+  html += checks.map(c =>
+    '<div class="row" style="gap:6px;align-items:flex-start"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
+    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
+    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('');
+  if (problems.length) {
+    html += '<div class="err-text" style="margin-top:6px">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
+  }
+  if (warnings.length) {
+    html += '<div class="muted" style="margin-top:6px">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
+async function checkGpuPackagePath(path, deep) {
+  const raw = String(path || '').trim();
+  if (!raw) { gpuPkgUi.check = null; gpuPkgUi.checkedPath = ''; return null; }
+  gpuPkgUi.checking = true;
+  gpuPkgUi.hint = '正在校验 GPU 安装包…';
+  gpuPkgUi.hintClass = 'muted';
+  if (state.page === 'settings') paintGpuPkgUi(true);
+  try {
+    const out = await api('/admin/api/environment/gpu-package/check', {
+      method: 'POST', timeoutMs: 240000, body: { path: raw, deep: deep !== false }
+    });
+    gpuPkgUi.check = out;
+    gpuPkgUi.checkedPath = raw;
+    gpuPkgUi.checking = false;
+    gpuPkgUi.hint = out.ok ? '校验通过，可以开始离线导入' : '校验未通过，请根据下方提示修正后重试';
+    gpuPkgUi.hintClass = out.ok ? 'ok-text' : 'err-text';
+    return out;
+  } catch (err) {
+    gpuPkgUi.check = { ok: false, checks: [], problems: [err.message], warnings: [] };
+    gpuPkgUi.checkedPath = raw;
+    gpuPkgUi.checking = false;
+    gpuPkgUi.hint = err.message;
+    gpuPkgUi.hintClass = 'err-text';
+    return gpuPkgUi.check;
+  } finally {
+    if (state.page === 'settings') paintGpuPkgUi(true);
+  }
+}
 
 function stopGpuPkgPoll() {
   if (gpuPkgUi.timer) { clearInterval(gpuPkgUi.timer); gpuPkgUi.timer = null; }
@@ -551,14 +794,22 @@ function pollGpuPkgInstall() {
 }
 
 function gpuPkgPanelHtml(running) {
+  const chk = gpuPkgUi.check;
+  const checking = !!gpuPkgUi.checking;
+  const stale = !!(chk && gpuPkgUi.checkedPath && gpuPkgUi.path && chk && gpuPkgUi.checkedPath !== gpuPkgUi.path);
+  const bad = !!(chk && chk.ok === false);
+  const goDisabled = running || checking || bad;
   return '<div id="gpuPkgPanel" class="st-panel">' +
     '<div class="st-panel-title">导入离线 GPU 安装包</div>' +
     '<div class="st-panel-sub">' + esc(GPU_PKG_HINT) + '</div>' +
     '<div class="field"><label for="gpuPkgPath">安装包路径（.zip 或 wheel 目录）</label>' +
     '<div class="row"><div class="grow"><input type="text" id="gpuPkgPath" value="' + esc(gpuPkgUi.path) + '" placeholder="例如 D:/下载/gpu-package-cu121-cp310.zip" autocomplete="off" spellcheck="false"' + (running ? ' disabled' : '') + '></div>' +
-    '<button class="btn sm" id="gpuPkgPick"' + (running ? ' disabled' : '') + '>选择文件…</button></div>' +
-    (gpuPkgUi.hint ? '<div class="field-hint" id="gpuPkgHint"><span class="' + esc(gpuPkgUi.hintClass || 'muted') + '">' + esc(gpuPkgUi.hint) + '</span></div>' : '') + '</div>' +
-    '<div class="btn-row"><button class="btn sm primary" id="gpuPkgGo"' + (running ? ' disabled' : '') + '>开始离线导入</button>' +
+    '<button class="btn sm" id="gpuPkgPick"' + (running ? ' disabled' : '') + '>选择文件…</button>' +
+    '<button class="btn sm" id="gpuPkgCheck"' + (running || checking ? ' disabled' : '') + '>' + (checking ? '校验中…' : '校验') + '</button></div>' +
+    (gpuPkgUi.hint ? '<div class="field-hint" id="gpuPkgHint"><span class="' + esc(gpuPkgUi.hintClass || 'muted') + '">' + esc(gpuPkgUi.hint) + '</span></div>' : '') +
+    (stale ? '<div class="field-hint">路径已修改，点击「校验」重新检查。</div>' : '') +
+    '<div id="gpuPkgPanelCheck">' + (chk && !stale ? gpuPkgCheckHtml(chk) : '') + '</div></div>' +
+    '<div class="btn-row"><button class="btn sm primary" id="gpuPkgGo"' + (goDisabled ? ' disabled' : '') + '>开始离线导入</button>' +
     '<span class="small muted">导入会先卸载当前 PyTorch 再安装包内 GPU 版；期间先卸载正在运行的模型。</span></div></div>';
 }
 
@@ -710,6 +961,8 @@ async function onRootClick(e) {
     mdDlUi.impKey = key || '';
     mdDlUi.impHint = '';
     mdDlUi.impHintClass = 'muted';
+    mdDlUi.impCheck = null;
+    mdDlUi.impCheckedSig = '';
     paintMdDlUi(true);
     const el = $('#mdZipPath');
     if (el) el.focus();
@@ -729,9 +982,15 @@ async function onRootClick(e) {
       });
       if (out && out.path) {
         mdDlUi.impPath = out.path;
-        mdDlUi.impHint = '已选择：' + out.path;
+        mdDlUi.impKey = '';
+        mdDlUi.impForce = false;
+        mdDlUi.impCheck = null;
+        mdDlUi.impCheckedSig = '';
+        mdDlUi.impHint = '已选择：' + out.path + '，正在校验…';
         mdDlUi.impHintClass = 'mono';
         toast('已选择：' + out.path, 'ok');
+        paintMdDlUi(true);
+        await checkMdZipImport();
       } else if (out && out.ok === false && !out.cancelled) {
         mdDlUi.impHint = '原生文件选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
         mdDlUi.impHintClass = 'err-text';
@@ -752,15 +1011,32 @@ async function onRootClick(e) {
     const input = $('#mdZipPath');
     const keyEl = $('#mdZipKey');
     const forceEl = $('#mdZipForce');
+    const strictEl = $('#mdZipStrict');
     mdDlUi.impPath = (input ? input.value : (mdDlUi.impPath || '')).trim();
     mdDlUi.impKey = keyEl ? keyEl.value : (mdDlUi.impKey || '');
     mdDlUi.impForce = !!(forceEl && forceEl.checked);
+    mdDlUi.impStrict = !!(strictEl && strictEl.checked);
     if (!mdDlUi.impPath) { toast('请先选择或填写模型压缩包（.zip）路径', 'error'); return; }
+    // 提交前先做只读预检：不通过时明示原因并阻止（避免解压到一半才失败）
+    const sig = mdImpCheckSig();
+    if (!mdDlUi.impCheck || mdDlUi.impCheckedSig !== sig) {
+      const chk = await checkMdZipImport();
+      if (!chk || !chk.ok) {
+        const first = (chk && chk.problems && chk.problems[0]) || '校验未通过';
+        toast('模型压缩包校验未通过：' + first, 'error');
+        return;
+      }
+    }
+    if (!mdDlUi.impCheck.ok) {
+      const first = (mdDlUi.impCheck.problems && mdDlUi.impCheck.problems[0]) || '校验未通过';
+      toast('模型压缩包校验未通过：' + first, 'error');
+      return;
+    }
     go.disabled = true;
     try {
       const out = await api('/admin/api/models/import', {
         method: 'POST', timeoutMs: 60000,
-        body: { path: mdDlUi.impPath, key: mdDlUi.impKey || 'auto', force: mdDlUi.impForce }
+        body: { path: mdDlUi.impPath, key: mdDlUi.impKey || 'auto', force: mdDlUi.impForce, strict_md5: mdDlUi.impStrict }
       });
       mdDlUi.impLast = out;
       mdDlUi.impHint = '已开始导入，进度会实时显示在下方…';
@@ -772,6 +1048,7 @@ async function onRootClick(e) {
       mdDlUi.impHint = err.message;
       mdDlUi.impHintClass = 'err-text';
       toast(err.message, 'error');
+      go.disabled = false;
       paintMdDlUi(true);
     }
     return;
@@ -807,9 +1084,13 @@ async function onRootClick(e) {
       });
       if (out && out.path) {
         gpuPkgUi.path = out.path;
-        gpuPkgUi.hint = '已选择：' + out.path;
+        gpuPkgUi.check = null;
+        gpuPkgUi.checkedPath = '';
+        gpuPkgUi.hint = '已选择：' + out.path + '，正在校验…';
         gpuPkgUi.hintClass = 'mono';
         toast('已选择：' + out.path, 'ok');
+        paintGpuPkgUi(true);
+        await checkGpuPackagePath(out.path, true);
       } else if (out && out.ok === false && !out.cancelled) {
         gpuPkgUi.hint = '原生选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
         gpuPkgUi.hintClass = 'err-text';
@@ -824,12 +1105,36 @@ async function onRootClick(e) {
     }
     return;
   }
+  if (e.target.closest('#gpuPkgCheck')) {
+    const btn = e.target.closest('#gpuPkgCheck');
+    if (btn.disabled) return;
+    const input = $('#gpuPkgPath');
+    gpuPkgUi.path = (input ? input.value : (gpuPkgUi.path || '')).trim();
+    if (!gpuPkgUi.path) { toast('请先选择或填写 GPU 安装包路径', 'error'); return; }
+    btn.disabled = true;
+    await checkGpuPackagePath(gpuPkgUi.path, true);
+    return;
+  }
   if (e.target.closest('#gpuPkgGo')) {
     const go = e.target.closest('#gpuPkgGo');
     if (go.disabled) return;
     const input = $('#gpuPkgPath');
     gpuPkgUi.path = (input ? input.value : (gpuPkgUi.path || '')).trim();
     if (!gpuPkgUi.path) { toast('请先选择或填写 GPU 安装包路径', 'error'); return; }
+    // 切换前先校验：设备是否支持、安装包是否合法、环境是否就绪（失败明示原因并阻止）
+    if (!gpuPkgUi.check || gpuPkgUi.checkedPath !== gpuPkgUi.path) {
+      const chk = await checkGpuPackagePath(gpuPkgUi.path, true);
+      if (!chk || !chk.ok) {
+        const first = (chk && chk.problems && chk.problems[0]) || '校验未通过';
+        toast('GPU 安装包校验未通过：' + first, 'error');
+        return;
+      }
+    }
+    if (!gpuPkgUi.check.ok) {
+      const first = (gpuPkgUi.check.problems && gpuPkgUi.check.problems[0]) || '校验未通过';
+      toast('GPU 安装包校验未通过：' + first, 'error');
+      return;
+    }
     if (!confirm('离线导入会先卸载当前 PyTorch 再安装包内 GPU 版（torch 2.2.2+cu121 等），期间模型无法加载。继续？')) return;
     go.disabled = true;
     try {
@@ -922,39 +1227,13 @@ async function onRootClick(e) {
     }
     return;
   }
-  if (e.target.closest('#torchToGpu')) {
-    const btn = e.target.closest('#torchToGpu');
-    if (btn.disabled) return;
-    if (!confirm('安装 GPU 版 PyTorch（CUDA 12.1，约 2.3GB）会下载并替换当前 CPU 版，可能需要几分钟。继续？')) return;
-    btn.disabled = true;
-    const hint = $('#torchSwitching');
-    if (hint) hint.classList.remove('hidden');
-    try {
-      await api('/admin/api/environment/torch', { method: 'POST', body: { variant: 'gpu' } });
-      toast('已开始安装 GPU 版，完成后会刷新状态', 'ok');
-      pollTorchSwitch();
-    } catch (err) {
-      toast(err.message, 'error');
-      btn.disabled = false;
-      if (hint) hint.classList.add('hidden');
-    }
-    return;
-  }
-  if (e.target.closest('#torchToCpu')) {
-    const btn = e.target.closest('#torchToCpu');
-    if (!confirm('卸载 GPU 版 PyTorch 并安装 CPU 版，可释放约 2.3GB 磁盘空间。继续？')) return;
-    btn.disabled = true;
-    const hint = $('#torchSwitching');
-    if (hint) hint.classList.remove('hidden');
-    try {
-      await api('/admin/api/environment/torch', { method: 'POST', body: { variant: 'cpu' } });
-      toast('已开始卸载 GPU 版并安装 CPU 版', 'ok');
-      pollTorchSwitch();
-    } catch (err) {
-      toast(err.message, 'error');
-      btn.disabled = false;
-      if (hint) hint.classList.add('hidden');
-    }
+  if (e.target.closest('#torchSeg')) {
+    const btn = e.target.closest('.torch-seg-btn');
+    if (!btn || btn.disabled) return;
+    if (btn.classList.contains('active')) return;  // 点当前版本：无需切换
+    const variant = btn.getAttribute('data-torch-variant');
+    if (variant !== 'cpu' && variant !== 'gpu') return;
+    await switchTorchVariant(variant, btn);
     return;
   }
   /* ---- 保存 / 重启 / 刷新 ---- */
@@ -1083,6 +1362,8 @@ function envTabHtml(s) {
   const tc = env.torch || {};
   const torchVariant = tc.variant || 'none';
   const canGpu = !!env.can_install_gpu;
+  // 当前未安装 PyTorch 时没有“当前”态：两个按钮都可点，先跑切换检查再决定能否安装
+  const torchUnset = !(torchVariant === 'gpu' || torchVariant === 'cpu');
   const envInstall = env.install || {};
   const gpuPkg = env.gpuPackage || gpuPkgUi.last || {};
   const gpuPkgRunning = !!gpuPkg.running;
@@ -1145,16 +1426,36 @@ function envTabHtml(s) {
     ? '补装缺失的 PyTorch / 模型依赖'
     : '重新校验已装组件并补装损坏依赖，已就绪的会跳过';
 
-  let torchBtn = '';
-  if (torchVariant === 'gpu') {
-    torchBtn = '<button class="btn sm" id="torchToCpu" title="卸载 GPU 版 torch，改回 CPU 版"' + (envBusy ? ' disabled' : '') + '>改回 CPU 版</button>';
-  } else {
-    const gpuLabel = canGpu ? '安装 GPU 版（约 2.3GB）' : '安装 GPU 版';
-    const gpuTitle = envBusy ? '有环境任务正在进行'
-      : (canGpu ? '安装 CUDA 12.1 版 PyTorch 与配套扩展' : '未检测到可用 NVIDIA GPU（或驱动 CUDA 低于 12.1）');
-    torchBtn = '<button class="btn sm' + ((canGpu && !envBusy && !needsRepair && !installedAny) ? ' primary' : '') + '" id="torchToGpu"' +
-      ((canGpu && !envBusy) ? '' : ' disabled') + ' title="' + esc(gpuTitle) + '">' + esc(gpuLabel) + '</button>';
+  // PyTorch 版本切换器：CPU 版 ↔ GPU 版 双态分段控件（当前版本高亮，点另一态触发切换前检查）
+  const curVariant = torchVariant === 'gpu' || torchVariant === 'cpu' ? torchVariant : '';
+  const busyNow = envBusy || !!torchUi.checking;
+  const gpuTitle = canGpu ? '切换到 GPU 版 PyTorch（CUDA 12.1，约 2.3 GB 下载）'
+    : '本机未检测到可用 NVIDIA GPU（或驱动 CUDA 低于 12.1），无法切换到 GPU 版';
+  const cpuTitle = curVariant === 'gpu' ? '切换到 CPU 版 PyTorch（卸载 GPU 版，释放约 2.3 GB）'
+    : '使用 CPU 版 PyTorch（无 GPU 加速）';
+  const segBtn = (v, label, title) => {
+    const active = curVariant === v;
+    // 未安装 PyTorch 时两态都能点（由切换检查判定能否安装）；已装某版本时另一态按设备能力决定是否可点
+    const disabled = busyNow || (torchUnset ? false : (active ? false : (v === 'gpu' && !canGpu)));
+    return '<button class="torch-seg-btn' + (active ? ' active' : '') + '" data-torch-variant="' + v + '"' +
+      (disabled ? ' disabled' : '') + (active ? ' aria-pressed="true"' : ' aria-pressed="false"') +
+      ' title="' + esc(active ? ('当前为 ' + label) : title) + '">' +
+      '<span class="torch-seg-dot"></span>' + label +
+      (active ? '<span class="torch-seg-tag">当前</span>' : '') + '</button>';
+  };
+  let torchBtn = '<div class="st-torch-switch" id="torchSeg" title="' +
+    esc(envBusy ? '有环境任务正在进行' : '点击另一版本可切换 PyTorch（切换前会先检查设备与环境）') + '">' +
+    '<span class="small muted">PyTorch 版本</span>' +
+    '<div class="torch-seg" role="group" aria-label="PyTorch 版本切换">' +
+      segBtn('cpu', 'CPU 版', cpuTitle) + segBtn('gpu', 'GPU 版', gpuTitle) +
+    '</div></div>';
+  // 目标版本已不再可选（如驱动被降级后 GPU 版不可用）：不再展示旧检查结果
+  if (torchUi.checkVariant === 'gpu' && !canGpu && torchUi.checkVariant !== curVariant) {
+    torchUi.check = null;
+    torchUi.checking = false;
+    torchUi.checkVariant = '';
   }
+  const showCheck = !!(torchUi.check || torchUi.checking) && torchUi.checkVariant && torchUi.checkVariant !== curVariant;
 
   return '<div class="card st-card">' +
     '<div class="st-hero">' +
@@ -1186,6 +1487,7 @@ function envTabHtml(s) {
     '<div id="envInstalling" class="st-progress"' + (envBusy ? '' : ' style="display:none"') + '>' +
       (envBusy ? esc((envInstallState.step || '正在处理运行环境') + ' · ' + (envInstallState.percent || 0).toFixed(1) + '%' +
         (envInstallState.detail ? ' · ' + envInstallState.detail : '')) : '') + '</div>' +
+    '<div id="torchCheckBox">' + (showCheck ? torchCheckHtml(torchUi.check, !!torchUi.checking, torchUi.checkVariant) : '') + '</div>' +
     '<div id="gpuPkgPanelWrap">' + (gpuPkgUi.open ? gpuPkgPanelHtml(!!gpuPkgRunning) : '') + '</div>' +
     '<div id="gpuPkgStatus">' + gpuPkgStatusHtml(gpuPkgUi.last) + '</div>' +
     (env.install_log ? '<div class="st-note">安装日志：<span class="mono">' + esc(env.install_log) + '</span></div>' : '') +
@@ -1334,7 +1636,18 @@ export function paint(data, force = false) {
   }
   // 这些区块由内部签名控制局部重绘，正文重绘后必须清掉旧签名
   releaseSkeleton();
-  if (state.settingsTab === 'env') paintGpuPkgUi(false);
+  if (state.settingsTab === 'env') {
+    paintGpuPkgUi(false);
+    // 检查结果 / 正在检查状态独立于正文签名：点击切换器时正文签名不变，需在此同步检查结果区
+    const box = $('#torchCheckBox');
+    if (box) {
+      const tv = (((s.environment || {}).torch) || {}).variant || '';
+      const show = !!((torchUi.check || torchUi.checking) && torchUi.checkVariant && torchUi.checkVariant !== tv);
+      const html = show ? torchCheckHtml(torchUi.check, !!torchUi.checking, torchUi.checkVariant) : '';
+      const bsig = hashStr(html);
+      if (box.dataset.sig !== bsig) { box.innerHTML = html; box.dataset.sig = bsig; }
+    }
+  }
   if ($('#mdRows')) paintMdDlUi(true);
   const envInstall = (s.environment || {}).install || {};
   if (envInstall.running) pollEnvInstall();

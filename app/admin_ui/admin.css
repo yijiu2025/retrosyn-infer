@@ -182,6 +182,7 @@ table.tbl tr:hover td { background: var(--panel-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .nowrap { white-space: nowrap; }
 .err-text { color: var(--red); }
+.ok-text { color: var(--green); }
 #lgSearch { max-width: 240px; }
 
 .meter { height: 7px; border-radius: 4px; background: #eef0f3; overflow: hidden; }
@@ -404,3 +405,26 @@ input[readonly] { background: var(--panel-2); }
 .st-panel-sub { font-size: var(--fs-sm); color: var(--text-2); margin: 4px 0 10px; line-height: 1.55; }
 .st-settings-wrap { display: flex; flex-direction: column; gap: 0; }
 .st-settings-wrap .banner.warn { margin-bottom: 12px; }
+
+/* ---------- PyTorch 版本切换器（CPU 版 ↔ GPU 版） ---------- */
+.st-torch-switch { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.torch-seg { display: inline-flex; align-items: stretch; padding: 2px; gap: 2px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius); }
+.torch-seg-btn {
+  display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: var(--text-2);
+  font-family: inherit; font-size: var(--fs-sm); line-height: 1.4; padding: 4px 11px; border-radius: 6px; cursor: pointer;
+  white-space: nowrap; transition: background .12s, color .12s, box-shadow .12s;
+}
+.torch-seg-btn:hover:not(:disabled):not(.active) { background: #eceff4; color: var(--text); }
+.torch-seg-btn.active { background: var(--panel); color: var(--primary); font-weight: 500; box-shadow: 0 1px 2px rgba(16, 24, 40, .1); cursor: default; }
+.torch-seg-btn:disabled { opacity: .45; cursor: not-allowed; }
+.torch-seg-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .55; flex: 0 0 6px; }
+.torch-seg-btn.active .torch-seg-dot { opacity: 1; }
+.torch-seg-btn .torch-seg-tag { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: 2px; }
+.torch-seg-btn.active .torch-seg-tag { color: var(--primary); opacity: .8; }
+.torch-switch-go { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); color: var(--text-2); }
+.torch-check { margin-top: 8px; }
+.torch-check-list { display: flex; flex-direction: column; gap: 4px; }
+.torch-check-row { display: flex; align-items: flex-start; gap: 6px; line-height: 1.5; }
+.torch-check-row .pill { flex: 0 0 auto; padding: 1px 8px; font-size: 11px; }
+.torch-check-msg { margin-top: 6px; }
+.torch-check-msg > div + div { margin-top: 2px; }
