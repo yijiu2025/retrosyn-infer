@@ -122,7 +122,7 @@ function renderPlan(s){
   const items = [];
   if(p.need_python) items.push('下载便携 Python 3.10（约 ' + (p.python_mb || 35) + ' MB）到 runtime/（多源测速 + 多线程分片下载）');
   items.push('安装 ' + (p.torch || (eff === 'gpu' ? 'GPU 版 PyTorch 2.2.2+cu121（CUDA 12.1，GPU 首选）' : 'CPU 版 PyTorch 2.2.2')));
-  items.push('安装 ' + (p.packages || 23) + ' 项模型与化学依赖（多线程下载）');
+  items.push('安装 ' + (p.packages || 23) + ' 项运行时与化学依赖（多线程下载；不含模型权重，模型需装好后进管理后台手动导入）');
   const mirrorTxt = (p.mirror === 'auto' || !p.mirror)
     ? ('自动测速选最快' + (p.mirror_resolved ? '（当前最快：' + p.mirror_resolved + '）' : ''))
     : p.mirror;

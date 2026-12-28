@@ -523,3 +523,61 @@ chmod +x start.sh scripts/*.sh
 | `app/admin_ui/core/ui.js` | 未安装提示增加「点本页上方『导入模型』直接导入模型 zip」 |
 | `app/admin_ui/core/state.js` | `navigate()` 增加页面 `teardown()` 钩子 |
 | `README.md` | 更新 5.2 管理后台导入、5.5 提示文案、第 8 节离线 GPU 包、第 10 节菜单、FAQ、English 简补 |
+
+---
+
+## 9. 本轮修复（2026-12-28 17:10 日志）：多线程下载阶段静默无进展 · 明确安装阶段不装模型权重
+
+### 9.1 现象与现场
+
+用户贴出的 17:10 日志停在：
+
+```
+pip: Collecting mpmath<1.4,>=1.1.0 (from sympy)
+17:10:41  安装 GPU 版 PyTorch：普通依赖解析使用 https://pypi.mirrors.ustc.edu.cn/simple
+17:10:41  安装 GPU 版 PyTorch：已按索引页直接锁定 torch-2.2.2+cu121-cp310-cp310-win_amd64.whl、torchvision-0.17.2+cu121-cp310-cp310-win_amd64.whl 与 10 个普通依赖，跳过整包下载轮子元数据
+17:10:41  安装 GPU 版 PyTorch：共 12 个包，使用多线程下载（每包 8 线程，同时 4 个包）
+```
+
+现场 `F:/aaa/retrosyn-infer/data/bootstrap/install.log`（41 行）证实：从 `17:10:41` 到 `17:14:22`「安装 GPU 版 PyTorch（本地安装）：--no-index --find-links …wheels-5528 …」之间**整整 221 秒没有任何一行日志**，安装页 detail 停在「…共 12 个包，使用多线程下载…」，看起来完全卡死；`17:16:34` 用户终止安装。同时用户提出：**模型必须进后台手动安装，自动安装阶段不要装模型**。
+
+### 9.2 根因
+
+1. **探测/等首字节阶段零日志、零心跳**：`pkg_thread_download` 只在有字节到达时（`_bytes`，每 0.35s 刷状态、每 8s 写日志）才输出；而 `_pkg_download_one` 对每个包先 `_probe_download(url, timeout=20.0)`——HEAD 失败再 GET，各 20 秒、合计最多 40 秒；12 个包、4 并发，仅探测就最多 3 轮 ≈ 120 秒以上，期间**没有任何事件/日志**，`_download_part` 收到首字节前同样静默。这就是 221 秒「停一会看不到动静」的直接原因。
+2. **总字节从未登记，进度信息失真**：`pkg_thread_download` 里定义了 `_on_file_total(name, total)` 却**从未调用（死代码）**；`_download_part` 的回调只传 `total=0.0`，多线程路径下 `total_bytes_seen` 恒为 0 → `total_est = max(0, done_bytes) = done_bytes` → `frac` 恒为 0.9、百分比直接跳到阶段上限、detail 永远是「已下载 X / 共约 X」，既看不到真实总量也看不出还剩多少。
+3. **单包无开始/完成日志**：哪个包开始下载、大小多少、是否走分片/单连接、是否完成，全都没有日志；12 个包在 4 并发下轮转，没有这些信息很难判断「是在下大包还是卡住了」。
+4. **文案歧义**：计划项写「安装 N 项**模型**与化学依赖」、日志标签「安装模型与化学依赖」，容易被理解为「会自动装模型权重」。经全仓库核查（`scripts/bootstrap.py`、`bootstrap.ps1`、`start.bat/sh`、`app/main.py`、`app/services/model_manager.py`、`model_runtime.py`、`model_import.py`、后台前端等）：**安装/启动/预加载阶段不存在任何下载或安装模型权重的代码**——`scripts/download_model.py` 只在用户手动执行或后台导入已有 zip 时被复用，`app/main.py` 首次启动只写 `default_model/preload_models` 键，`model_manager` 预加载前先 `is_installed()` 判断未安装就跳过。本轮仅澄清文案并固化这一约束。
+
+### 9.3 修复（`scripts/bootstrap.py`、`scripts/install-page.html`）
+
+- **独立心跳线程**：`pkg_thread_download` 新增 `_heartbeat` 线程（`PKG_HEARTBEAT_SECONDS = 5.0`），下载进行期间每 5 秒必刷一次 `set_state(detail=…, download=…)`，并在距上次日志 ≥4 秒时写一行进度日志（含已下载/总量、已完成包数、当前阶段、当前包）：探测阶段显示「正在探测下载源（已获取大小 X，判断是否支持分片）」+「若长时间停在此处，说明镜像响应慢，超时后会自动回退」；无字节到达时附「（已等待 N 秒）」；`finally` 中 `stop_evt.set()` + `join`，异常/取消不会遗留线程。
+- **每包真实总字节登记**：`_pkg_download_one` 新增 `on_event(kind, info)` 事件回调；探测拿到总大小后立即 `probe` 事件 → 外层 `_on_file_total(name, total)` 登记进 `seen_names/total_bytes_seen`；同时单连接回退改用 `_download_single(..., on_bytes=...)` 的字节级回调（不再丢弃直连进度）→ `total_est = max(total_bytes_seen, done_bytes, known_bytes)`，`pct` 与 `detail` 显示真实「已下载 X / 共 Y」，页面 `#dlbox`（`done/total/pct/done_total/total_seen/files`）恢复真实进度。
+- **逐包阶段日志**：`probe_start`/`probe`/`part_start`（「开始下载 pkg（3.0 MB，8 线程分片）」）/`merge`（「分片下载完成，正在合并」）/`fallback`（「分片失败，回退单连接重试：…」）/`single_start`/`skip`（「已在本地缓存，跳过下载」）/`done`（「已下载 pkg（3.0 MB）」），全部写入 `install.log` 与页面 `logs`。
+- **收尾汇总**：全部完成后打印「全部 N 个包下载完成，共 X，耗时 T 秒」，再把 `download` 置空进入本地安装阶段。
+- **单连接小包阈值**：`PKG_MIN_CHUNK` 512 KB → 1 MB，小包直接单连接，减少「先 HEAD/GET 探测再分片」的等待。
+- **文案澄清 + 不自动装模型**：
+  - 安装计划项改为「安装 N 项**运行时与化学依赖**（多线程下载；不含模型权重，模型需装好后进管理后台手动导入）」；
+  - 日志标签「安装模型与化学依赖」→「安装运行时与化学依赖」，并在该阶段开始处打印「说明：本阶段只下载 Python 依赖包，不会自动安装模型权重；模型需在管理后台「模型管理 → 导入模型」手动安装」；
+  - `bootstrap.py` 文件头注释明确写出「安装器绝不自动下载或安装模型权重……请勿在此流程中加入任何自动拉取模型权重的逻辑」；
+  - README 第 3 节新增同义说明；**未新增任何自动下载模型权重的逻辑**。
+
+### 9.4 验证记录（本机 Windows，2026-12-28 18:2x；本地回环 HTTP 模拟，不访问外网）
+
+| 验证项 | 结果 |
+| --- | --- |
+| `runtime/python.exe -m py_compile scripts/bootstrap.py` | 通过 |
+| 自测 1：6 个 3 MB 包，支持 Range 的分片慢速服务（64KB/0.35s） | 6 个文件全部下载成功、sha256 校验通过；日志依次出现「共 6 个包，使用多线程下载…」「开始并发下载，进度与心跳每约 5 秒刷新…」「开始下载 pkg0（3.0 MB，3 线程分片）」「…已下载 9.0 MB / 共 12.0 MB · 已完成 0/6 个包 · 正在下载（3.0 MB）（已等待 5 秒）」…「分片下载完成，正在合并」「已下载 pkgX」「全部 6 个包下载完成，共 18.0 MB，耗时 10 秒」；最终 `percent=62.5`、`download=None` |
+| 自测 2：2 个 1.2 MB 包，不支持 Range + 首字节延迟 1.5s 的慢服务 | 自动走单连接；日志出现「开始单连接下载 slow1（1.2 MB）」，5s/10s 各一条「已下载 512 KB / 共 2.3 MB · 已完成 0/2 个包 · 正在单连接下载（1.2 MB）（已等待 5 秒）」「已下载 2.0 MB / 共 2.3 MB …（已等待 10 秒）」，下载完成、校验通过 |
+| 自测 3：HEAD 探测延迟 1.2s 的分片服务 | 日志出现「p0：正在探测下载源」「p2：正在探测下载源（已获取大小 2.0 MB，判断是否支持分片）」，随后正常分片下载完成 |
+| 自测 4：sha256 不一致的包 | 1 秒内抛「多线程下载依赖失败：bad：文件校验失败（sha256 不一致）」，无心跳线程残留（`Threading.enumerate()` 仅 MainThread + 本地测试服务线程） |
+| 全仓库核查「是否会自动装模型权重」 | 无任何自动下载/安装模型权重的代码路径；仅 `scripts/download_model.py`（手动脚本）与 `app/services/model_import.py`（按本机 zip 路径导入已有包，不联网） |
+| `node --input-type=module --check`（install-page.html 本次仅改一行中文文案，未改脚本语法） | 无需重跑；文案为纯文本替换 |
+
+### 9.5 变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `scripts/bootstrap.py` | `_download_single` 增加 `on_bytes` 字节级回调与 `on_progress=None` 可选；`_pkg_download_one` 增加 `on_event` 阶段事件、探测后登记总大小、单连接回退保留进度；`pkg_thread_download` 新增 5s 心跳线程、每包真实总量统计（修复 `_on_file_total` 死代码）、逐包阶段日志与收尾耗时汇总、模型权重说明日志；`PKG_MIN_CHUNK` 512KB→1MB、`PKG_HEARTBEAT_SECONDS=5.0`；`install_deps` 标签改写；文件头注释固化「不自动装模型权重」 |
+| `scripts/install-page.html` | 安装计划项文案改为「安装 N 项运行时与化学依赖（多线程下载；不含模型权重，模型需装好后进管理后台手动导入）」 |
+| `README.md` | 第 3 节新增「安装阶段只装运行环境与 Python 依赖，不会自动下载/安装模型权重」说明 |
+| `docs/installer-fixes-2026-12-27.md` | 新增第 9 节（现象、根因、修复、验证记录、变更文件） |

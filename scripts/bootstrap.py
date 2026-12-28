@@ -5,7 +5,10 @@
   2. 展示「安装前确认」Web 页面（显示检测结果与安装计划），**必须点击「确定安装」才开始安装**；
   3. 在线下载便携 Python 3.10（python-build-standalone，约 35MB；支持多线程分片下载 + 断点续传）并解压到 runtime/；
   4. 通过 Web 进度页面实时显示下载 / 安装进度与日志；
-  5. 安装 torch（GPU 版或 CPU 版）与全部模型/化学依赖；
+  5. 安装 torch（GPU 版或 CPU 版）与全部运行时/化学依赖。
+     **安装器绝不自动下载或安装模型权重**：自动安装阶段只安装 Python 依赖包（PyTorch、
+     RDKit、graphium 等），模型权重必须由用户在管理后台「模型管理 → 导入模型」手动安装。
+     请勿在此流程中加入任何自动拉取模型权重的逻辑。
   6. 校验通过后以退出码 42 退出，由 start.bat / start.sh 自动启动管理后台。
 
 Usage:
@@ -122,7 +125,9 @@ DL_MIN_CHUNK = 1024 * 1024
 # pip 依赖下载并发数（每个文件内部还可分片）
 PKG_THREADS = 8
 PKG_PARALLEL_FILES = 4
-PKG_MIN_CHUNK = 512 * 1024
+PKG_MIN_CHUNK = 1024 * 1024
+# 多线程下载阶段心跳间隔（秒）：探测源/等首字节期间也会刷新页面与日志，避免长时间「没动静」
+PKG_HEARTBEAT_SECONDS = 5.0
 
 # 必需依赖：(pip 包名, import 模块名)
 # 注意：retrochimera（源码在 core/）在 import 阶段就会 import pytorch_lightning
@@ -1213,8 +1218,13 @@ def _probe_download(url: str, timeout: float = 25.0) -> Tuple[int, bool]:
     return 0, False
 
 
-def _download_single(url: str, target: Path, on_progress: Any) -> None:
-    """回退用单连接下载（支持基于已有 .part 的断点续传）。"""
+def _download_single(url: str, target: Path, on_progress: Any = None,
+                     on_bytes: Optional[Any] = None) -> None:
+    """回退用单连接下载（支持基于已有 .part 的断点续传）。
+
+    on_progress(detail, speed) 每 0.35s 回调一次（可为 None）；
+    on_bytes(inc, total) 每写入一块数据回调一次，用于汇总字节级进度。
+    """
     req_headers = {"User-Agent": "RetroSyn-Node-Bootstrap/" + VERSION}
     exist = target.stat().st_size if target.is_file() else 0
     if exist > 0:
@@ -1241,12 +1251,18 @@ def _download_single(url: str, target: Path, on_progress: Any) -> None:
                         break
                     fh.write(chunk)
                     done += len(chunk)
+                    if on_bytes is not None:
+                        try:
+                            on_bytes(len(chunk), total)
+                        except Exception:  # noqa: BLE001
+                            pass
                     now = time.time()
                     if now - last_report >= 0.35:
-                        speed = done / max(0.1, now - t0) / 1024 / 1024
-                        size_txt = (f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB"
-                                    if total else f"已下载 {done / 1024 / 1024:.1f} MB")
-                        on_progress(size_txt, speed)
+                        if on_progress is not None:
+                            speed = done / max(0.1, now - t0) / 1024 / 1024
+                            size_txt = (f"已下载 {done / 1024 / 1024:.1f} MB / {total / 1024 / 1024:.1f} MB"
+                                        if total else f"已下载 {done / 1024 / 1024:.1f} MB")
+                            on_progress(size_txt, speed)
                         last_report = now
     except Exception:
         raise
@@ -2133,19 +2149,33 @@ def _sha256_file(path: Path) -> str:
 
 
 def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
-                      on_bytes: Optional[Any] = None) -> Path:
+                      on_bytes: Optional[Any] = None,
+                      on_event: Optional[Any] = None) -> Path:
     """下载单个依赖包到 dest_dir（多线程分片；不支持分片时单连接）。
 
     on_bytes(inc:int, total:int) 会在每读到一块数据时被调用（多线程下载时并发调用，
     回调方需自行加锁），用于刷新安装页进度与限速日志。
+    on_event(kind:str, **info) 上报阶段事件（probe/part_start/merge/fallback/single_start/
+    done/skip），供外层输出进度日志，避免探测或首字节等待期间页面毫无反馈。
     """
     url = str(item.get("url") or "")
     filename = str(item.get("filename") or "")
+    name = str(item.get("name") or filename)
     if not url or not filename:
-        raise RuntimeError("依赖清单缺少下载地址：" + str(item.get("name")))
+        raise RuntimeError("依赖清单缺少下载地址：" + name)
+
+    def _evt(kind: str, **info: Any) -> None:
+        if on_event is None:
+            return
+        try:
+            on_event(kind, info)
+        except Exception:  # noqa: BLE001
+            pass
+
     target = dest_dir / filename
     if target.is_file() and target.stat().st_size > 0:
         if not item.get("sha256") or _sha256_file(target) == str(item.get("sha256")).lower():
+            _evt("skip", size=target.stat().st_size)
             if on_bytes:
                 try:
                     on_bytes(target.stat().st_size, target.stat().st_size)
@@ -2161,10 +2191,14 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
                 pass
 
     _check_cancel()
+    _evt("probe_start")
     total, can_range = _probe_download(url, timeout=20.0)
+    use_multi = bool(total and can_range and total >= PKG_MIN_CHUNK * 2)
+    _evt("probe", total=total, can_range=can_range, multi=use_multi)
     part_tmp = target.with_name(target.name + ".part")
     merged = False
-    if total and can_range and total >= PKG_MIN_CHUNK * 2:
+    if use_multi:
+        # 分片阈值 PKG_MIN_CHUNK 设为 1MB，小包直接单连接（少了 20s HEAD/GET 探测等待）
         threads = max(2, min(PKG_THREADS, total // PKG_MIN_CHUNK or 2))
         chunk = (total + threads - 1) // threads
         jobs: List[Tuple[int, Path, int, int]] = []
@@ -2174,6 +2208,7 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
             if start > end:
                 break
             jobs.append((i, dest_dir / f".{filename}.part{i:02d}", start, end))
+        _evt("part_start", total=total, threads=len(jobs))
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
                 futs = [pool.submit(_download_part, url, part, start, end, total, _cb, i)
@@ -2183,6 +2218,7 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
             got = sum(p.stat().st_size for _, p, _, _ in jobs)
             if got != total:
                 raise RuntimeError("分片不完整")
+            _evt("merge", total=total)
             with target.open("wb") as out:
                 for _, part, _, _ in jobs:
                     with part.open("rb") as fh:
@@ -2190,8 +2226,11 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
             if target.stat().st_size != total:
                 raise RuntimeError("合并后大小不一致")
             merged = True
-        except Exception:
+        except InstallCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
             # 分片失败（如服务器限流/单连接被中断）时回退单连接，避免整个依赖安装失败
+            _evt("fallback", reason=str(exc)[:120])
             try:
                 part_tmp.unlink(missing_ok=True)
             except OSError:
@@ -2203,8 +2242,9 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
                 except OSError:
                     pass
     if not merged:
-        _download_single(url, part_tmp,
-                         lambda detail, speed: _cb(1, total))
+        _evt("single_start", total=total)
+        _download_single(url, part_tmp, None,
+                         lambda inc, tot=0: _cb(inc, tot or total))
         os.replace(part_tmp, target)
     want_sha = str(item.get("sha256") or "").lower()
     if want_sha:
@@ -2215,6 +2255,7 @@ def _pkg_download_one(item: Dict[str, Any], dest_dir: Path,
             except OSError:
                 pass
             raise RuntimeError("文件校验失败（sha256 不一致）：" + filename)
+    _evt("done", size=target.stat().st_size)
     return target
 
 
@@ -2284,12 +2325,48 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
     total_bytes_seen = 0.0
     done_bytes = 0.0
     seen_names: Dict[str, float] = {}
+    known_bytes = 0.0  # 磁盘上已就绪（跳过下载）的包合计字节
     last_report = 0.0
     last_log = time.time()
+    t0 = time.time()
     cur_name = [""]
+    cur_stage = ["准备下载"]
+    cur_stage_since = [t0]
+    # 明确不自动安装模型权重：此处仅下载 BASE_REQUIREMENTS 里的运行时/化学依赖。
     log(label + "：共 " + str(total_files) + " 个包，使用多线程下载（每包 " + str(PKG_THREADS) +
         " 线程，同时 " + str(PKG_PARALLEL_FILES) + " 个包）")
+    log(label + "：开始并发下载，进度与心跳每约 5 秒刷新（含连接/首字节等待），请稍候…")
+    if label == "安装运行时与化学依赖":
+        log("说明：本阶段只下载 Python 依赖包，不会自动安装模型权重；模型需在管理后台「模型管理 → 导入模型」手动安装")
     errors: List[str] = []
+
+    # 探测阶段没有字节到达：这里主动写一行日志，让日志与页面立即看到「开始处理某个包」
+    def _stage(name: str, text: str) -> None:
+        with lock:
+            cur_name[0] = name
+            prev = cur_stage[0]
+            cur_stage[0] = text
+            cur_stage_since[0] = time.time()
+        if cur_stage[0] != prev and ("探测" in prev or "探测" in text or "准备" in prev or "准备" in text):
+            log(f"  {name}：{text}")
+
+    def _set_download() -> Dict[str, Any]:
+        total_est = max(total_bytes_seen, done_bytes, known_bytes)
+        return {"file": cur_name[0] or label,
+                "done": round(done_bytes, 1), "total": round(total_est, 1),
+                "pct": round(min(100.0, done_bytes / max(1.0, total_est) * 100.0), 1),
+                "done_total": round(done_bytes, 1), "total_seen": round(total_est, 1),
+                "files": total_files}
+
+    def _summary(stage_note: str = "") -> str:
+        total_est = max(total_bytes_seen, done_bytes, known_bytes)
+        txt = (f"{label}：已下载 {_fmt_size(done_bytes)} / 共 {_fmt_size(total_est)}"
+               f" · 已完成 {done_jobs}/{total_files} 个包")
+        if cur_stage[0]:
+            txt += f" · {cur_stage[0]}"
+        if stage_note:
+            txt += f"（{stage_note}）"
+        return txt
 
     def _on_file_total(name: str, total: float) -> None:
         """登记某个包的总字节数（同一包多次回调只记一次），用于估算总进度。"""
@@ -2316,27 +2393,46 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
             if now - last_report < 0.35:
                 return
             last_report = now
-            total_est = max(total_bytes_seen, done_bytes)
+            total_est = max(total_bytes_seen, done_bytes, known_bytes)
             frac = min(0.9, done_bytes / max(1.0, total_est))
             pct = step_start + (step_end - step_start) * frac
-            detail = (f"{label}：已下载 {_fmt_size(done_bytes)}"
-                      + (f" / 共约 {_fmt_size(total_est)}" if total_est > 0 else "")
-                      + (f" · 当前 {cur_name[0]}" if cur_name[0] else "")
-                      + f" · 已完成 {done_jobs}/{total_files} 个包")
+            detail = (f"{label}：已下载 {_fmt_size(done_bytes)} / 共 {_fmt_size(total_est)}"
+                      + f" · 已完成 {done_jobs}/{total_files} 个包"
+                      + (f" · 当前 {cur_name[0]}" if cur_name[0] else ""))
             set_state(percent=round(min(step_end - 0.5, pct), 1), detail=detail,
-                      download={"file": cur_name[0] or label,
-                                "done": done_bytes, "total": total_est,
-                                "pct": round(done_bytes / max(1.0, total_est) * 100, 1),
-                                "done_total": done_bytes, "total_seen": total_est,
-                                "files": total_files})
+                      download=_set_download())
             if now - last_log >= 8.0:
                 last_log = now
-                log(f"  {label}进度：已下载 {_fmt_size(done_bytes)}"
-                    + (f" / 共约 {_fmt_size(total_est)}" if total_est > 0 else "")
+                log(f"  {label}进度：已下载 {_fmt_size(done_bytes)} / 共 {_fmt_size(total_est)}"
                     + f" · 已完成 {done_jobs}/{total_files} 个包")
 
+    def _heartbeat() -> None:
+        """独立心跳线程：只要下载还在进行就至少每 5 秒刷新一次页面与日志，
+        确保探测下载源、等待连接/首字节等「还没有数据到达」的阶段也能看到进展。"""
+        nonlocal last_log, last_report
+        with lock:
+            last_log = time.time()
+        while not stop_evt.is_set():
+            if stop_evt.wait(PKG_HEARTBEAT_SECONDS):
+                break
+            now = time.time()
+            with lock:
+                waited = now - cur_stage_since[0]
+                note = f"已等待 {int(waited)} 秒" if waited >= PKG_HEARTBEAT_SECONDS else ""
+                detail = _summary(note)
+                set_state(detail=detail, download=_set_download())
+                if now - last_log >= 4.0:
+                    last_log = now
+                    last_report = now
+                    tip = ""
+                    if "探测" in cur_stage[0]:
+                        tip = "（若长时间停在此处，说明镜像响应慢，超时后会自动回退）"
+                    elif "等待" in cur_stage[0] or "准备" in cur_stage[0]:
+                        tip = "（正在连接服务器或等待首批数据，稍候会自动刷新）"
+                    log("  " + detail + tip)
+
     def _worker(item: Dict[str, Any]) -> None:
-        nonlocal done_jobs, total_bytes_seen
+        nonlocal done_jobs, total_bytes_seen, known_bytes
         name = str(item.get("name") or "")
         with lock:
             cur_name[0] = name
@@ -2344,26 +2440,54 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
         def _cb(inc: int, tot: int = 0) -> None:
             _bytes(int(inc), float(tot or 0), name)
 
+        def _on_evt(kind: str, info: Dict[str, Any]) -> None:
+            nonlocal known_bytes
+            if kind == "probe_start":
+                _stage(name, "正在探测下载源")
+            elif kind == "probe":
+                total = float(info.get("total") or 0)
+                if total > 0:
+                    _on_file_total(name, total)
+                _stage(name, f"正在探测下载源（已获取大小 {_fmt_size(total)}，判断是否支持分片）"
+                       if total > 0 else "正在探测下载源（未获取到大小，将按单连接下载）")
+            elif kind == "part_start":
+                log(f"  开始下载 {name}（{_fmt_size(info.get('total'))}，{int(info.get('threads') or PKG_THREADS)} 线程分片）")
+                _stage(name, f"正在下载（{_fmt_size(info.get('total'))}）")
+            elif kind == "merge":
+                _stage(name, "正在合并分片")
+                log(f"  {name} 分片下载完成，正在合并（{_fmt_size(info.get('total'))}）")
+            elif kind == "fallback":
+                log(f"  {name} 分片下载失败，回退单连接重试：{str(info.get('reason') or '')[:120]}")
+                _stage(name, "分片失败，正在回退单连接下载")
+            elif kind == "single_start":
+                log(f"  开始单连接下载 {name}（{_fmt_size(info.get('total')) if info.get('total') else '大小未知'}）")
+                _stage(name, f"正在单连接下载（{_fmt_size(info.get('total')) if info.get('total') else '大小未知'}）")
+            elif kind == "skip":
+                with lock:
+                    known_bytes += float(info.get("size") or 0)
+                log(f"  {name} 已在本地缓存，跳过下载（{_fmt_size(info.get('size'))}）")
+            elif kind == "done":
+                log(f"  已下载 {name}（{_fmt_size(info.get('size'))}）")
+
         try:
-            target = _pkg_download_one(item, work, _cb)
+            target = _pkg_download_one(item, work, _cb, _on_evt)
             with lock:
                 files.append(target)
                 done_jobs += 1
                 frac = done_jobs / max(1, total_files)
                 pct = step_start + (step_end - step_start) * frac
-                total_est = max(total_bytes_seen, done_bytes)
                 set_state(percent=round(min(step_end - 0.5, max(pct, (STATE.get("percent") or 0))), 1),
                           detail=f"{label}：已完成 {done_jobs}/{total_files} 个包（{name}）",
-                          download={"file": target.name, "done": done_bytes, "total": total_est,
-                                    "pct": round(done_bytes / max(1.0, total_est) * 100, 1),
-                                    "done_total": done_bytes, "total_seen": total_est,
-                                    "files": total_files})
+                          download=_set_download())
         except InstallCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
             errors.append(name + "：" + str(exc)[:160])
             raise
 
+    stop_evt = threading.Event()
+    hb = threading.Thread(target=_heartbeat, daemon=True)
+    hb.start()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=PKG_PARALLEL_FILES) as pool:
             futs = [pool.submit(_worker, it) for it in items]
@@ -2373,6 +2497,11 @@ def pkg_thread_download(py: Path, args: List[str], step_start: float, step_end: 
         raise
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError("多线程下载依赖失败：" + (errors[0] if errors else str(exc))[:200]) from exc
+    finally:
+        stop_evt.set()
+        hb.join(timeout=1.0)
+    log(f"  {label}：全部 {total_files} 个包下载完成，共 {_fmt_size(done_bytes)}，"
+        f"耗时 {max(1, int(time.time() - t0))} 秒")
     set_state(percent=round(step_end - 0.5, 1), detail=label + " 下载完成（多线程）", download=None)
     return files
 
@@ -2461,7 +2590,7 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
     # PyG 扩展（torch-scatter/sparse/cluster）在 PyPI 只有源码包，隔离构建会因缺 torch 失败；
     # 用与「实际装上的 torch 变体」匹配的 PyG 预编译 wheel 索引作为 find-links，让 pip 直接取现成轮子。
     pyg_links = ["-f", PYG_WHEEL[installed_kind]]
-    pip_install(py, common + pyg_links + BASE_REQUIREMENTS, 74.0, 95.0, "安装模型与化学依赖")
+    pip_install(py, common + pyg_links + BASE_REQUIREMENTS, 74.0, 95.0, "安装运行时与化学依赖")
 
 
 def _ensure_cuda_torch(py: Path, mode: str, gpu: Dict[str, Any], mirror: str) -> None:
