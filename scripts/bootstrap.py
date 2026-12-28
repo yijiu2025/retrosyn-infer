@@ -288,6 +288,37 @@ def _subproc_kwargs() -> Dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _env_with_scripts(py: Optional[Path] = None) -> Dict[str, str]:
+    """返回子进程环境变量，并把目标 Python 的 Scripts 目录补进 PATH。
+
+    便携 Python 放在 runtime/ 下，其 Scripts（Windows）或 bin（POSIX）目录不在系统 PATH 里；
+    不补的话 pip 每次安装带入口脚本的包（sympy→isympy.exe、numpy→f2py.exe、torch→torchrun.exe）
+    都会打印「... is installed in ... which is not on PATH」的 WARNING，既吵又容易让用户以为
+    安装出错；同时安装后这些脚本也无法直接按名字调用。
+    """
+    env = os.environ.copy()
+    try:
+        base = Path(py).resolve().parent if py else None
+    except OSError:
+        base = None
+    cands: List[Path] = []
+    if base is not None:
+        cands = [base / "Scripts", base] if os.name == "nt" else [base / "bin", base]
+    path_key = "PATH"
+    old = env.get(path_key, "")
+    parts = [p for p in old.split(os.pathsep) if p]
+    added = []
+    for c in cands:
+        s = str(c)
+        if c.is_dir() and s not in parts and s not in added:
+            added.append(s)
+    if added:
+        env[path_key] = os.pathsep.join(added + parts)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def _kill_all_procs() -> None:
     for p in list(ACTIVE_PROCS):
         if p is not None and p.poll() is None:
@@ -1576,16 +1607,15 @@ def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: 
     自动退回不带进度条的调用，保证仍能安装成功。
     """
     cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--progress-bar", "raw",
-           "--disable-pip-version-check"] + args
+           "--no-warn-script-location", "--disable-pip-version-check"] + args
     use_raw_bar = True
     if not _pip_supports_progress_bar(py):
         use_raw_bar = False
-        cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check"] + args
+        cmd = [str(py), "-m", "pip", "install", "--no-cache-dir",
+               "--no-warn-script-location", "--disable-pip-version-check"] + args
         log(label + "：当前 pip 不支持 --progress-bar，已切换为无进度条安装")
     log(label + "：" + " ".join(args[:6]) + (" ..." if len(args) > 6 else ""))
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _env_with_scripts(py)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **_subproc_kwargs(),
@@ -1906,11 +1936,9 @@ def _pkg_report_simple(py: Path, specs: List[str], index_url: str,
     report = BOOT_DIR / ("report-simple-" + str(os.getpid()) + ".json")
     bar_args = ["--progress-bar", "raw"] if _pip_supports_progress_bar(py) else []
     cmd = [str(py), "-m", "pip", "install", "--dry-run",
-           "--disable-pip-version-check"] + bar_args + ["--report", str(report),
+           "--disable-pip-version-check", "--no-warn-script-location"] + bar_args + ["--report", str(report),
            "-i", index_url] + specs
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _env_with_scripts(py)
     label = log_label or "依赖解析"
     t0 = time.time()
     last_log = 0.0
@@ -2023,10 +2051,8 @@ def _pkg_report(py: Path, args: List[str], report: Path, timeout: float = 600.0)
     log("正在解析依赖清单（pip --dry-run）…")
     bar_args = ["--progress-bar", "raw"] if _pip_supports_progress_bar(py) else []
     cmd = [str(py), "-m", "pip", "install", "--dry-run",
-           "--disable-pip-version-check"] + bar_args + ["--report", str(report)] + args
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+           "--disable-pip-version-check", "--no-warn-script-location"] + bar_args + ["--report", str(report)] + args
+    env = _env_with_scripts(py)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **_subproc_kwargs(),
@@ -3358,9 +3384,7 @@ def install_gpu_package(source: str) -> int:
 def _pip_run(py: Path, sub_args: List[str], step_start: float, step_end: float, label: str) -> None:
     """执行 pip 子命令（uninstall 等非安装操作），带日志透传。"""
     cmd = [str(py), "-m", "pip"] + sub_args + ["--disable-pip-version-check"]
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _env_with_scripts(py)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                             errors="replace", bufsize=1, env=env, **_subproc_kwargs())

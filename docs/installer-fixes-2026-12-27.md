@@ -581,3 +581,45 @@ pip: Collecting mpmath<1.4,>=1.1.0 (from sympy)
 | `scripts/install-page.html` | 安装计划项文案改为「安装 N 项运行时与化学依赖（多线程下载；不含模型权重，模型需装好后进管理后台手动导入）」 |
 | `README.md` | 第 3 节新增「安装阶段只装运行环境与 Python 依赖，不会自动下载/安装模型权重」说明 |
 | `docs/installer-fixes-2026-12-27.md` | 新增第 9 节（现象、根因、修复、验证记录、变更文件） |
+
+---
+
+## 10. 本轮修复（2026-12-28 18:35 日志）：pip 安装时反复出现「... is installed in runtime\Scripts which is not on PATH」
+
+### 10.1 现象
+
+用户贴出安装日志：
+
+```
+18:35:57    WARNING: The script isympy.exe is installed in 'F:/aaa/retrosyn-infer/runtime/Scripts' which is not on PATH.
+18:36:08    WARNING: The scripts f2py.exe and numpy-config.exe are installed in 'F:/aaa/retrosyn-infer/runtime/Scripts' which is not on PATH.
+```
+
+现场完整日志里这类 WARNING 共 21 条（`isympy`/`f2py`/`numpy-config`/`torchrun`/`uvicorn`/`tqdm`/`distro`/`normalizer`/`fabric`/`lightning`/`graphium` 等），看着像出错，实际**不影响安装**：18:43:08 已 `安装完成并校验通过：3.10.15 · torch=2.2.2+cu121 · CUDA=True`。
+
+### 10.2 根因
+
+便携 Python 解压在 `runtime/` 下，pip 把带 console_scripts 入口的包（sympy、numpy、torch、uvicorn 等）的 `*.exe` 启动器装到 `runtime\Scripts`，而该目录不在系统 `PATH` 里，pip 24.1 默认会对每个包打这条 WARNING。`bootstrap.py` 启动 pip 子进程时直接把 `os.environ` 复制过去，也没有传 `--no-warn-script-location`，于是警告刷屏。
+
+### 10.3 修复（`scripts/bootstrap.py`）
+
+- 新增 `_env_with_scripts(py)`：复制当前环境变量后，把目标 Python 的 `Scripts`（Windows）/ `bin`（POSIX）与解释器所在目录前插进 `PATH`（仅当目录存在且未出现过）；同时统一设置 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`。所有 pip 子进程（`_pip_install_stream`、`_pkg_report_simple`、`_pkg_report`、`_pip_run`）统一改用该函数取 env，从根上消除警告，也让安装后的 `uvicorn.exe`、`torchrun.exe` 等脚本可直接按名字调用。
+- 所有 `pip install` 命令（`_pip_install_stream` 两条分支、`_pkg_report_simple`、`_pkg_report`）补上 `--no-warn-script-location`（pip 24.1.2 支持，旧版 pip 亦支持该参数），作为兜底静默；`--dry-run` 解析路径也一并加上，日志不再刷这类提示。
+- 未改任何控制流与进度逻辑，第 9 节的心跳/逐包日志保持原样。
+
+### 10.4 验证记录
+
+| 验证项 | 结果 |
+| --- | --- |
+| `runtime/python.exe -m py_compile scripts/bootstrap.py` | 通过 |
+| `_env_with_scripts(F:/aaa/retrosyn-infer/runtime/python.exe)` | PATH 前两项为 `...\runtime\Scripts`、`...\runtime`，`PYTHONUTF8=1` |
+| 现场便携 Python 24.1.2 `pip install --dry-run --no-warn-script-location six` | 退出码 0，输出不含 `not on PATH` |
+| 现场完整安装（同一提交 `606c660`，未含本次修复） | 18:43:08 安装完成并校验通过（torch=2.2.2+cu121、CUDA=True）；21 条 PATH 警告仅噪音，未影响安装 |
+| 加 `--no-warn-script-location` 的 `pip install --target <tmp> sympy` | 退出码 0，无 PATH 警告 |
+
+### 10.5 变更文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `scripts/bootstrap.py` | 新增 `_env_with_scripts(py)`；4 处 pip 子进程 env 改用该函数；`_pip_install_stream`/`_pkg_report_simple`/`_pkg_report` 的 `pip install` 补 `--no-warn-script-location` |
+| `docs/installer-fixes-2026-12-27.md` | 新增第 10 节 |
