@@ -67,7 +67,7 @@ MODELS: Dict[str, Dict[str, object]] = {
         "zip_bytes": 284852815,
         "md5": "f85766b7b2b8693213b429bfb7b20dd6",
         # 国内备选（ModelScope 仓库文件直链，实测直连约 11 MB/s）：仅在官方 figshare 源全部不可用时才用。
-        # 其它模型上传到 ModelScope 后按同样格式填 URL 即可（留空/省略表示没有备选）。
+        # 目前 uspto50k / pistachio / forward_pistachio 已配；其余模型上传到 ModelScope 后按同样格式填 URL 即可（留空/省略表示没有备选）。
         "modelscope": "https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip",
     },
     "pistachio": {
@@ -95,6 +95,8 @@ MODELS: Dict[str, Dict[str, object]] = {
         "figshare_file": 66654872,
         "zip_bytes": 835317085,
         "md5": "0eba4b70c9594fde311cd80e80d7b0af",
+        # 国内备选（ModelScope，作者 qirly2025）：仅在官方 figshare 源全部不可用时才用。
+        "modelscope": "https://www.modelscope.cn/models/qirly2025/denovo_pistachio/resolve/master/forwardchimera_denovo_pistachio.zip",
     },
 }
 

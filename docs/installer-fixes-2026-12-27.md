@@ -1228,7 +1228,7 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 1. `git pull` 后重启网关/托盘进程（后台使用 `scripts/download_model.py` 的 `install_model`）；
 2. 关掉梯子、直连也可点「在线下载」：`uspto50k` 3 个 figshare 源 403 后自动改走 ModelScope（约 10 MB/s，30~50 秒完成），下载日志会看到
    `[下载源] 官方源均不可用，改用国内备选（ModelScope）：...`；
-3. 其余模型（uspto_full / forward_pistachio）上传到 ModelScope 后，在 `scripts/download_model.py` 对应 `MODELS[key]` 增加
+3. 其余模型（uspto_full）上传到 ModelScope 后，在 `scripts/download_model.py` 对应 `MODELS[key]` 增加
    `"modelscope": "https://www.modelscope.cn/models/<你的用户名>/<仓库>/resolve/master/<文件名>.zip"` 即可同样生效（MD5 保持不变）。
 
 ### 17.6 追加：pistachio 也接入 ModelScope 国内备选（2026-12-29）
@@ -1256,3 +1256,20 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
    （`[下载源] 官方源均不可用，改用国内备选（ModelScope）：https://www.modelscope.cn/models/qirly2025/pistachio/...`），
    6 线程分片下载 + MD5 校验 + 解压约 4.4 GB；
 3. 中途取消不会丢进度：分片保留在 `data/bootstrap/models_dl/retrochimera_pistachio.zip.parts/`，再次点击自动续传。
+
+### 17.8 追加：forward_pistachio 也接入 ModelScope 国内备选（2026-12-29）
+
+用户上传并提供了 `https://modelscope.cn/models/qirly2025/denovo_pistachio/files`（模型 key 为 `forward_pistachio`，压缩包名 `forwardchimera_denovo_pistachio.zip`），按同一套逻辑接入：
+
+- `scripts/download_model.py` 的 `MODELS["forward_pistachio"]` 新增
+  `"modelscope": "https://www.modelscope.cn/models/qirly2025/denovo_pistachio/resolve/master/forwardchimera_denovo_pistachio.zip"`。
+- 实测（清空代理环境变量直连）：
+  - `GET /api/v1/models/qirly2025/denovo_pistachio/repo/files?Revision=master` → 200，列出 `forwardchimera_denovo_pistachio.zip`
+    （LFS，`Size = 835,317,085`，与 `MODELS["forward_pistachio"]["zip_bytes"]` 一致，`Sha256 = f47e552396cba81a7d3d9c9c4606a62aa9ee332df83c41fc6788b67d2321a802`）；
+  - `GET /models/qirly2025/denovo_pistachio/resolve/master/forwardchimera_denovo_pistachio.zip`（`Range: bytes=0-1023`）→ 302 到 `cdn-lfs-cn-1.modelscope.cn`，
+    返回 **206**、`Content-Range: bytes 0-1023/835317085`、`Content-Type: application/zip`、头 `PK\x03\x04`（0.8 s）；
+  - 直连速度：单线程拉前 64 MB（`Range: bytes=0-67108863`）6.1 s ≈ **10.5 MB/s**；
+  - 仓库 metadata 的 `License` 字段同样显示 `"Apache License 2.0"`。
+- 因文件 835 MB，本次同样未做整包 MD5 实测（按大小一致推断由同一官方 zip 上传，安装时仍强制校验官方 MD5 `0eba4b70c9594fde311cd80e80d7b0af`）。
+- 文案同步：`README.md`（中文 5.2 备注、5.3 条目、英文段）、`scripts/build-portable.py` 打包说明、
+  `app/admin_ui/pages/models.js` 下载面板说明（已为 uspto50k、pistachio、forward_pistachio 配置）、§17.5 第 3 条「其余模型」改为仅剩 `uspto_full`。

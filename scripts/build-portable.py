@@ -161,7 +161,7 @@ RetroSyn 模型服务 · 便携版 v{version}
     python scripts/download_model.py --model uspto50k --from-zip D:/下载/retrochimera_uspto50k.zip
   （浏览器下载好 zip 后可用 --from-zip 导入；脚本会在 ndownloader.figshare.com 等
     可用源间自动切换，被 WAF 拦截的 figshare.com 入口会自动跳过；
-    官方源均不可用且 `HTTP 403` 时，uspto50k / pistachio 会自动改用 ModelScope 国内备选直连。
+    官方源均不可用且 `HTTP 403` 时，uspto50k / pistachio / forward_pistachio 会自动改用 ModelScope 国内备选直连。
     要分发/自建镜像：设 RETROSIN_MODEL_MIRROR="https://你的域名/{name}" 即可。）
 
 【GPU 按需换装】
