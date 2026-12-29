@@ -9,14 +9,15 @@
   （与命令行工具、catalog 的目录名保持同一份真相）；
 - 支持指定 key，或按文件名 / 压缩包结构自动识别模型（`models.json` → 逆向；
   `*.ckpt/*.pt/*.pth` → 正向）；
-- 解压前校验：zip 结构/路径穿越、解压炸弹上限（总解压体积、压缩比）、磁盘余量、
-  可选官方 MD5（勾选 strict_md5 时与 `MODELS[key]["md5"]` 比对）、
+- 解压前校验：zip 结构/路径穿越、解压炸弹上限（总解压体积、压缩比）、内容结构、
+  目标是否已安装（覆盖需 force=True）、强制官方 MD5（与 `MODELS[key]["md5"]` 比对，
+  不再提供“关闭严格校验”开关）、磁盘余量、
   `models.json` 合法性与类名/子模型目录、权重/词表/模板库/规则库文件是否齐全且唯一；
 - 解压到临时目录 `<dirname>.importing`，完成后校验权重文件，再原子替换正式目录；
   失败或取消时清理临时目录，若覆盖旧目录则恢复旧版本；
 - 全程后台线程执行，状态写入进程内字典供 `/admin/api/models/import/status` 轮询；
-- 默认不强制 zip 的官方 MD5（用户可能用自建镜像或重新打包），只校验结构合法性
-  与解压后的权重文件是否齐全；需要时可在导入前勾选「严格校验官方 MD5」；
+- 官方 MD5 严格校验固定开启（`strict_md5` 参数仅为兼容旧调用保留，传 False 也按 True 处理）；
+  目标模型已安装时必须显式传 `force=True`（前端会二次确认），否则以 ALREADY_INSTALLED 拒绝；
 - 导入完成后清除 `catalog` 的安装/缓存，管理后台模型卡片立即可加载。
 """
 from __future__ import annotations
@@ -129,6 +130,9 @@ _STATE: Dict[str, Any] = {
 _STATE_LOCK = threading.Lock()
 _CANCEL = threading.Event()
 _THREAD: Optional[threading.Thread] = None
+# 官方 MD5 缓存：key=(路径, 大小, mtime_ns) → md5，避免预检与启动导入重复哈希数 GB 文件
+_MD5_CACHE: Dict[Any, str] = {}
+_MD5_LOCK = threading.Lock()
 
 
 def _log(msg: str) -> None:
@@ -158,13 +162,19 @@ class ImportCancelled(Exception):
 
 
 class ImportError_(Exception):
-    """带业务码的导入前校验错误（由路由层转成 AppError）。"""
+    """带业务码的导入前校验错误（由路由层转成 AppError）。
 
-    def __init__(self, message: str, code: str = "IMPORT_INVALID", status: int = 400) -> None:
+    extra 可选携带结构化信息（如 ALREADY_INSTALLED 时带上 key/label/target/installed），
+    供 `/admin/api/models/import/check` 在失败响应里返回给前端弹覆盖确认窗。
+    """
+
+    def __init__(self, message: str, code: str = "IMPORT_INVALID", status: int = 400,
+                 extra: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status = status
+        self.extra = dict(extra or {})
 
 
 def busy() -> bool:
@@ -175,6 +185,23 @@ def busy() -> bool:
 # --------------------------------------------------------------------------- 识别与校验
 def _norm(text: str) -> str:
     return "".join(ch for ch in str(text).strip().lower() if ch.isalnum())
+
+
+def _official_md5(dm: Any, src: Path) -> str:
+    """计算（并缓存）压缩包 MD5；同一文件（路径+大小+mtime 相同）预检与导入只算一次。"""
+    try:
+        st = src.stat()
+        cache_key = (str(src.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return str(dm.md5_of(src) or "")
+    with _MD5_LOCK:
+        hit = _MD5_CACHE.get(cache_key)
+    if hit:
+        return hit
+    actual = str(dm.md5_of(src) or "").lower()
+    with _MD5_LOCK:
+        _MD5_CACHE[cache_key] = actual
+    return actual
 
 
 def detect_key(zip_path: Path, zip_names: Optional[List[str]] = None) -> str:
@@ -451,8 +478,12 @@ def _content_checks(zip_path: Path, scan: Dict[str, Any], key: str, kind: str) -
     return out
 
 
-def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
-    """导入前同步校验（不修改磁盘）；返回识别结果与计划，校验失败抛 ImportError_。"""
+def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = True) -> Dict[str, Any]:
+    """导入前同步校验（不修改磁盘）；返回识别结果与计划，校验失败抛 ImportError_。
+
+    严格校验官方 MD5 固定开启：`strict_md5` 参数仅为兼容旧调用保留，传 False 也按 True 处理。
+    """
+    strict_md5 = True
     dm = _download_module()
     src = Path(str(zip_path or "").strip().strip('"')).expanduser()
     if not str(zip_path or "").strip():
@@ -483,24 +514,31 @@ def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool 
     dirname = str(meta["dirname"])
     kind = str(meta["kind"])
     target = default_models_dir() / dirname
+
+    def _ident(installed_flag: bool = False) -> Dict[str, Any]:
+        """已识别出模型时的上下文字段：校验失败也回传给前端，便于显示正确安装路径。"""
+        return {"key": key, "label": str(meta.get("label") or key), "dirname": dirname,
+                "kind": kind, "target": str(target), "source": str(src),
+                "installed": bool(installed_flag), "force": bool(force)}
+
     # 结构校验：解压后必须能找到权重文件
     names_lower = [n.lower() for n in scan["names"]]
     if kind == "forward":
         if not any(n.endswith((".ckpt", ".pt", ".pth")) for n in names_lower):
             raise ImportError_(
                 f"压缩包内容与 {key} 不匹配：正向模型需要 *.ckpt / *.pt / *.pth 权重文件（如 combined.ckpt）",
-                "WRONG_CONTENT", 422)
+                "WRONG_CONTENT", 422, extra=_ident())
     else:
         if "models.json" not in names_lower:
             raise ImportError_(
                 f"压缩包内容与 {key} 不匹配：未在压缩包内找到 models.json，请确认是否选错了模型包",
-                "WRONG_CONTENT", 422)
+                "WRONG_CONTENT", 422, extra=_ident())
     # 深度结构校验：models.json 类名/权重列表、子模型目录、权重/词表/规则库文件唯一性、正向词表
     content = _content_checks(src, scan, key, kind)
     if content["problems"]:
         raise ImportError_(
             "压缩包内容校验未通过：" + "；".join(content["problems"][:6]),
-            "WRONG_CONTENT", 422)
+            "WRONG_CONTENT", 422, extra=_ident())
     # 磁盘余量（解压到目标目录旁的临时目录，再原子替换）
     try:
         disk = shutil.disk_usage(str(target.parent))
@@ -512,26 +550,19 @@ def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool 
         raise ImportError_(
             f"目标磁盘空间不足：解压需要约 {need / 1073741824:.1f} GB（含 0.5 GB 余量），"
             f"当前可用 {free / 1073741824:.1f} GB（{target.parent}）",
-            "NO_SPACE", 400)
-    # 可选严格 MD5：与官方 zip 的 MD5 比对（默认不强制，允许自建/重打包）
-    md5_check: Dict[str, Any] = {"mode": "skipped", "expected": str(meta.get("md5") or ""), "actual": ""}
-    if strict_md5:
-        expected = str(meta.get("md5") or "").strip().lower()
-        if expected:
-            actual = str(dm.md5_of(src) or "").lower()
-            md5_check.update(mode="verified", actual=actual)
-            if actual != expected:
-                raise ImportError_(
-                    f"压缩包 MD5 与官方不一致（期望 {expected[:12]}…，实际 {actual[:12]}…），"
-                    "文件可能损坏或不是官方包；如确认是自己重新打包的，可关闭「严格校验官方 MD5」后重试",
-                    "MD5_MISMATCH", 422)
-        else:
-            md5_check.update(mode="unavailable")
+            "NO_SPACE", 400, extra=_ident())
+    # 严格校验官方 MD5（固定开启）：与官方 zip 的 MD5 比对，不一致直接拒绝
+    expected = str(meta.get("md5") or "").strip().lower()
+    actual = str(_official_md5(dm, src) or "").lower()
+    md5_check: Dict[str, Any] = {"mode": "unavailable", "expected": expected, "actual": actual}
+    if expected:
+        md5_check["mode"] = "verified"
+        if actual != expected:
+            raise ImportError_(
+                f"压缩包 MD5 与官方不一致（期望 {expected[:12]}…，实际 {actual[:12]}…），"
+                "文件可能已损坏或不是官方原包，请重新下载后再导入",
+                "MD5_MISMATCH", 422, extra=_ident())
     installed = bool(dm.is_installed(target, kind))
-    if installed and not force:
-        raise ImportError_(
-            f"{key} 已安装（{target}）；如需覆盖重装请勾选「覆盖已安装模型」后重试",
-            "ALREADY_INSTALLED", 409)
     checks: List[Dict[str, Any]] = []
 
     def _add(name: str, ok: bool, detail: str) -> None:
@@ -545,12 +576,9 @@ def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool 
           else "models.json 合法，子模型：" + "、".join(f"{k}→{v}" for k, v in (content.get("classes") or {}).items())))
     _add("磁盘余量", True,
          f"可用 {free / 1073741824:.1f} GB，需要约 {need / 1073741824:.1f} GB（{target.parent}）")
-    if strict_md5:
-        _add("官方 MD5", md5_check["mode"] != "unavailable",
-             {"verified": "与官方 MD5 一致", "unavailable": "该模型未登记官方 MD5，跳过比对"}.get(md5_check["mode"], "跳过"))
-    else:
-        _add("官方 MD5", True, "未启用严格校验（允许自建/重打包）")
-    return {
+    _add("官方 MD5", md5_check["mode"] != "unavailable",
+         {"verified": "与官方 MD5 一致", "unavailable": "该模型未登记官方 MD5，跳过比对"}.get(md5_check["mode"], "跳过"))
+    result = {
         "key": key,
         "label": str(meta.get("label") or key),
         "dirname": dirname,
@@ -562,21 +590,28 @@ def prepare(zip_path: str, key: str = "", force: bool = False, strict_md5: bool 
         "bytes_total": int(scan["bytes_total"]),
         "installed": installed,
         "force": bool(force),
-        "strict_md5": bool(strict_md5),
+        "strict_md5": True,
         "md5": md5_check,
         "checks": checks,
         "problems": [],
         "warnings": list(content.get("warnings") or []),
         "classes": content.get("classes") or {},
     }
+    # 已安装且未确认覆盖：拒绝导入，但把完整校验清单（路径/结构/内容/余量/MD5）一并回传，
+    # 供前端先展示「文件信息验证」再弹覆盖二次确认窗
+    if installed and not force:
+        raise ImportError_(
+            f"{meta.get('label') or key} 已安装（{target}），确认覆盖需二次确认后再导入",
+            "ALREADY_INSTALLED", 409, extra=dict(result))
+    return result
 
 
-def check(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
+def check(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = True) -> Dict[str, Any]:
     """只读预检（供 /admin/api/models/import/check 调用）：永不抛 ImportError_，问题放入 problems。"""
     try:
         plan = prepare(zip_path, key, force, strict_md5)
     except ImportError_ as exc:
-        return {
+        out = {
             "ok": False,
             "ok_import": False,
             "source": str(zip_path or ""),
@@ -587,6 +622,16 @@ def check(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = 
             "code": exc.code,
             "status": exc.status,
         }
+        # 附带 key/label/target/installed 等结构信息，便于前端弹覆盖确认窗 / 显示安装路径
+        # （已识别出模型时，以 extra 里的真实 key 覆盖占位的 "auto"；ALREADY_INSTALLED 时
+        #  extra 还带完整 checks/warnings，一并透传给前端展示校验清单）
+        for k, v in (exc.extra or {}).items():
+            if k in ("ok", "ok_import", "problems", "code", "status"):
+                continue
+            out[k] = v
+        out.setdefault("installed", False)
+        out.setdefault("warnings", [])
+        return out
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
@@ -617,7 +662,7 @@ def check(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = 
 
 
 # --------------------------------------------------------------------------- 执行
-def start(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = False) -> Dict[str, Any]:
+def start(zip_path: str, key: str = "", force: bool = False, strict_md5: bool = True) -> Dict[str, Any]:
     """同步完成校验后启动后台解压线程；返回任务状态初始快照。"""
     global _THREAD
     with _STATE_LOCK:

@@ -1,5 +1,5 @@
 /* 模型管理：硬件面板、模型卡操作、模型服务配置（唯一模型操作入口） */
-import { $, $$, esc, num, fmtBytes, hashStr, toast, openModal, closeModal } from '../core/util.js';
+import { $, $$, esc, num, fmtBytes, hashStr, toast, openModal, closeModal, setModalCloseHook, isWindowsClient } from '../core/util.js';
 import { api } from '../core/api.js';
 import { state, renderIfChanged, loadPage, paintZone } from '../core/state.js';
 import { hardwarePanelHtml, modelCardHtml, meterBar } from '../core/ui.js';
@@ -14,49 +14,18 @@ const FALLBACK_MODELS = [
 /* 模型导入状态（进程内，切换页面后保留；轮询由 /admin/api/models/import/status 驱动） */
 const imp = {
   timer: null,
-  open: false,
   models: [],
   status: null,
   source: '',
-  key: 'auto',
-  force: false,
-  strict: false,
-  modelsDir: '',
-  sourceHint: '',
-  sourceHintIsResult: false,
-  sourceHintClass: 'muted',
+  target: '',
+  busy: false,
   check: null,
-  checking: false,
-  checkedSig: ''
+  checkedSig: '',
+  checkErr: '',
+  msg: '',
+  msgClass: 'err-text',
+  modelsDir: ''
 };
-
-function impCheckSig() {
-  return [String(imp.source || '').trim(), imp.key || 'auto', imp.force ? '1' : '0', imp.strict ? '1' : '0'].join('|');
-}
-
-function impCheckHtml(chk, checking) {
-  if (checking) {
-    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
-  }
-  if (!chk) return '';
-  const checks = Array.isArray(chk.checks) ? chk.checks : [];
-  const problems = Array.isArray(chk.problems) ? chk.problems : [];
-  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
-  if (!checks.length && !problems.length && !warnings.length) return '';
-  let html = '<div class="st-progress" style="margin-top:8px">';
-  html += '<div class="torch-check-list">' + checks.map(c =>
-    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
-    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
-    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
-  if (problems.length) {
-    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
-  }
-  if (warnings.length) {
-    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
-  }
-  html += '</div>';
-  return html;
-}
 
 /* 模型在线下载状态（与「设置 → 模型权重」共用同一后端接口 /admin/api/models/download/status） */
 const dl = {
@@ -79,7 +48,7 @@ export async function load() {
     imp.status = mdlImp;
     if (mdlImp.models) imp.models = mdlImp.models;
     if (mdlImp.models_dir) imp.modelsDir = mdlImp.models_dir;
-    if (mdlImp.running) imp.open = true;
+    if (mdlImp.running) startImportPoll();
   }
   if (mdlDl) {
     dl.status = mdlDl;
@@ -287,32 +256,67 @@ function importModelList() {
   return FALLBACK_MODELS;
 }
 
-function importFormHtml(running) {
-  const models = importModelList();
-  const checking = !!imp.checking;
+function impTargetPath(key, dirname) {
+  const m = importModelList().find(x => x.key === key) || {};
+  const dn = dirname || m.dirname || key || '';
+  if (!dn || dn === 'auto') return '';
+  const base = String(imp.modelsDir || '').replace(/[\\/]+$/, '');
+  return base ? base + '/' + dn : dn;
+}
+
+/* 校验信息（逐项 通过/未通过 + 问题 + 提示），沿用旧版渲染样式 */
+function impCheckHtml(chk, checking) {
+  if (checking) {
+    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
+  }
+  if (!chk) return '';
+  const checks = Array.isArray(chk.checks) ? chk.checks : [];
+  const problems = Array.isArray(chk.problems) ? chk.problems : [];
+  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
+  if (!checks.length && !problems.length && !warnings.length) return '';
+  let html = '<div class="st-progress" style="margin-top:8px">';
+  html += '<div class="torch-check-list">' + checks.map(c =>
+    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
+    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
+    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
+  if (problems.length) {
+    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
+  }
+  if (warnings.length) {
+    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
+function impCheckSig() {
   const chk = imp.check;
-  const stale = !!(chk && imp.checkedSig !== impCheckSig());
-  const keyOpts = '<option value="auto"' + (imp.key === 'auto' || !imp.key ? ' selected' : '') + '>自动识别（按文件名 / 压缩包结构）</option>' +
-    models.map(m => '<option value="' + esc(m.key) + '"' + (imp.key === m.key ? ' selected' : '') + '>' +
-      esc(m.label) + '（' + esc(m.dirname) + ' · ' + (m.kind === 'forward' ? '正向独立进程' : '逆向') + '）</option>').join('');
-  const hint = imp.sourceHint || (imp.modelsDir ? '将解压到模型权重目录：' + imp.modelsDir : '');
-  return '<div class="sep" style="margin-top:0"></div>' +
-    '<div class="small muted" style="margin-bottom:8px">支持导入与 <span class="mono">scripts/download_model.py</span> 下载的官方压缩包一致的 .zip（如 <span class="mono">retrochimera_uspto50k.zip</span>）。导入前会先校验压缩包结构、models.json 与权重 / 词表 / 规则库是否齐全、磁盘余量，再解压到临时目录并原子替换正式目录。</div>' +
-    '<div class="field"><label for="mdImportPath">模型压缩包（.zip，位于本机磁盘）</label>' +
-    '<div class="row"><div class="grow"><input type="text" id="mdImportPath" value="' + esc(imp.source) + '" placeholder="例如 D:/下载/retrochimera_uspto50k.zip" autocomplete="off" spellcheck="false"></div>' +
-    '<button class="btn sm" data-imp-pick="1"' + (running ? ' disabled' : '') + '>选择 zip 文件…</button></div>' +
-    '<div class="field-hint" id="mdImportHint"><span class="' + esc(imp.sourceHintClass || 'muted') + '">' + esc(hint) + '</span></div>' +
-    '<div id="mdImportCheckBox">' + (stale ? '' : impCheckHtml(chk, checking)) + '</div></div>' +
-    '<div class="grid c2">' +
-    '<div class="field"><label for="mdImportKey">模型型号</label><select id="mdImportKey"' + (running ? ' disabled' : '') + '>' + keyOpts + '</select>' +
-    '<div class="field-hint">三个逆向模型的压缩包内容相同（都只有 models.json），文件名不含型号时请手动选择。</div></div>' +
-    '<div class="field"><label>选项</label>' +
-    '<label class="switch"><input type="checkbox" id="mdImportForce"' + (imp.force ? ' checked' : '') + (running ? ' disabled' : '') + '><span class="track"></span><span>覆盖已安装模型</span></label>' +
-    '<label class="switch" style="margin-left:12px"><input type="checkbox" id="mdImportStrict"' + (imp.strict ? ' checked' : '') + (running ? ' disabled' : '') + '><span class="track"></span><span>严格校验官方 MD5</span></label>' +
-    '<div class="field-hint">不勾选「覆盖」时目标已安装会拒绝导入；「严格 MD5」与官方压缩包比对（4GB 包需多等几秒），自建 / 重打包请勿勾选。</div></div>' +
-    '</div>' +
-    '<div class="btn-row"><button class="btn primary" id="mdImportGo"' + ((running || checking) ? ' disabled' : '') + '>开始导入</button>' +
-    '<span class="small muted">大模型解压可能需要几十秒，期间可离开本页，导入会在后台继续。</span></div>';
+  return [imp.source || '', String(imp.status && imp.status.key || ''), String(imp.target || ''),
+    (chk && chk.ok) ? '1' : '0', (chk && chk.installed) ? '1' : '0'].join('|');
+}
+
+function importPanelHtml(running) {
+  const checking = !!imp.busy && !!imp.source && !running;
+  const hasFile = !!imp.source && !running;
+  const msg = imp.msg || imp.checkErr || '';
+  const target = imp.target || (running && imp.status && imp.status.target) || '';
+  if (!target && !msg && !running && !hasFile) return '';
+  let html = '';
+  if (hasFile) {
+    html += '<div class="st-panel"><div class="st-panel-title">' + (checking ? '正在校验模型压缩包' : '模型压缩包校验') + '</div>' +
+      '<div class="st-kv" style="margin-top:8px"><span class="k">压缩包</span><span class="v mono">' + esc(imp.source) + '</span></div>' +
+      impCheckHtml(imp.check, checking) +
+      '<div class="btn-row" style="margin-top:10px"><button class="btn primary sm" id="mdImportGo"' + (imp.busy ? ' disabled' : '') + '>' +
+      (imp.busy ? '校验中…' : '上传') + '</button></div></div>';
+  } else if (running) {
+    html += '<div class="st-panel"><div class="st-panel-title">正在导入模型</div></div>';
+  }
+  if (msg || target) {
+    html += '<div class="sep" style="margin-top:0"></div>';
+    if (msg) html += '<div class="small ' + esc(imp.msgClass || 'err-text') + '" style="margin-bottom:8px">' + esc(msg) + '</div>';
+    if (target) html += '<div class="st-kv"><span class="k">安装路径</span><span class="v mono">' + esc(target) + '</span></div>';
+  }
+  return html;
 }
 
 function syncImportUi(force) {
@@ -321,24 +325,20 @@ function syncImportUi(force) {
   const running = !!st.running;
   const btn = $('#mdImportBtn');
   if (btn) {
-    const label = imp.open ? '收起导入' : (running ? '导入中…' : '导入模型');
+    const label = running ? '导入中…' : (imp.busy ? '校验中…' : '选择 zip 导入');
     if (btn.textContent !== label) btn.textContent = label;
+    btn.disabled = running || imp.busy;
   }
   const panel = $('#mdImportPanel');
   if (panel) {
-    panel.classList.toggle('hidden', !imp.open);
-    if (imp.open) {
-      const html = importFormHtml(running);
-      const sig = hashStr(html);
-      const active = document.activeElement;
-      const typingPath = active && active.id === 'mdImportPath' && panel.contains(active);
-      if (force || (panel.dataset.sig !== sig && !typingPath)) {
-        panel.innerHTML = html;
-        panel.dataset.sig = sig;
-      }
+    const html = importPanelHtml(running);
+    panel.classList.toggle('hidden', !html);
+    const sig = hashStr(html);
+    if (force || panel.dataset.sig !== sig) {
+      panel.innerHTML = html;
+      panel.dataset.sig = sig;
     }
-  }
-  const stBox = $('#mdImportStatus');
+  }  const stBox = $('#mdImportStatus');
   if (stBox) {
     let sh = '';
     if (running) {
@@ -348,13 +348,11 @@ function syncImportUi(force) {
       if (st.bytes_total) extra.push(fmtBytes(st.bytes_done) + ' / ' + fmtBytes(st.bytes_total));
       const logs = (st.logs || []).slice(-6);
       sh = '<div class="banner info" style="display:block"><div class="row-between"><span>正在导入 <b>' + esc(st.label || st.key || '模型') +
-        '</b> → <span class="mono">' + esc(st.target || st.dirname || '') + '</span></span>' +
-        '<span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+        '</b></span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
         '<div style="margin:8px 0">' + meterBar(pct) + '</div>' +
         '<div class="small">' + esc(st.detail || '处理中…') + (extra.length ? ' · ' + esc(extra.join(' · ')) : '') + '</div>' +
         (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:120px">' + esc(logs.join('\n')) + '</pre>' : '') +
-        '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImportCancel">取消导入</button>' +
-        '<span class="small muted">取消后临时文件会被清理，原有模型不受影响。</span></div></div>';
+        '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImportCancel">取消导入</button></div></div>';
     }
     const sh2 = hashStr(sh);
     if (stBox.dataset.sig !== sh2) { stBox.innerHTML = sh; stBox.dataset.sig = sh2; }
@@ -363,12 +361,12 @@ function syncImportUi(force) {
   if (resBox) {
     let rh = '';
     if (!running && st.result === 'ok') {
-      rh = '<div class="banner info" style="background:var(--green-bg);color:#0f6b48">模型 <b>' + esc(st.label || st.key || '') + '</b> 导入完成：<span class="mono">' +
-        esc(st.target || '') + '</span>' + (st.detail ? ' · ' + esc(st.detail) : '') + '。模型卡片已刷新，可直接点击「加载」。</div>';
+      rh = '<div class="banner info" style="background:var(--green-bg);color:#0f6b48">导入完成：<span class="mono">' +
+        esc(st.target || '') + '</span></div>';
     } else if (!running && st.result === 'failed') {
       rh = '<div class="banner err">导入失败：' + esc(st.error || st.detail || '未知错误') + '</div>';
     } else if (!running && st.result === 'cancelled') {
-      rh = '<div class="banner warn">已取消导入，临时文件已清理，原有模型不受影响。</div>';
+      rh = '<div class="banner warn">已取消导入</div>';
     }
     const rh2 = hashStr(rh);
     if (resBox.dataset.sig !== rh2) { resBox.innerHTML = rh; resBox.dataset.sig = rh2; }
@@ -403,8 +401,14 @@ function startImportPoll() {
       imp.timer = setTimeout(tick, 1000);
       return;
     }
+    imp.busy = false;
     const result = st.result || '';
     if (result === 'ok') {
+      imp.msg = '';
+      imp.source = '';
+      imp.check = null;
+      imp.checkedSig = '';
+      imp.checkErr = '';
       state.sig.models = '';
       // 重新拉取模型列表，模型卡片变为「未加载/已安装」可加载状态
       if (state.page === 'models') {
@@ -412,147 +416,178 @@ function startImportPoll() {
         await loadPage();
       }
     } else if (result === 'failed') {
-      if (state.page === 'models') toast('模型导入失败：' + (st.error || '未知错误'), 'error');
+      imp.msg = '导入失败：' + (st.error || '未知错误');
+      imp.msgClass = 'err-text';
+      if (state.page === 'models') toast('导入失败：' + (st.error || '未知错误'), 'error');
     } else if (result === 'cancelled') {
-      if (state.page === 'models') toast('已取消模型导入', 'warn');
+      imp.msg = '已取消导入';
+      imp.msgClass = 'muted';
+      if (state.page === 'models') toast('已取消导入', 'warn');
     }
   };
   imp.timer = setTimeout(tick, 800);
 }
 
-/* 清空导入预检结果（路径 / 型号 / 选项变化后，旧结果不再对应当前参数） */
-function resetImportCheckUi() {
-  imp.check = null;
-  imp.checking = false;
-  imp.checkedSig = '';
-  imp.sourceHint = '';
-  imp.sourceHintClass = 'muted';
-  const box = $('#mdImportCheckBox');
-  if (box) box.innerHTML = '';
-  const hint = $('#mdImportHint');
-  if (hint) {
-    const txt = imp.modelsDir ? '将解压到模型权重目录：' + imp.modelsDir : '';
-    hint.innerHTML = '<span class="muted">' + esc(txt) + '</span>';
-  }
-  const go = $('#mdImportGo');
-  if (go && !(imp.status && imp.status.running)) go.disabled = false;
+function confirmForceImport(label, target) {
+  return new Promise(resolve => {
+    let decided = false;
+    openModal('覆盖已安装模型',
+      '<p>模型 <b>' + esc(label || '') + '</b> 已安装，是否覆盖重装？</p>' +
+      '<div class="small muted" style="margin-top:6px">安装路径：<span class="mono">' + esc(target || '—') +
+      '</span></div><div class="small muted" style="margin-top:4px">覆盖会替换现有模型目录；解压并校验通过后才替换，失败会保留原目录。</div>',
+      '<button class="btn" data-modal-close id="mdImpForceNo">取消</button>' +
+      '<button class="btn primary" data-modal-close id="mdImpForceYes">覆盖重装</button>');
+    // 先绑定按钮再挂钩子：点「覆盖重装」会触发 data-modal-close → closeModal → hook，
+    // finish(true) 必须在 closeModal 之前先把 decided 置位，否则 hook 会先 resolve(false)。
+    const finish = v => { if (decided) return; decided = true; setModalCloseHook(null); resolve(v); };
+    const yes = $('#mdImpForceYes');
+    if (yes) yes.addEventListener('click', () => finish(true));
+    setModalCloseHook(() => finish(false));
+  });
 }
 
-/* 只读预检模型 zip 导入（/admin/api/models/import/check），不启动解压 */
-async function checkImportZip() {
-  const path = String(imp.source || '').trim();
-  if (!path) { imp.check = null; imp.checkedSig = ''; return null; }
-  const sig = impCheckSig();
-  imp.checking = true;
-  imp.sourceHint = '正在校验压缩包…';
-  imp.sourceHintClass = 'muted';
+async function startImport(path, key, force) {
+  try {
+    const out = await api('/admin/api/models/import', {
+      method: 'POST', timeoutMs: 600000,
+      body: { path, key: key || 'auto', force: !!force }
+    });
+    imp.status = out;
+    imp.target = out.target || imp.target;
+    imp.msg = '';
+    imp.msgClass = 'err-text';
+    imp.source = '';
+    imp.check = null;
+    imp.checkedSig = '';
+    imp.checkErr = '';
+    toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
+    if (state.page === 'models') syncImportUi(true);
+    startImportPoll();
+    return true;
+  } catch (err) {
+    imp.msg = '导入失败：' + (err.message || err);
+    imp.msgClass = 'err-text';
+    toast(imp.msg, 'error');
+    if (state.page === 'models') syncImportUi(true);
+    return false;
+  }
+}
+
+/* 点「选择 zip 导入」直接弹原生文件框 → 只做预检并展示校验信息 → 点「上传」才开始导入（已安装先二次确认） */
+async function pickImportZip() {
+  if (imp.busy || (imp.status && imp.status.running)) return;
+  if (!isWindowsClient()) { toast('当前系统不支持原生文件选择', 'warn'); return; }
+  imp.busy = true;
+  imp.source = '';
+  imp.target = '';
+  imp.msg = '';
+  imp.msgClass = 'err-text';
+  imp.check = null;
+  imp.checkedSig = '';
+  imp.checkErr = '';
   if (state.page === 'models') syncImportUi(true);
   try {
-    const out = await api('/admin/api/models/import/check', {
+    const out = await api('/admin/api/pick-file', {
       method: 'POST', timeoutMs: 240000,
-      body: { path, key: imp.key || 'auto', force: !!imp.force, strict_md5: !!imp.strict }
+      body: { initial: '', title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
     });
-    imp.check = out;
-    imp.checkedSig = sig;
-    imp.checking = false;
-    imp.sourceHint = out.ok
-      ? ('校验通过：' + (out.label || out.key || '') + (out.bytes_total ? ' · 解压后约 ' + fmtBytes(out.bytes_total) : '') + '，可以开始导入')
-      : '校验未通过，请根据下方提示修正后重试';
-    imp.sourceHintClass = out.ok ? 'ok-text' : 'err-text';
-    return out;
+    if (!out || !out.path) {
+      if (out && out.ok === false && !out.cancelled) toast('文件选择不可用：' + (out.reason || '未知错误'), 'error');
+      return;
+    }
+    imp.source = String(out.path);
+    imp.busy = false;
+    imp.msg = '';
+    if (state.page === 'models') syncImportUi(true);
+    await runImportCheck();
   } catch (err) {
-    imp.check = { ok: false, checks: [], problems: [err.message], warnings: [] };
-    imp.checkedSig = sig;
-    imp.checking = false;
-    imp.sourceHint = err.message;
-    imp.sourceHintClass = 'err-text';
-    return imp.check;
+    imp.msg = '文件选择失败：' + (err.message || err);
+    imp.msgClass = 'err-text';
+    toast(imp.msg, 'error');
   } finally {
+    imp.busy = false;
     if (state.page === 'models') syncImportUi(true);
   }
 }
 
-async function pickImportZip(btn) {
-  if (!window.RS_WINDOWS) { toast('当前系统不支持原生文件选择，请直接输入压缩包路径', 'warn'); return; }
-  const input = $('#mdImportPath');
-  imp.source = (input ? input.value : (imp.source || '')).trim();
-  btn.disabled = true;
+async function runImportCheck() {
+  const path = imp.source;
+  if (!path) return null;
+  imp.check = null;
+  imp.checkedSig = '';
+  imp.checkErr = '';
+  imp.msg = '';
+  imp.busy = true;
+  if (state.page === 'models') syncImportUi(true);
+  let chk = null;
   try {
-    const out = await api('/admin/api/pick-file', {
-      method: 'POST', timeoutMs: 240000,
-      body: { initial: imp.source, title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
+    chk = await api('/admin/api/models/import/check', {
+      method: 'POST', timeoutMs: 600000,
+      body: { path, key: 'auto', force: false }
     });
-    if (out && out.path) {
-      imp.source = out.path;
-      imp.key = 'auto';
-      imp.force = false;
-      imp.check = null;
-      imp.checkedSig = '';
-      imp.sourceHint = '已选择：' + out.path + '，正在校验…';
-      imp.sourceHintClass = 'mono';
-      toast('已选择：' + out.path, 'ok');
-      syncImportUi(true);
-      await checkImportZip();
-    } else if (out && out.ok === false && !out.cancelled) {
-      imp.sourceHint = '原生文件选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
-      imp.sourceHintClass = 'err-text';
-    }
   } catch (err) {
-    imp.sourceHint = '文件选择失败：' + err.message;
-    imp.sourceHintClass = 'err-text';
-    toast(err.message, 'error');
-  } finally {
-    btn.disabled = false;
-    syncImportUi(true);
+    imp.busy = false;
+    imp.checkErr = '校验失败：' + (err.message || err);
+    toast(imp.checkErr, 'error');
+    if (state.page === 'models') syncImportUi(true);
+    return null;
   }
+  imp.busy = false;
+  imp.check = chk || { ok: false, checks: [], problems: [], warnings: [] };
+  const key = (chk && chk.key && chk.key !== 'auto') ? String(chk.key) : 'auto';
+  imp.target = (chk && chk.target) ? String(chk.target)
+    : (key !== 'auto' ? impTargetPath(key, chk && chk.dirname) : '');
+  imp.checkedSig = impCheckSig();
+  if (!chk || !chk.ok) {
+    const probs = Array.isArray(chk && chk.problems) ? chk.problems : [];
+    // 已安装（ALREADY_INSTALLED）属于正常状态：校验信息照常展示，点「上传」时再弹覆盖确认，不报错
+    const already = !!(chk && (chk.code === 'ALREADY_INSTALLED' || chk.installed));
+    if (probs.length && !already) toast('模型压缩包校验未通过：' + probs[0], 'error');
+  }
+  if (state.page === 'models') syncImportUi(true);
+  return chk;
 }
 
-async function submitImport() {
-  if (imp.status && imp.status.running) return;
-  const input = $('#mdImportPath');
-  const keyEl = $('#mdImportKey');
-  const forceEl = $('#mdImportForce');
-  const strictEl = $('#mdImportStrict');
-  imp.source = (input ? input.value : (imp.source || '')).trim();
-  imp.key = keyEl ? keyEl.value : (imp.key || 'auto');
-  imp.force = !!(forceEl && forceEl.checked);
-  imp.strict = !!(strictEl && strictEl.checked);
-  if (!imp.source) { toast('请先选择或填写模型压缩包（.zip）路径', 'error'); return; }
-  // 提交前先做只读预检：不通过时明示原因并阻止（避免解压到一半才失败）
-  const sig = impCheckSig();
-  if (!imp.check || imp.checkedSig !== sig) {
-    const chk = await checkImportZip();
-    if (!chk || !chk.ok) {
-      const first = (chk && chk.problems && chk.problems[0]) || '校验未通过';
-      toast('模型压缩包校验未通过：' + first, 'error');
+/* 点「上传」：用预检结果决定直接导入；已安装 → 弹二次确认覆盖；校验过期则先重新校验 */
+async function uploadImportZip() {
+  if (imp.busy || (imp.status && imp.status.running)) return;
+  const path = imp.source;
+  if (!path) return;
+  imp.busy = true;
+  if (state.page === 'models') syncImportUi(true);
+  try {
+    const sig = impCheckSig();
+    if (!imp.check || imp.checkedSig !== sig || imp.checkErr) {
+      const again = await runImportCheck();
+      if (!again) return;
+    }
+    const chk = imp.check;
+    if (!chk) return;
+    const key = (chk.key && chk.key !== 'auto') ? String(chk.key) : ((imp.status && imp.status.key) || 'auto');
+    if (chk.ok) {
+      await startImport(path, key, false);
       return;
     }
-  }
-  if (!imp.check.ok) {
-    const first = (imp.check.problems && imp.check.problems[0]) || '校验未通过';
-    toast('模型压缩包校验未通过：' + first, 'error');
-    return;
-  }
-  const go = $('#mdImportGo');
-  if (go) { go.disabled = true; go.textContent = '正在启动导入…'; }
-  try {
-    const out = await api('/admin/api/models/import', {
-      method: 'POST', timeoutMs: 60000,
-      body: { path: imp.source, key: imp.key, force: imp.force, strict_md5: imp.strict }
-    });
-    imp.status = out;
-    imp.open = true;
-    imp.sourceHint = '已开始导入，进度会在下方实时显示…';
-    imp.sourceHintClass = 'muted';
-    toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
-    syncImportUi(true);
-    startImportPoll();
-  } catch (err) {
-    if (go) { go.disabled = false; go.textContent = '开始导入'; }
-    imp.sourceHint = err.message;
-    imp.sourceHintClass = 'err-text';
-    toast(err.message, 'error');
-    syncImportUi(true);
+    if (chk.code === 'ALREADY_INSTALLED' || chk.installed) {
+      if (!imp.target) imp.target = impTargetPath(key, chk.dirname);
+      imp.busy = false;
+      if (state.page === 'models') syncImportUi(true);
+      const ok = await confirmForceImport(String(chk.label || key || ''), imp.target);
+      if (!ok) {
+        imp.msg = '已取消覆盖';
+        imp.msgClass = 'muted';
+        toast('已取消导入', 'warn');
+        if (state.page === 'models') syncImportUi(true);
+        return;
+      }
+      await startImport(path, key, true);
+      return;
+    }
+    const probs = Array.isArray(chk.problems) ? chk.problems : [];
+    toast('模型压缩包校验未通过：' + (probs[0] || '请查看校验信息'), 'error');
+  } finally {
+    imp.busy = false;
+    if (state.page === 'models') syncImportUi(true);
   }
 }
 
@@ -582,27 +617,6 @@ function bindEvents() {
   const root = $('#mdRoot');
   if (!root || root.dataset.bound) return;
   root.dataset.bound = '1';
-  root.addEventListener('input', e => {
-    if (e.target.id === 'mdImportPath') {
-      imp.source = e.target.value;
-      if (imp.check && imp.checkedSig && imp.checkedSig !== impCheckSig()) {
-        const box = $('#mdImportCheckBox');
-        if (box) box.innerHTML = '';
-      }
-    }
-  });
-  root.addEventListener('change', e => {
-    if (e.target.id === 'mdImportKey') {
-      imp.key = e.target.value;
-      resetImportCheckUi();
-    } else if (e.target.id === 'mdImportForce') {
-      imp.force = !!e.target.checked;
-      resetImportCheckUi();
-    } else if (e.target.id === 'mdImportStrict') {
-      imp.strict = !!e.target.checked;
-      resetImportCheckUi();
-    }
-  });
   root.addEventListener('click', async e => {
     if (e.target.closest('#mdDlBtn')) {
       dl.open = !dl.open;
@@ -644,20 +658,13 @@ function bindEvents() {
       return;
     }
     if (e.target.closest('#mdImportBtn')) {
-      imp.open = !imp.open;
-      syncImportUi(true);
-      return;
-    }
-    const pickBtn = e.target.closest('[data-imp-pick]');
-    if (pickBtn) {
-      if (pickBtn.disabled) return;
-      await pickImportZip(pickBtn);
+      await pickImportZip();
       return;
     }
     if (e.target.closest('#mdImportGo')) {
-      const go = e.target.closest('#mdImportGo');
-      if (go.disabled) return;
-      await submitImport();
+      const btn = e.target.closest('#mdImportGo');
+      if (btn.disabled) return;
+      await uploadImportZip();
       return;
     }
     if (e.target.closest('#mdImportCancel')) {

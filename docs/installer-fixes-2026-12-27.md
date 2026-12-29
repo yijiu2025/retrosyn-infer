@@ -1329,3 +1329,94 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 
 - 代理软件在后台运行但**系统代理关闭**时点「在线下载安装」：日志 `[代理] 使用出口：直连` → figshare 403 → 自动切 ModelScope 下载（约 10 MB/s，不需代理）。
 - **手动打开系统代理**（或设 `RETROSIN_MODEL_PROXY` / `--proxy`）后：才会出现 `[代理] 使用出口：http://127.0.0.1:7897`，走官方 figshare。
+
+---
+
+## 19. 模型 zip 导入交互改造：直接弹文件框、强制 MD5、覆盖二次确认、只显示安装路径（2026-12-29）
+
+### 19.1 用户需求（两轮，原文）
+
+> 选择 zip 时直接弹窗选文件就行，严格校验 md5，覆盖二次弹确认窗，不要显示过多信息，然后下面只显示模型安装路径
+
+> 选择文件后展示文件信息验证（只前显示的那些验证信息）然后展示上传按钮，点击后再上传，
+
+对应截图：系统设置 → 「模型权重」标签，每个模型行有「在线下载」「选择 zip 安装」按钮。改造前点「选择 zip 安装」会先展开一块表单（路径输入框、选择文件、型号下拉、覆盖开关、严格 MD5 开关、预检清单、长说明文字），信息过多。
+第一轮改为「选完文件自动校验并自动开始导入」；第二轮明确为：选完文件后**只展示文件校验信息（即此前那套逐项验证清单）**，并出现「上传」按钮，**点击「上传」后才真正开始导入**。
+
+### 19.2 改造内容
+
+**最终交互（两处入口一致：设置页「模型权重」+ 模型管理页）**
+
+1. 点「选择 zip 安装 / 选择 zip 导入」→ 直接弹本机原生文件选择框（`POST /admin/api/pick-file`），无任何中间表单/输入框。
+2. 选完 `.zip` → 自动调用 `POST /admin/api/models/import/check` 做只读预检（固定严格 MD5、zip 结构、`models.json`/权重/词表/规则库、磁盘余量、是否已安装），把**校验信息清单**（每项「通过 / 未通过」+ 详情、问题、提示）展示在面板里；此时**不会导入**。
+3. 面板出现「**上传**」按钮（校验中显示「校验中…」并禁用）；点击后才调 `POST /admin/api/models/import` 开始后台导入。
+4. 若目标模型已安装（`code=ALREADY_INSTALLED` 或 `installed=true`）：点「上传」时先弹「覆盖已安装模型」二次确认窗（取消 / 关闭 / 点遮罩都中止；只有「覆盖重装」才带 `force:true` 重新提交）。
+5. 校验失败时点「上传」只提示第一条问题（不发起导入）；若校验结果已过期（路径 / 型号 / 目标变化）会自动重新预检一次。
+6. 面板不显示长说明、开关、输入框、下拉框，只显示：压缩包路径、校验信息清单、「上传」按钮，以及**模型安装路径**（`st-kv`）。
+
+**后端（`app/services/model_import.py`、`app/api/routes/admin.py`）**
+
+- **强制官方 MD5（固定开启）**：`prepare()` 开头 `strict_md5 = True`，`strict_md5` 参数仅为兼容旧调用保留（传 `False` 同样严格校验）；zip MD5 与 `scripts/download_model.py` 中登记的官方 MD5 不一致直接抛 `ImportError_("MD5_MISMATCH", 422)`。模型未登记 MD5 时 `md5.mode="unavailable"`，不判失败。
+- **MD5 结果缓存**：`_official_md5()` + `_MD5_CACHE[(resolve路径, size, mtime_ns)]`。预检（`/import/check`）和真正导入（`/import` → `start` → `prepare`）对同一个 GB 级 zip 只计算一次 MD5。
+- **结构信息随错误一起回传**：`ImportError_.extra` 携带 `{key, label, dirname, kind, target, source, installed, force}`（`WRONG_CONTENT` / `NO_SPACE` / `MD5_MISMATCH` / `ALREADY_INSTALLED`），预检失败时前端也能显示正确安装路径。
+- **已安装也回传完整校验清单（第二轮补充）**：`prepare()` 把 `checks`（路径 / 压缩包结构 / 内容结构 / 磁盘余量 / 官方 MD5）的构造提到「已安装」判断之前；`installed and not force` 抛 `ALREADY_INSTALLED`(409) 时 `extra` 携带整份计划（含 `checks` / `warnings` / `md5` / `target`）。`check()` 失败分支合并 `extra` 时不再跳过 `checks` / `warnings`（仅保留 `ok` / `ok_import` / `problems` / `code` / `status` 由失败分支决定），于是「选文件后展示校验信息」在**已安装**场景同样能看到逐项验证结果，而不是只有一条「已安装」问题。
+- **已安装必须显式 force**：`installed and not force` 抛 `ALREADY_INSTALLED`(409)；路由返回 `ok:false, code:"ALREADY_INSTALLED", installed:true, key/label/target, checks:[…]`。
+- **路由固定严格校验**：`/admin/api/models/import/check` 与 `/admin/api/models/import` 固定 `strict_md5=True`，响应带 `"strict_md5": true`（兼容字段）；`/import` 在 `force=False` 且已安装时返回 409。
+- **原生选择平台判断兜底（第二轮补充）**：新增 `core/util.js` 的 `isWindowsClient()`（`window.RS_WINDOWS` 未定义时按 `navigator.platform` / `userAgent` 判断，设置页 `setWindowsFlag()` 负责落定服务端平台），设置页 3 处与模型页 1 处原生选择入口改用它；修复「直接打开模型管理页 → 点『选择 zip 导入』」时因 `window.RS_WINDOWS` 仍为 `undefined` 而误报「当前系统不支持原生文件选择」的问题（该标志此前只在设置页加载时赋值）。
+
+**前端设置页（`app/admin_ui/pages/settings.js`）**
+
+- `mdPickZipFor()`：选完文件后只调 `mdRunCheck()` 展示校验信息与「上传」按钮，不再自动导入。
+- `mdRunCheck()`：调用 `/admin/api/models/import/check`（`force:false`），写入 `mdDlUi.impCheck` / `impCheckedSig` / `impTarget` 并重绘面板。
+- `mdUploadZip()`（`#mdZipGo` 点击）：校验过期则重跑预检；`chk.ok` → `mdStartImport(path, key, false)`；`ALREADY_INSTALLED`/`installed` → `mdConfirmForceImport()` 二次确认 → 取消则提示「已取消覆盖」并停止，确认则 `mdStartImport(..., true)`；其它失败只提示第一条问题。
+- 恢复 `mdImportCheckHtml()`（逐项 `pill 通过/未通过` + 详情 + `problems` + `warnings`，样式 `torch-check-list` / `st-progress`）与 `mdImpCheckSig()`。
+- `mdImpFormHtml()`：有选中文件时渲染「压缩包路径 + 校验清单 + 上传按钮」；`#mdZipGo` 事件在 `onRootClick` 中处理；`mdStartImport()` 成功后清空 `impPath/impKey/impCheck` 等。
+- 已安装（`ALREADY_INSTALLED`）不再 toast「校验未通过」：`mdRunCheck()` 判断 `chk.code === 'ALREADY_INSTALLED' || chk.installed` 时只展示校验清单，点「上传」才弹覆盖确认窗（与「校验失败」区分开）。
+- 删除旧表单、型号下拉、覆盖开关、严格 MD5 开关及对应 `change` 事件；`mdZipTargetPath()` 对 `key='auto'` 返回空串。
+
+**前端模型管理页（`app/admin_ui/pages/models.js`）**
+
+- 同套流程：`pickImportZip()` → 只调 `runImportCheck()` 展示校验清单 + 「上传」按钮（`#mdImportGo`）；`uploadImportZip()` 处理导入 / 覆盖二次确认（`confirmForceImport()`）/ 失败提示。
+- 恢复 `impCheckHtml()`、`impCheckSig()`；`importPanelHtml()` 输出「压缩包路径 + 校验清单 + 上传按钮」，面板底部 `sep` + 消息 + 「安装路径」`st-kv`。
+- `imp` 增加 `check / checkedSig / checkErr` 字段；`#mdImportBtn` 文案「选择 zip 导入 / 校验中… / 导入中…」；`#mdImportGo` 事件在 `bindEvents()` 中处理。
+- 已安装（`ALREADY_INSTALLED`）同样只展示校验清单、不 toast「校验未通过」；点「上传」再弹覆盖确认窗。
+
+**文档**
+
+- `README.md` 5.2「选择 zip 安装」与英文段同步为：选完文件先展示校验信息（逐项通过/未通过），点「上传」才导入，已安装先二次确认，面板只显示检验信息与安装路径。
+
+### 19.3 验证记录（Windows / 便携 runtime 3.10.15）
+
+| 项 | 结果 |
+| --- | --- |
+| `node --input-type=module --check < app/admin_ui/pages/settings.js` / `models.js` | `SETTINGS_OK` / `MODELS_OK` |
+| `./runtime/python.exe -m py_compile app/services/model_import.py app/api/routes/admin.py scripts/download_model.py` | `PY_OK` |
+| 残留引用 grep（`_verify_official_md5` / `mdZipGo` / `mdZipPick` / `mdZipClose` / `mdZipKey` / `mdZipForce` / `mdZipStrict` / `mdZipPath` / `mdImportGo` / `mdImportPath` / `data-imp-pick` / `impCheckHtml` / `importFormHtml` / `resetImportCheckUi` / `submitImport` 等） | 0 命中 |
+| `prepare(..., strict_md5=False)` 对篡改 zip | 仍抛 `MD5_MISMATCH`(422)；`extra` 含 `key/label/dirname/target/source/installed=False` |
+| `check()` 失败响应 | `ok:false, code:MD5_MISMATCH, key:uspto50k, target:<模型目录>/retrochimera_uspto50k, installed:false` |
+| MD5 缓存 | `check(auto)` + `prepare(key)` 两次调用 `md5_of` 计数 = 1 |
+| 首次导入（未安装，`force=False`） | 启动并完成 `result=ok`，`<target>/models.json` 存在 |
+| 已安装 + `force=False` | `prepare`/`start` 抛 `ALREADY_INSTALLED`(409)；`check` 返回 `ok:false, code:ALREADY_INSTALLED, installed:true, label, target` |
+| `force=True` 覆盖 | `check(force=True)` 通过且 `installed:true`；导入完成并替换旧目录（旧残留文件消失） |
+| 路由 `/admin/api/models/import/check`（TestClient，`strict_md5:false` 篡改包） | HTTP 200，`ok:false, code:MD5_MISMATCH, strict_md5:true, key:uspto50k, target` |
+| 路由 `/admin/api/models/import/check` 已安装 | `ok:false, code:ALREADY_INSTALLED, installed:true, label, target, strict_md5:true` |
+| 路由 `/admin/api/models/import` 未带 force / 带 force | 409 `ALREADY_INSTALLED` / 200 启动；`/import/status` 轮询到 `result:ok` |
+| 真实官方 zip `F:/retrochimera/模型/retrochimera_uspto50k.zip`（284.9 MB，MD5 `f85766…20dd6`）只读预检 | 0.7 秒完成（284.9 MB 哈希，MD5 校验通过），`code=ALREADY_INSTALLED, installed:true, target=F:/retrochimera/模型/retrochimera_uspto50k` |
+| 测试临时目录 `data/_imp_test_tmp` / `data/_imp_test_tmp2` | 测试结束已删除，真实 `F:/retrochimera/模型` 未改动 |
+| `check()` 已安装场景返回完整清单 | `ok:false, code:ALREADY_INSTALLED, installed:true`，`checks` 5 项全 `True`（路径 / 压缩包结构 / 内容结构 / 磁盘余量 / 官方 MD5），`md5.mode=verified`；真实 zip 0.54 秒 |
+| `TestClient` 路由 `/admin/api/models/import/check`（新代码，真实 zip） | HTTP 200；`checks` 5 项、`code=ALREADY_INSTALLED`、`installed=true`、`problems[0]` 为已安装提示 |
+| 前端端到端（Playwright + headless Chrome，`127.0.0.1:8001` 真实页面/模型清单；`pick-file`、`import/check`、`import`、`import/status` 用与真实后端逐字段一致的响应桩） | 44/44 通过：选文件后未调 `/import`（A1/B1/C6/D1）；面板标题「模型压缩包校验」+ 路径 + 5 行逐项 `通过/未通过` + 已安装问题说明 + 安装路径 + 「上传」按钮（A2–A8、B2–B6）；已安装不报错 toast（A9、B7）；点「上传」弹「覆盖已安装模型」（A10、B8）；取消不导入且提示「已取消覆盖」（A12–A14、B9）；确认后以 `force:true` 调 `/import`（A15、B10）；轮询完成并清空校验面板（A16–A17、B11–B12）；校验未通过（MD5 不一致）显示红 pill + 问题、点上传只提示不退导入（C1–C8）；未安装且校验通过时点上传无确认窗、`force:false` 直接导入（D2–D3）；全部场景无控制台错误（A18/B13/C9/D4） |
+| 真实联调（新代码临时实例 `127.0.0.1:8011`，`/import/check` 不打桩走真实后端 + 真实 zip，`pick-file` 返回真实 zip 路径，`/import` 被拦截计数） | 10/10 通过：真实面板显示「通过 ×5」（路径 / 压缩包结构 / 内容结构 / 磁盘余量 / 官方 MD5：与官方 MD5 一致）+ 已安装提示 + 「上传」按钮 + 安装路径；点「上传」弹覆盖确认窗显示真实目标路径 `F://retrochimera//模型//retrochimera_uspto50k`；点取消未调用 `/import`，真实模型目录未改动；面板 focus/可见性正常 |
+| 旧代码验证脚本回归（`.tmp_import_test.py` 27 项、`.tmp_imp_route_more.py` 7 项） | 临时脚本复跑全 PASS（`FAILS: []`），随后删除临时文件 |
+
+### 19.4 变更文件
+
+- `app/services/model_import.py`（强制 MD5 + `_MD5_CACHE`/`_official_md5`、`ImportError_.extra`、`ALREADY_INSTALLED` 结构化字段、`check()` 合并 extra）
+- `app/api/routes/admin.py`（check/start 固定 `strict_md5=True`、响应 `strict_md5:true`、docstring）
+- `app/admin_ui/pages/settings.js`（选择 zip 直接弹文件框 + 展示校验信息 + 点「上传」才导入 + 覆盖二次确认 + 面板只显示校验信息与安装路径）
+- `app/admin_ui/pages/models.js`（同套交互）
+- `app/admin_ui/core/util.js`（新增 `isWindowsClient()`：原生选择平台判断兜底）
+- `README.md`（5.2 与英文段文案为「选完文件先展示校验信息 → 点『上传』才导入」）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 注：§8.1 / §15.6 记录的「路径输入框 / 型号下拉 / 严格 MD5 开关」为旧版形态，已被本节取代。
+- 前端复现提示：两个页面的 JS 变化需**刷新管理后台页面**（或 `Ctrl+F5`）后生效；正在运行的网关进程无需重启，`/admin/assets/*` 为 `no-store` 不缓存。

@@ -258,9 +258,11 @@ def get_model_import_status() -> dict:
 def check_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
     """同步预检模型 zip 导入（只读，不启动解压）。
 
-    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool, strict_md5?: bool}
-    校验 zip 结构/解压炸弹/磁盘余量/models.json 与子模型文件齐全/可选官方 MD5；
-    若目标模型正在运行或加载中，返回 ok=False（需先卸载）。
+    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool}
+    校验 zip 结构/解压炸弹/官方 MD5（固定严格校验）/磁盘余量/models.json 与子模型文件齐全；
+    目标模型已安装且 force=False 时返回 ok=False + code=ALREADY_INSTALLED（附 label/target），
+    供前端弹覆盖确认窗；若目标模型正在运行或加载中，返回 ok=False（需先卸载）。
+    strict_md5 字段仅为兼容旧前端保留，服务端始终按严格校验执行。
     """
     payload = body or {}
     raw = str(payload.get("path") or "").strip().strip('"')
@@ -268,7 +270,7 @@ def check_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
         raise AppError("请先选择或填写模型压缩包（.zip）路径", 400, "NO_SOURCE")
     key = str(payload.get("key") or "auto")
     force = bool(payload.get("force"))
-    strict_md5 = bool(payload.get("strict_md5"))
+    strict_md5 = True
     res = model_import.check(raw, key, force, strict_md5)
     loaded = _models_in_use_keys()
     problems: List[str] = list(res.get("problems") or [])
@@ -297,7 +299,7 @@ def check_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
         "files_total": res.get("files_total", 0),
         "installed": bool(res.get("installed")),
         "force": bool(res.get("force")),
-        "strict_md5": bool(res.get("strict_md5")),
+        "strict_md5": True,
         "md5": res.get("md5") or {},
         "classes": res.get("classes") or {},
         "checks": checks,
@@ -312,8 +314,10 @@ def check_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
 def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
     """从本机 zip 压缩包导入模型权重。
 
-    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool, strict_md5?: bool}
-    校验通过后启动后台解压线程（解到临时目录 → 校验权重 → 原子替换正式目录）。
+    body: {path: 'D:/xxx/retrochimera_uspto50k.zip', key?: 'uspto50k'|'auto', force?: bool}
+    校验通过后启动后台解压线程（校验官方 MD5 → 解到临时目录 → 校验权重 → 原子替换正式目录）。
+    目标已安装时必须显式传 force=True（前端覆盖确认窗二次确认后才会传）。
+    strict_md5 字段仅为兼容旧前端保留，服务端始终按严格校验执行。
     """
     payload = body or {}
     try:
@@ -321,7 +325,7 @@ def start_model_import(body: Optional[Dict[str, Any]] = None) -> dict:
             str(payload.get("path") or ""),
             str(payload.get("key") or "auto"),
             bool(payload.get("force")),
-            bool(payload.get("strict_md5")),
+            True,
         )
     except model_import.ImportError_ as exc:
         raise AppError(exc.message, exc.status, exc.code) from exc

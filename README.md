@@ -201,10 +201,10 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 打开管理后台 → 左侧 **系统设置** → 顶部标签 **「模型权重」** → **「模型权重（在线下载 / 选择 zip 安装）」**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
 
 - **在线下载安装**：点对应模型的「在线下载安装」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、网络出口只使用你**手动开启/指定**的代理（`--proxy` / `RETROSIN_MODEL_PROXY` → 环境变量代理 → Windows 系统代理开启时的设置 → 直连；不会自动探测本机代理软件端口）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。进度里会显示当前出口（如 `经 http://127.0.0.1:7897`，直连时显示「直连」或不显示）；已安装的模型按钮变为「重新下载」。
-- **选择 zip 安装**：点对应模型的「选择 zip 安装」→ 用「选择 zip 文件…」弹本机原生文件框（或手动填路径）→ 型号默认「自动识别」（三个逆向模型的压缩包内容相同，文件名不含型号时请手动选 `uspto50k` / `pistachio` / `uspto_full`；正向模型会自动识别）→ 可选「覆盖已安装模型」→「开始导入 zip」。面板显示解压进度与日志、可取消；先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
+- **选择 zip 安装**：点对应模型的「选择 zip 安装」→ **直接弹出本机原生文件选择框**选 `.zip` 文件 → 先做只读预检并**展示校验信息**（与旧版一致的逐项「通过 / 未通过」清单：路径、压缩包结构、内容结构、磁盘余量、官方 MD5，失败时列出问题），此时**不会自动导入** → 确认无误后点「**上传**」才开始导入（覆盖已安装模型时先弹二次确认窗「覆盖已安装模型」→「覆盖重装」，取消即中止；校验已过期会自动重新校验）。面板下方只显示**模型安装路径**，不再有输入框、型号下拉或开关；先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
 - 装好后「模型管理」卡片自动刷新为已安装，点卡片上的**「加载」**即可；设置页区块右上角「到模型管理加载」可直接跳转。
 
-> 说明：zip 导入**不校验官方 MD5**（允许自建镜像 / 重新打包），只校验 zip 合法性与解压后的权重文件是否齐全；支持 zip 外层多一层顶层目录（自动剥掉）；仅接受本机磁盘路径（不经浏览器上传大文件）。
+> 说明：zip 导入**始终严格校验官方 MD5**（与 `scripts/download_model.py` 中登记的官方 zip MD5 比对，不一致直接拒绝并提示重新下载；没有关闭开关），并校验 zip 合法性与解压后的所有权重文件是否齐全；支持 zip 外层多一层顶层目录（自动剥掉）；仅接受本机磁盘路径（不经浏览器上传大文件）；覆盖已安装模型必须经二次确认（接口需显式 `force: true`）。
 
 **命令行方式（等价）**：
 
@@ -652,7 +652,7 @@ python scripts/download_model.py --urls          # show candidate URLs (incl. cu
 python scripts/download_model.py --model uspto50k --from-zip "D:/Downloads/retrochimera_uspto50k.zip"
 ```
 
-Or, without the command line: open the admin UI → **Settings → Runtime → Model weights** (or the **Models** page) → click **Online download** (resumable, MD5-checked, cancelable) or **Choose zip** and pick your local `.zip`, choose the model key (or leave auto-detect; the three reverse-model zips share the same layout, so pick the key manually if auto-detect cannot tell them apart), and click **Start import**. Progress, logs and cancel are shown inline; existing models are only replaced when **Overwrite** is enabled. (Structure and weight files are validated; the official MD5 is not checked.)
+Or, without the command line: open the admin UI → **Settings → Runtime → Model weights** (or the **Models** page) → click **Online download** (resumable, MD5-checked, cancelable) or **Choose zip** — it opens the native file picker directly, runs a read-only pre-check and shows the per-item verification report (structure, models.json, weight files, disk space, official MD5). Nothing is imported yet: click **Upload** to start the import. If the target model is already installed, an **Overwrite installed model** confirmation dialog appears first (cancel aborts). The panel only shows the check report and the **model install path**. Progress, logs and cancel are shown inline; existing models are only replaced after that confirmation (API requires explicit `force: true`). (The official MD5 is always verified — there is no option to skip it.)
 
 Direct browser download links (all verified reachable — use `ndownloader.figshare.com`, not `figshare.com/ndownloader`):
 

@@ -2,6 +2,20 @@
 export const $ = (sel, root) => (root || document).querySelector(sel);
 export const $$ = (sel, root) => Array.prototype.slice.call((root || document).querySelectorAll(sel));
 
+// 原生文件/目录选择依赖 Windows 原生对话框；仅设置页的 setWindowsFlag() 会在加载设置后、
+// 按服务端 platform 再校准一次。直接进入其它页面时 window.RS_WINDOWS 可能仍是 undefined，
+// 再由页面各自用 navigator.platform / userAgent 兜底判断。
+export function isWindowsClient() {
+  if (typeof window !== 'undefined' && typeof window.RS_WINDOWS === 'boolean') return window.RS_WINDOWS;
+  try {
+    const plat = String((typeof navigator !== 'undefined' && navigator.platform) || '');
+    const ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+    return /win/i.test(plat) || /windows/i.test(ua);
+  } catch (e) {
+    return false;
+  }
+}
+
 export function esc(s) {
   if (s === null || s === undefined) return '';
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');

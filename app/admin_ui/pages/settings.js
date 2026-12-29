@@ -3,7 +3,7 @@
  * 加载策略：进入页面先画出标签页与骨架屏（或上次缓存），7 个接口并发拉取、
  * 谁先返回就先更新自己的区块，不再等最慢的一个接口一起渲染。
  */
-import { $, esc, num, fmtBytes, toast, icon, openModal, closeModal, hashStr } from '../core/util.js';
+import { $, esc, num, fmtBytes, toast, icon, openModal, closeModal, setModalCloseHook, hashStr, isWindowsClient } from '../core/util.js';
 import { api, setToken } from '../core/api.js';
 import { state, renderIfChanged } from '../core/state.js';
 
@@ -26,41 +26,12 @@ const MD_PHASE = {
   extracting: '解压中', done: '完成', error: '失败', cancelled: '已取消'
 };
 const mdDlUi = {
-  timer: null, impTimer: null, open: false, models: [], modelsDir: '',
-  impPath: '', impKey: '', impForce: false, impStrict: false, impHint: '', impHintClass: 'muted',
-  impCheck: null, impChecking: false, impCheckedSig: '',
+  timer: null, impTimer: null, models: [], modelsDir: '',
+  impPath: '', impKey: '', impTarget: '', impBusy: false,
+  impCheck: null, impChecking: false, impCheckedSig: '', impCheckErr: '',
+  impMsg: '', impMsgClass: 'err-text',
   last: null, impLast: null
 };
-
-function mdImpCheckSig() {
-  return [String(mdDlUi.impPath || '').trim(), mdDlUi.impKey || 'auto',
-    mdDlUi.impForce ? '1' : '0', mdDlUi.impStrict ? '1' : '0'].join('|');
-}
-
-/* 模型导入校验结果（checks / problems / warnings）—— 设置页「模型权重」与模型管理页共用样式 */
-function mdImportCheckHtml(chk, checking) {
-  if (checking) {
-    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
-  }
-  if (!chk) return '';
-  const checks = Array.isArray(chk.checks) ? chk.checks : [];
-  const problems = Array.isArray(chk.problems) ? chk.problems : [];
-  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
-  if (!checks.length && !problems.length && !warnings.length) return '';
-  let html = '<div class="st-progress" style="margin-top:8px">';
-  html += '<div class="torch-check-list">' + checks.map(c =>
-    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
-    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
-    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
-  if (problems.length) {
-    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
-  }
-  if (warnings.length) {
-    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
-  }
-  html += '</div>';
-  return html;
-}
 
 function mdModels() {
   const raw = mdDlUi.models || (mdDlUi.impLast && mdDlUi.impLast.models) || [];
@@ -75,7 +46,7 @@ function mdImpSnapshot() {
 
 function mdRowsHtml() {
   const dl = mdDlSnapshot(), im = mdImpSnapshot();
-  const dlBusy = !!dl.running, imBusy = !!im.running;
+  const dlBusy = !!dl.running, imBusy = !!im.running || !!mdDlUi.impBusy;
   const models = mdModels();
   if (!models.length) {
     return '<div class="st-skel"></div><div class="st-skel"></div><div class="st-skel"></div>';
@@ -105,8 +76,34 @@ function mdRowsHtml() {
   }).join('');
 }
 
+/* 导入任务状态 banner（精简：只在运行/完成/失败/取消时显示一行关键信息） */
+function mdImportStatusHtml() {
+  const im = mdImpSnapshot();
+  if (im.running) {
+    const pct = Math.max(1, Math.min(100, num(im.percent)));
+    const logs = (im.logs || []).slice(-5);
+    return '<div class="banner info" style="display:block;margin:12px 0 0">' +
+      '<div class="row-between"><span>正在导入：<b>' + esc(im.label || im.key || '模型') + '</b></span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
+      '<div style="margin:8px 0"><progress value="' + pct + '" max="100"></progress></div>' +
+      '<div class="small">' + esc(im.detail || '处理中…') + '</div>' +
+      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:90px">' + esc(logs.join('\n')) + '</pre>' : '') +
+      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImpCancel">取消导入</button></div></div>';
+  }
+  if (im.result === 'ok') {
+    return '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:12px 0 0">' +
+      '导入完成：<span class="mono">' + esc(im.target || im.dirname || '') + '</span></div>';
+  }
+  if (im.result === 'failed') {
+    return '<div class="banner err" style="display:block;margin:12px 0 0">导入失败：' + esc(im.error || im.detail || '未知错误') + '</div>';
+  }
+  if (im.result === 'cancelled') {
+    return '<div class="banner warn" style="display:block;margin:12px 0 0">已取消导入</div>';
+  }
+  return '';
+}
+
 function mdStatusHtml() {
-  const dl = mdDlSnapshot(), im = mdImpSnapshot();
+  const dl = mdDlSnapshot();
   let html = '';
   if (dl.running) {
     const pct = Math.max(1, Math.min(100, num(dl.percent)));
@@ -125,99 +122,44 @@ function mdStatusHtml() {
         : '模型 ' + esc(dl.label || dl.key || '') + ' 下载并安装完成：' + esc(dl.detail || '') + '。可到「模型管理」加载。') + '</div>';
   } else if (dl.result === 'failed') {
     html += '<div class="banner err" style="display:block;margin:12px 0 0"><div style="white-space:pre-wrap;word-break:break-word">下载失败：' +
-      esc(dl.error || dl.detail || '未知错误') + '</div>' +
-      '<div class="small" style="margin-top:4px">可重试「在线下载」（已下载分片会续传），或用「选择 zip 安装」导入离线压缩包。</div></div>';
+      esc(dl.error || dl.detail || '未知错误') + '</div></div>';
   } else if (dl.result === 'cancelled') {
     html += '<div class="banner warn" style="display:block;margin:12px 0 0">已取消下载，分片已保留，可随时重试续传。</div>';
   }
-  if (im.running) {
-    const pct = Math.max(1, Math.min(100, num(im.percent)));
-    const logs = (im.logs || []).slice(-5);
-    html += '<div class="banner info" style="display:block;margin:12px 0 0">' +
-      '<div class="row-between"><span>正在导入 zip：<b>' + esc(im.label || im.key || '模型') + '</b></span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
-      '<div style="margin:8px 0"><progress value="' + pct + '" max="100"></progress></div>' +
-      '<div class="small">' + esc(im.detail || '处理中…') + '</div>' +
-      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:90px">' + esc(logs.join('\n')) + '</pre>' : '') +
-      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImpCancel">取消导入</button></div></div>';
-  } else if (im.result === 'ok') {
-    html += '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:12px 0 0">zip 导入完成：' +
-      esc(im.label || im.key || '') + ' → ' + esc(im.target || '') + '</div>';
-  } else if (im.result === 'failed') {
-    html += '<div class="banner err" style="display:block;margin:12px 0 0">zip 导入失败：' + esc(im.error || im.detail || '未知错误') + '</div>';
-  } else if (im.result === 'cancelled') {
-    html += '<div class="banner warn" style="display:block;margin:12px 0 0">已取消 zip 导入，临时文件已清理，原有模型不受影响。</div>';
-  }
+  html += mdImportStatusHtml();
   return html;
 }
 
+/* 导入面板：选完 zip 后显示文件路径 + 校验信息（逐项通过/未通过）+「上传」按钮；
+   面板下方显示模型安装路径；不显示输入框/下拉/开关等多余控件 */
 function mdImpFormHtml() {
   const im = mdImpSnapshot();
   const running = !!im.running;
-  const models = mdModels();
   const key = mdDlUi.impKey || '';
-  const checking = !!mdDlUi.impChecking;
-  const chk = mdDlUi.impCheck;
-  const stale = !!(chk && mdDlUi.impCheckedSig !== mdImpCheckSig());
-  const hint = mdDlUi.impHint || (mdDlUi.modelsDir ? '将解压到：' + mdDlUi.modelsDir : '');
-  return '<div class="st-panel">' +
-    '<div class="st-panel-title">导入离线 zip 安装包</div>' +
-    '<div class="st-panel-sub">先校验压缩包（结构、models.json、权重 / 词表 / 规则库齐全、磁盘余量），再解压到临时目录并原子替换正式目录；大模型解压可能需要几十秒，可离开本页，任务在后台继续。</div>' +
-    '<div class="field"><label for="mdZipPath">压缩包路径' +
-      (key ? '（安装为 <span class="mono">' + esc(key) + '</span>）' : '') + '</label>' +
-      '<div class="row"><div class="grow"><input type="text" id="mdZipPath" value="' + esc(mdDlUi.impPath || '') +
-      '" placeholder="例如 D:/下载/retrochimera_uspto50k.zip" autocomplete="off" spellcheck="false"' + (running ? ' disabled' : '') + '></div>' +
-      '<button class="btn sm" id="mdZipPick"' + (running ? ' disabled' : '') + '>选择文件…</button></div>' +
-      (hint ? '<div class="field-hint"><span class="' + esc(mdDlUi.impHintClass || 'muted') + '">' + esc(hint) + '</span></div>' : '') + '</div>' +
-    '<div class="st-form-grid">' +
-      '<div class="field"><label for="mdZipKey">对应模型</label><select id="mdZipKey"' + (running ? ' disabled' : '') + '>' +
-        '<option value=""' + (!key ? ' selected' : '') + '>按文件名 / 压缩包结构自动识别</option>' +
-        models.map(m => '<option value="' + esc(m.key) + '"' + (key === m.key ? ' selected' : '') + '>' +
-          esc(m.label) + '（' + esc(m.key) + '）</option>').join('') + '</select>' +
-        '<div class="field-hint">三个逆向模型包结构相同，文件名不含型号时请手动选择。</div></div>' +
-      '<div class="field"><label>选项</label>' +
-        '<label class="switch"><input type="checkbox" id="mdZipForce"' + (mdDlUi.impForce ? ' checked' : '') + (running ? ' disabled' : '') + '>' +
-        '<span class="track"></span><span>覆盖已安装模型</span></label>' +
-        '<label class="switch" style="margin-left:12px"><input type="checkbox" id="mdZipStrict"' + (mdDlUi.impStrict ? ' checked' : '') + (running ? ' disabled' : '') + '>' +
-        '<span class="track"></span><span>严格校验官方 MD5</span></label>' +
-        '<div class="field-hint">不勾选「覆盖」时目标已安装会拒绝导入；「严格 MD5」会与官方压缩包比对（4GB 包需多等几秒），自建/重打包请勿勾选。</div></div>' +
-    '</div>' +
-    '<div id="mdZipCheckBox">' + (stale ? '' : mdImportCheckHtml(chk, checking)) + '</div>' +
-    '<div class="btn-row"><button class="btn primary sm" id="mdZipGo"' + ((running || checking) ? ' disabled' : '') + '>开始导入</button>' +
-      '<button class="btn sm ghost" id="mdZipClose">收起</button></div></div>';
-}
-
-/* 设置页模型 zip 导入：只读预检（/admin/api/models/import/check），返回校验结果 */
-async function checkMdZipImport() {
-  const path = String(mdDlUi.impPath || '').trim();
-  if (!path) { mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; return null; }
-  const sig = mdImpCheckSig();
-  mdDlUi.impChecking = true;
-  mdDlUi.impHint = '正在校验压缩包…';
-  mdDlUi.impHintClass = 'muted';
-  if (state.page === 'settings') paintMdDlUi(true);
-  try {
-    const out = await api('/admin/api/models/import/check', {
-      method: 'POST', timeoutMs: 240000,
-      body: { path, key: mdDlUi.impKey || 'auto', force: !!mdDlUi.impForce, strict_md5: !!mdDlUi.impStrict }
-    });
-    mdDlUi.impCheck = out;
-    mdDlUi.impCheckedSig = sig;
-    mdDlUi.impChecking = false;
-    mdDlUi.impHint = out.ok
-      ? ('校验通过：' + (out.label || out.key || '') + (out.bytes_total ? ' · 解压后约 ' + fmtBytes(out.bytes_total) : '') + '，可以开始导入')
-      : '校验未通过，请根据下方提示修正后重试';
-    mdDlUi.impHintClass = out.ok ? 'ok-text' : 'err-text';
-    return out;
-  } catch (err) {
-    mdDlUi.impCheck = { ok: false, checks: [], problems: [err.message], warnings: [] };
-    mdDlUi.impCheckedSig = sig;
-    mdDlUi.impChecking = false;
-    mdDlUi.impHint = err.message;
-    mdDlUi.impHintClass = 'err-text';
-    return mdDlUi.impCheck;
-  } finally {
-    if (state.page === 'settings') paintMdDlUi(true);
+  const target = mdDlUi.impTarget || (im && im.target) || ''
+    || (key && key !== 'auto' && mdDlUi.modelsDir
+      ? mdZipTargetPath(key)
+      : '');
+  const path = mdDlUi.impPath || '';
+  const checking = !!mdDlUi.impBusy && !!path && !running;
+  const hasFile = !!path && !running;
+  const msg = mdDlUi.impMsg || mdDlUi.impCheckErr || '';
+  if (!target && !msg && !running && !hasFile) return '';
+  let html = '<div class="st-panel">';
+  if (hasFile) {
+    html += '<div class="st-panel-title">' + (checking ? '正在校验模型压缩包' : '模型压缩包校验') + '</div>';
+    html += '<div class="st-kv" style="margin-top:8px"><span class="k">压缩包</span><span class="v mono">' + esc(path) + '</span></div>';
+    html += mdImportCheckHtml(mdDlUi.impCheck, checking);
+    html += '<div class="btn-row" style="margin-top:10px">' +
+      '<button class="btn primary sm" id="mdZipGo"' + (mdDlUi.impBusy ? ' disabled' : '') + '>' +
+      (mdDlUi.impBusy ? '校验中…' : '上传') + '</button></div>';
+  } else if (running) {
+    html += '<div class="st-panel-title">正在导入模型</div>';
   }
+  if (msg) html += '<div class="small ' + esc(mdDlUi.impMsgClass || 'err-text') + '" style="margin-top:8px">' + esc(msg) + '</div>';
+  if (target) html += '<div class="st-kv" style="margin-top:8px"><span class="k">安装路径</span><span class="v mono">' + esc(target) + '</span></div>';
+  html += '</div>';
+  return html;
 }
 
 function paintMdDlUi(force) {
@@ -235,11 +177,9 @@ function paintMdDlUi(force) {
   }
   const form = $('#mdZipFormWrap');
   if (form) {
-    const html = mdDlUi.open ? mdImpFormHtml() : '';
+    const html = mdImpFormHtml();
     const sig = hashStr(html);
-    const active = document.activeElement;
-    const typing = active && active.id === 'mdZipPath' && form.contains(active);
-    if (form.dataset.sig !== sig && !typing) { form.innerHTML = html; form.dataset.sig = sig; }
+    if (force || form.dataset.sig !== sig) { form.innerHTML = html; form.dataset.sig = sig; }
   }
 }
 
@@ -313,16 +253,26 @@ function startMdImpPoll() {
     if (st.models_dir) mdDlUi.modelsDir = st.models_dir;
     if (state.page === 'settings') paintMdDlUi(false);
     if (st.running) { mdDlUi.impTimer = setTimeout(tick, 1000); return; }
+    mdDlUi.impBusy = false;
     if (st.result === 'ok') {
-      toast('模型 ' + (st.label || st.key || '') + ' zip 导入完成', 'ok');
+      mdDlUi.impMsg = '';
+      mdDlUi.impPath = '';
+      mdDlUi.impCheck = null;
+      mdDlUi.impCheckedSig = '';
+      mdDlUi.impCheckErr = '';
+      toast('模型 ' + (st.label || st.key || '') + ' 导入完成', 'ok');
       state.sig.settings = '';
       await load();
     } else if (st.result === 'failed') {
-      toast('zip 导入失败：' + (st.error || '未知错误'), 'error');
+      mdDlUi.impMsg = '导入失败：' + (st.error || '未知错误');
+      mdDlUi.impMsgClass = 'err-text';
+      toast('导入失败：' + (st.error || '未知错误'), 'error');
       state.sig.settings = '';
       await load();
     } else if (st.result === 'cancelled') {
-      toast('已取消 zip 导入', 'warn');
+      mdDlUi.impMsg = '已取消导入';
+      mdDlUi.impMsgClass = 'muted';
+      toast('已取消导入', 'warn');
       state.sig.settings = '';
       await load();
     }
@@ -348,9 +298,6 @@ function ensureShell() {
       const span = el.parentElement.querySelector('.switch-text');
       if (span) span.textContent = el.checked ? '开启' : '关闭';
     }
-    if (el.id === 'mdZipKey') { mdDlUi.impKey = el.value; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
-    else if (el.id === 'mdZipForce') { mdDlUi.impForce = !!el.checked; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
-    else if (el.id === 'mdZipStrict') { mdDlUi.impStrict = !!el.checked; mdDlUi.impCheck = null; mdDlUi.impCheckedSig = ''; }
   });
   root.addEventListener('input', e => {
     if (e.target.id === 'gpuPkgPath') {
@@ -363,14 +310,6 @@ function ensureShell() {
         if (go) go.disabled = false;
       }
     }
-    else if (e.target.id === 'mdZipPath') {
-      mdDlUi.impPath = e.target.value;
-      if (mdDlUi.impCheck && mdDlUi.impCheckedSig && mdDlUi.impCheckedSig !== mdImpCheckSig()) {
-        // 路径改动了：隐藏旧校验结果（以输入框为准，不整块重绘）
-        const box = $('#mdZipCheckBox');
-        if (box) box.innerHTML = '';
-      }
-    }
   });
   root.addEventListener('click', onRootClick);
 }
@@ -381,7 +320,14 @@ function setWindowsFlag(data, environment) {
   const fromApi = (data && data.platform && data.platform.os) || (environment && environment.platform && environment.platform.os) || '';
   const isWin = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '') ||
     String(fromApi).toLowerCase().includes('win');
-  if (isWin || fromApi) { winDetected = true; window.RS_WINDOWS = !!isWin; }
+  if (isWin || fromApi) {
+    winDetected = true;
+    window.RS_WINDOWS = !!isWin;
+  } else if (!winDetected) {
+    // 其它平台也尽快落定标志，避免 window.RS_WINDOWS 一直是 undefined
+    winDetected = true;
+    window.RS_WINDOWS = false;
+  }
 }
 
 function releaseSkeleton() {
@@ -462,7 +408,7 @@ export async function load() {
       mdDlUi.impLast = st;
       if (st && st.models) mdDlUi.models = st.models;
       if (st && st.models_dir) mdDlUi.modelsDir = st.models_dir;
-      if (st && st.running) { mdDlUi.open = true; startMdImpPoll(); }
+      if (st && st.running) { mdDlUi.impBusy = false; startMdImpPoll(); }
       done({ modelImport: st });
     })
     .catch(() => {});
@@ -472,7 +418,7 @@ export async function load() {
       mdDlUi.last = st;
       if (st && st.models) mdDlUi.models = st.models;
       if (st && st.models_dir) mdDlUi.modelsDir = st.models_dir;
-      if (st && st.running) { mdDlUi.open = true; startMdDlPoll(); }
+      if (st && st.running) startMdDlPoll();
       done({ modelDownload: st });
     })
     .catch(() => {});
@@ -901,9 +847,218 @@ function showIssuedTokens(issued) {
   openModal('新令牌已生成（仅显示一次）', rows, '<button class="btn primary" data-modal-close>已保存</button>');
 }
 
-function mdZipClose() {
-  mdDlUi.open = false;
-  paintMdDlUi(true);
+/* 模型 zip 导入：点「选择 zip 安装」直接弹原生文件选择框 → 先展示校验信息（与旧版一致）→
+   点「上传」才开始导入（已安装时先弹二次确认覆盖窗）；面板下方显示模型安装路径 */
+function mdZipTargetPath(key, dirname) {
+  const m = mdModels().find(x => x.key === key) || {};
+  const dn = dirname || m.dirname || key || '';
+  if (!dn || dn === 'auto') return '';
+  const base = String(mdDlUi.modelsDir || '').replace(/[\\/]+$/, '');
+  return base ? base + '/' + dn : dn;
+}
+
+/* 校验结果对应的输入签名：路径/型号/是否已安装（由预检结果决定）变化即视为过期 */
+function mdImpCheckSig() {
+  const chk = mdDlUi.impCheck;
+  return [mdDlUi.impPath || '', mdDlUi.impKey || 'auto', String(mdDlUi.impTarget || ''),
+    (chk && chk.ok) ? '1' : '0', (chk && chk.installed) ? '1' : '0'].join('|');
+}
+
+/* 校验信息（逐项 通过/未通过 + 问题 + 提示），沿用旧版渲染样式 */
+function mdImportCheckHtml(chk, checking) {
+  if (checking) {
+    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
+  }
+  if (!chk) return '';
+  const checks = Array.isArray(chk.checks) ? chk.checks : [];
+  const problems = Array.isArray(chk.problems) ? chk.problems : [];
+  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
+  if (!checks.length && !problems.length && !warnings.length) return '';
+  let html = '<div class="st-progress" style="margin-top:8px">';
+  html += '<div class="torch-check-list">' + checks.map(c =>
+    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
+    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
+    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
+  if (problems.length) {
+    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
+  }
+  if (warnings.length) {
+    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
+function mdConfirmForceImport(path, key, label, target) {
+  return new Promise(resolve => {
+    let decided = false;
+    openModal('覆盖已安装模型',
+      '<p>模型 <b>' + esc(label || key || '') + '</b> 已安装，是否覆盖重装？</p>' +
+      '<div class="small muted" style="margin-top:6px">安装路径：<span class="mono">' + esc(target || '—') +
+      '</span></div><div class="small muted" style="margin-top:4px">覆盖会替换现有模型目录；解压并校验通过后才替换，失败会保留原目录。</div>',
+      '<button class="btn" data-modal-close id="mdImpForceNo">取消</button>' +
+      '<button class="btn primary" data-modal-close id="mdImpForceYes">覆盖重装</button>');
+    // 先绑定按钮再挂钩子：点「覆盖重装」会触发 data-modal-close → closeModal → hook，
+    // finish(true) 必须在 closeModal 之前先把 decided 置位（见 app.js 冒泡顺序），否则 hook 会先 resolve(false)。
+    const finish = v => { if (decided) return; decided = true; setModalCloseHook(null); resolve(v); };
+    const yes = $('#mdImpForceYes');
+    if (yes) yes.addEventListener('click', () => finish(true));
+    setModalCloseHook(() => finish(false));
+  });
+}
+
+async function mdPickZipFor(key) {
+  if (mdDlUi.impBusy) return;
+  if (!isWindowsClient()) { toast('当前系统不支持原生文件选择', 'warn'); return; }
+  key = String(key || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(key)) key = '';
+  if (mdModels().some(m => m.key === key) && mdDlUi.modelsDir) mdDlUi.impTarget = mdZipTargetPath(key);
+  mdDlUi.impBusy = true;
+  mdDlUi.impPath = '';
+  mdDlUi.impMsg = '';
+  mdDlUi.impMsgClass = 'err-text';
+  mdDlUi.impCheck = null;
+  mdDlUi.impCheckedSig = '';
+  mdDlUi.impCheckErr = '';
+  if (state.page === 'settings') paintMdDlUi(true);
+  try {
+    const out = await api('/admin/api/pick-file', {
+      method: 'POST', timeoutMs: 240000,
+      body: { initial: '', title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
+    });
+    if (!out || !out.path) {
+      if (out && out.ok === false && !out.cancelled) toast('文件选择不可用：' + (out.reason || '未知错误'), 'error');
+      return;
+    }
+    const path = String(out.path);
+    mdDlUi.impPath = path;
+    mdDlUi.impKey = key || 'auto';
+    mdDlUi.impBusy = false;
+    mdDlUi.impMsg = '';
+    if (state.page === 'settings') paintMdDlUi(true);
+    // 只做预检并展示校验信息，不自动导入
+    await mdRunCheck();
+  } catch (err) {
+    mdDlUi.impMsg = '文件选择失败：' + (err.message || err);
+    mdDlUi.impMsgClass = 'err-text';
+    toast(mdDlUi.impMsg, 'error');
+  } finally {
+    mdDlUi.impBusy = false;
+    if (state.page === 'settings') paintMdDlUi(true);
+  }
+}
+
+/* 选完文件后的只读预检（固定严格 MD5 + 内容结构 + 磁盘余量 + 是否已安装），只展示不导入 */
+async function mdRunCheck() {
+  const path = mdDlUi.impPath;
+  if (!path) return null;
+  mdDlUi.impCheck = null;
+  mdDlUi.impCheckedSig = '';
+  mdDlUi.impCheckErr = '';
+  mdDlUi.impMsg = '';
+  mdDlUi.impBusy = true;
+  if (state.page === 'settings') paintMdDlUi(true);
+  let chk = null;
+  try {
+    chk = await api('/admin/api/models/import/check', {
+      method: 'POST', timeoutMs: 600000,
+      body: { path, key: mdDlUi.impKey || 'auto', force: false }
+    });
+  } catch (err) {
+    mdDlUi.impBusy = false;
+    mdDlUi.impCheckErr = '校验失败：' + (err.message || err);
+    toast(mdDlUi.impCheckErr, 'error');
+    if (state.page === 'settings') paintMdDlUi(true);
+    return null;
+  }
+  mdDlUi.impBusy = false;
+  mdDlUi.impCheck = chk || { ok: false, checks: [], problems: [], warnings: [] };
+  const detectedKey = chk && chk.key && chk.key !== 'auto' ? String(chk.key) : '';
+  if (detectedKey) mdDlUi.impKey = detectedKey;
+  mdDlUi.impTarget = (chk && chk.target) ? String(chk.target)
+    : mdZipTargetPath(mdDlUi.impKey, chk && chk.dirname);
+  mdDlUi.impCheckedSig = mdImpCheckSig();
+  if (!chk || !chk.ok) {
+    const probs = Array.isArray(chk && chk.problems) ? chk.problems : [];
+    // 已安装（ALREADY_INSTALLED）属于正常状态：校验信息照常展示，点「上传」时再弹覆盖确认，不报错
+    const already = !!(chk && (chk.code === 'ALREADY_INSTALLED' || chk.installed));
+    if (probs.length && !already) toast('模型压缩包校验未通过：' + probs[0], 'error');
+  }
+  if (state.page === 'settings') paintMdDlUi(true);
+  return chk;
+}
+
+/* 点「上传」：用最新预检结果决定直接导入（已安装需二次确认覆盖）；校验过期则先重新校验 */
+async function mdUploadZip() {
+  if (mdDlUi.impBusy) return;
+  const path = mdDlUi.impPath;
+  if (!path) return;
+  mdDlUi.impBusy = true;
+  if (state.page === 'settings') paintMdDlUi(true);
+  try {
+    const sig = mdImpCheckSig();
+    if (!mdDlUi.impCheck || mdDlUi.impCheckedSig !== sig || mdDlUi.impCheckErr) {
+      const again = await mdRunCheck();
+      if (!again) return;
+    }
+    const chk = mdDlUi.impCheck;
+    if (!chk) return;
+    const key = (chk.key && chk.key !== 'auto') ? String(chk.key) : (mdDlUi.impKey || 'auto');
+    if (chk.ok) {
+      await mdStartImport(path, key, false);
+      return;
+    }
+    if (chk.code === 'ALREADY_INSTALLED' || chk.installed) {
+      const cKey = String(chk.key || key || '');
+      if (!mdDlUi.impTarget) mdDlUi.impTarget = mdZipTargetPath(cKey, chk.dirname);
+      mdDlUi.impBusy = false;
+      if (state.page === 'settings') paintMdDlUi(true);
+      const yes = await mdConfirmForceImport(path, cKey, String(chk.label || ''), mdDlUi.impTarget);
+      if (!yes) {
+        mdDlUi.impMsg = '已取消覆盖';
+        mdDlUi.impMsgClass = 'muted';
+        toast('已取消导入', 'warn');
+        if (state.page === 'settings') paintMdDlUi(true);
+        return;
+      }
+      await mdStartImport(path, cKey || 'auto', true);
+      return;
+    }
+    const probs = Array.isArray(chk.problems) ? chk.problems : [];
+    toast('模型压缩包校验未通过：' + (probs[0] || '请查看校验信息'), 'error');
+  } finally {
+    mdDlUi.impBusy = false;
+    if (state.page === 'settings') paintMdDlUi(true);
+  }
+}
+
+/* 启动后台导入（force=true 仅在覆盖确认窗确认后传入）；成功返回 true */
+async function mdStartImport(path, key, force) {
+  try {
+    const out = await api('/admin/api/models/import', {
+      method: 'POST', timeoutMs: 600000,
+      body: { path, key: key || 'auto', force: !!force }
+    });
+    mdDlUi.impLast = out;
+    mdDlUi.impTarget = out.target || mdDlUi.impTarget;
+    mdDlUi.impMsg = '';
+    mdDlUi.impMsgClass = 'err-text';
+    mdDlUi.impPath = '';
+    mdDlUi.impKey = '';
+    mdDlUi.impCheck = null;
+    mdDlUi.impCheckedSig = '';
+    mdDlUi.impCheckErr = '';
+    toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
+    if (state.page === 'settings') paintMdDlUi(true);
+    startMdImpPoll();
+    return true;
+  } catch (err) {
+    mdDlUi.impMsg = '导入失败：' + (err.message || err);
+    mdDlUi.impMsgClass = 'err-text';
+    toast(mdDlUi.impMsg, 'error');
+    if (state.page === 'settings') paintMdDlUi(true);
+    return false;
+  }
 }
 
 async function onRootClick(e) {
@@ -957,104 +1112,9 @@ async function onRootClick(e) {
   const impBtn = e.target.closest('[data-md-imp]');
   if (impBtn) {
     if (impBtn.disabled) return;
-    const key = impBtn.getAttribute('data-md-imp');
-    mdDlUi.open = true;
-    mdDlUi.impKey = key || '';
-    mdDlUi.impHint = '';
-    mdDlUi.impHintClass = 'muted';
-    mdDlUi.impCheck = null;
-    mdDlUi.impCheckedSig = '';
-    paintMdDlUi(true);
-    const el = $('#mdZipPath');
-    if (el) el.focus();
+    await mdPickZipFor(impBtn.getAttribute('data-md-imp'));
     return;
   }
-  if (e.target.closest('#mdZipPick')) {
-    const btn = e.target.closest('#mdZipPick');
-    if (btn.disabled) return;
-    if (!window.RS_WINDOWS) { toast('当前系统不支持原生文件选择，请直接输入压缩包路径', 'warn'); return; }
-    const input = $('#mdZipPath');
-    mdDlUi.impPath = (input ? input.value : (mdDlUi.impPath || '')).trim();
-    btn.disabled = true;
-    try {
-      const out = await api('/admin/api/pick-file', {
-        method: 'POST', timeoutMs: 240000,
-        body: { initial: mdDlUi.impPath, title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
-      });
-      if (out && out.path) {
-        mdDlUi.impPath = out.path;
-        mdDlUi.impKey = '';
-        mdDlUi.impForce = false;
-        mdDlUi.impCheck = null;
-        mdDlUi.impCheckedSig = '';
-        mdDlUi.impHint = '已选择：' + out.path + '，正在校验…';
-        mdDlUi.impHintClass = 'mono';
-        toast('已选择：' + out.path, 'ok');
-        paintMdDlUi(true);
-        await checkMdZipImport();
-      } else if (out && out.ok === false && !out.cancelled) {
-        mdDlUi.impHint = '原生文件选择不可用：' + (out.reason || '未知错误') + '，请直接输入路径';
-        mdDlUi.impHintClass = 'err-text';
-      }
-    } catch (err) {
-      mdDlUi.impHint = '文件选择失败：' + err.message;
-      mdDlUi.impHintClass = 'err-text';
-      toast(err.message, 'error');
-    } finally {
-      btn.disabled = false;
-      paintMdDlUi(true);
-    }
-    return;
-  }
-  if (e.target.closest('#mdZipGo')) {
-    const go = e.target.closest('#mdZipGo');
-    if (go.disabled) return;
-    const input = $('#mdZipPath');
-    const keyEl = $('#mdZipKey');
-    const forceEl = $('#mdZipForce');
-    const strictEl = $('#mdZipStrict');
-    mdDlUi.impPath = (input ? input.value : (mdDlUi.impPath || '')).trim();
-    mdDlUi.impKey = keyEl ? keyEl.value : (mdDlUi.impKey || '');
-    mdDlUi.impForce = !!(forceEl && forceEl.checked);
-    mdDlUi.impStrict = !!(strictEl && strictEl.checked);
-    if (!mdDlUi.impPath) { toast('请先选择或填写模型压缩包（.zip）路径', 'error'); return; }
-    // 提交前先做只读预检：不通过时明示原因并阻止（避免解压到一半才失败）
-    const sig = mdImpCheckSig();
-    if (!mdDlUi.impCheck || mdDlUi.impCheckedSig !== sig) {
-      const chk = await checkMdZipImport();
-      if (!chk || !chk.ok) {
-        const first = (chk && chk.problems && chk.problems[0]) || '校验未通过';
-        toast('模型压缩包校验未通过：' + first, 'error');
-        return;
-      }
-    }
-    if (!mdDlUi.impCheck.ok) {
-      const first = (mdDlUi.impCheck.problems && mdDlUi.impCheck.problems[0]) || '校验未通过';
-      toast('模型压缩包校验未通过：' + first, 'error');
-      return;
-    }
-    go.disabled = true;
-    try {
-      const out = await api('/admin/api/models/import', {
-        method: 'POST', timeoutMs: 60000,
-        body: { path: mdDlUi.impPath, key: mdDlUi.impKey || 'auto', force: mdDlUi.impForce, strict_md5: mdDlUi.impStrict }
-      });
-      mdDlUi.impLast = out;
-      mdDlUi.impHint = '已开始导入，进度会实时显示在下方…';
-      mdDlUi.impHintClass = 'muted';
-      toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
-      paintMdDlUi(true);
-      startMdImpPoll();
-    } catch (err) {
-      mdDlUi.impHint = err.message;
-      mdDlUi.impHintClass = 'err-text';
-      toast(err.message, 'error');
-      go.disabled = false;
-      paintMdDlUi(true);
-    }
-    return;
-  }
-  if (e.target.closest('#mdZipClose')) { mdZipClose(); return; }
   if (e.target.closest('#mdImpCancel')) {
     const btn = e.target.closest('#mdImpCancel');
     if (btn.disabled) return;
@@ -1063,6 +1123,13 @@ async function onRootClick(e) {
       await api('/admin/api/models/import/cancel', { method: 'POST', body: {} });
       toast('正在取消导入并清理临时文件…', 'warn');
     } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+    return;
+  }
+  /* ---- 模型权重：点「上传」才开始导入 ---- */
+  const zipGo = e.target.closest('#mdZipGo');
+  if (zipGo) {
+    if (zipGo.disabled) return;
+    await mdUploadZip();
     return;
   }
   /* ---- GPU 安装包（离线） ---- */
@@ -1074,7 +1141,7 @@ async function onRootClick(e) {
   const gpuPick = e.target.closest('#gpuPkgPick');
   if (gpuPick) {
     if (gpuPick.disabled) return;
-    if (!window.RS_WINDOWS) { toast('当前系统不支持原生选择，请直接输入路径', 'warn'); return; }
+    if (!isWindowsClient()) { toast('当前系统不支持原生选择，请直接输入路径', 'warn'); return; }
     const input = $('#gpuPkgPath');
     gpuPkgUi.path = (input ? input.value : (gpuPkgUi.path || '')).trim();
     gpuPick.disabled = true;
@@ -1191,7 +1258,7 @@ async function onRootClick(e) {
   if (pickDir) {
     const name = pickDir.getAttribute('data-pick-dir');
     const el = $('#boot_' + name);
-    if (!el || !window.RS_WINDOWS) { toast('当前系统不支持原生目录选择，请直接输入路径', 'warn'); return; }
+    if (!el || !isWindowsClient()) { toast('当前系统不支持原生目录选择，请直接输入路径', 'warn'); return; }
     pickDir.disabled = true;
     try {
       const out = await api('/admin/api/pick-folder', { method: 'POST', timeoutMs: 240000, body: { initial: el.value.trim(), title: '选择' + ((state.data.settings?.values?.[name] || {}).label || '目录') } });
