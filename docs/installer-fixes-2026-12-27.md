@@ -1195,11 +1195,12 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 | 单线程整包下载 | 284,852,815 B / 24.7 s ≈ **11.0 MB/s**；`MD5 = f85766b7b2b8693213b429bfb7b20dd6`（与官方一致）；zip 完整（`testzip()` 无坏块，7 个条目：models.json + 两个子模型 combined.ckpt/vocab.txt/template_lib.json） |
 | 现有脚本 `--url` 多线程（6 线程） | 271.7 MB / 约 25 s（约 10.6 MB/s），MD5 通过，解压安装成功 |
 | 后台 TestClient（直连 403，无代理） | 3 个 figshare 源全 403 → 自动 `[下载源] 官方源均不可用，改用国内备选（ModelScope）` → 45 s 完成（含探测 4s、下载 34s、校验解压 5s），`result=ok`；进度 detail 显示 `[来源]` 为 ModelScope URL |
-| ModelScope 其他模型 | 该账号仅此 1 个仓库；搜索 `pistachio / uspto_full / forwardchimera` 未找到对应复本（搜模型需登录，数据集搜索无命中） |
+| ModelScope 其他模型 | 该账号仅此 1 个仓库；搜索 `pistachio / uspto_full / forwardchimera` 未找到对应复本（搜模型需登录，数据集搜索无命中）；后经用户提供，`qirly2025/pistachio` 仓库已于 §17.6 补充配置 |
 
 ### 17.3 实现（`scripts/download_model.py`）
 
-- `MODELS["uspto50k"]` 新增 `"modelscope": "https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip"`（其它模型留空即无备选，上传后填同一字段即可启用）。
+- `MODELS["uspto50k"]` 新增 `"modelscope": "https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip"`
+  （`pistachio` 同字段见 §17.6；其它模型留空即无备选，上传后填同一字段即可启用）。
 - 新增 `fallback_urls(meta, override)`：返回 `meta["modelscope"]`（`;` 分隔可多个）；`--url` 显式指定源时不加备选。
 - `candidate_urls()` 保持只返回官方 3 源 + 自建镜像（`RETROSIN_MODEL_MIRROR`），**探测顺序仍以官方为主**。
 - `_pick_source(urls, fallback=...)`：先按序探测官方源；全部失败后才探测 `fallback`。命中备选时打印
@@ -1210,7 +1211,7 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 - 双失败报错保留官方 403 的可操作建议（`--proxy` / `--from-zip` / `RETROSIN_MODEL_MIRROR`），再追加 `国内备选（ModelScope）同样不可用：<原因>`。
 - `--urls` 在每个模型下额外打印 `  <model url>  （国内备选，仅在官方源全部不可用时使用）`。
 - 文档/文案：`README.md` 5.2（备注 + 表后说明）、5.3（自动选源条目）、英文版 mirror 段后；`scripts/build-portable.py` 打包说明；
-  `app/admin_ui/pages/models.js` 下载面板说明改为「优先 figshare 官方源…不可用时自动改走国内备选（ModelScope，已为 uspto50k 配置）」。
+  `app/admin_ui/pages/models.js` 下载面板说明改为「优先 figshare 官方源…不可用时自动改走国内备选（ModelScope，已为 uspto50k、pistachio 配置）」。
 
 ### 17.4 验证记录
 
@@ -1227,5 +1228,31 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 1. `git pull` 后重启网关/托盘进程（后台使用 `scripts/download_model.py` 的 `install_model`）；
 2. 关掉梯子、直连也可点「在线下载」：`uspto50k` 3 个 figshare 源 403 后自动改走 ModelScope（约 10 MB/s，30~50 秒完成），下载日志会看到
    `[下载源] 官方源均不可用，改用国内备选（ModelScope）：...`；
-3. 其余三个模型（pistachio / uspto_full / forward_pistachio）上传到 ModelScope 后，在 `scripts/download_model.py` 对应 `MODELS[key]` 增加
+3. 其余模型（uspto_full / forward_pistachio）上传到 ModelScope 后，在 `scripts/download_model.py` 对应 `MODELS[key]` 增加
    `"modelscope": "https://www.modelscope.cn/models/<你的用户名>/<仓库>/resolve/master/<文件名>.zip"` 即可同样生效（MD5 保持不变）。
+
+### 17.6 追加：pistachio 也接入 ModelScope 国内备选（2026-12-29）
+
+用户上传并提供了 `https://modelscope.cn/models/qirly2025/pistachio/files`，按同一套逻辑接入：
+
+- `scripts/download_model.py` 的 `MODELS["pistachio"]` 新增
+  `"modelscope": "https://www.modelscope.cn/models/qirly2025/pistachio/resolve/master/retrochimera_pistachio.zip"`。
+- 实测（清空代理环境变量直连）：
+  - `GET /api/v1/models/qirly2025/pistachio/repo/files?Revision=master` → 200，列出 `retrochimera_pistachio.zip`
+    （LFS，`Size = 4,213,968,927`，与 `MODELS["pistachio"]["zip_bytes"]` 一致，`Sha256 = b0d30506d780693b293991cf2e5c5ac0be773748ccddbcd46684de5696d8a60f`）；
+  - `GET /models/qirly2025/pistachio/resolve/master/retrochimera_pistachio.zip`（`Range: bytes=0-1023`）→ 302 到 `cdn-lfs-cn-1.modelscope.cn`，
+    返回 **206**、`Content-Range: bytes 0-1023/4213968927`、`Content-Type: application/zip`、头 `PK\x03\x04`（0.3~0.7 s），支持分片续传；
+  - 仓库 metadata 的 `License` 字段显示 `"Apache License 2.0"`（模型卡自带标注，与源码 MIT 表述不一致，仅记录不据此改动）。
+- 因文件 4.21 GB，本次未做整包 MD5 实测（按 `zip_bytes` 与官方一致、由同一官方 zip 上传推断 MD5 仍为 `50406d29b96b165a68fef73fa31448e3`，安装时仍会强制校验）；
+  直连速度实测：清空代理后单线程拉前 64 MB（`Range: bytes=0-67108863`）7.3 s ≈ **8.8 MB/s**，6 线程分片约 1~2 分钟量级（整包约 6~7 分钟 @ 10 MB/s 保守估算）。
+- 自动选源逻辑不变：官方 figshare 优先；三个官方源全失败才改走 ModelScope，MD5 仍校验；`--url` 覆盖时不加备选。
+- 文案同步：`README.md`（中文 5.2 备注、5.3 条目、英文段）、`scripts/build-portable.py` 打包说明、
+  `app/admin_ui/pages/models.js` 下载面板说明，`MODELS` 表内 pistachio 的备选 URL 注释。
+
+### 17.7 现场更新提示（pistachio）
+
+1. `git pull` 后重启网关/托盘进程；
+2. 直连无代理点 pistachio 的「在线下载安装」：3 个 figshare 源 403 后自动切 ModelScope
+   （`[下载源] 官方源均不可用，改用国内备选（ModelScope）：https://www.modelscope.cn/models/qirly2025/pistachio/...`），
+   6 线程分片下载 + MD5 校验 + 解压约 4.4 GB；
+3. 中途取消不会丢进度：分片保留在 `data/bootstrap/models_dl/retrochimera_pistachio.zip.parts/`，再次点击自动续传。

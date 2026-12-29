@@ -77,6 +77,8 @@ MODELS: Dict[str, Dict[str, object]] = {
         "figshare_file": 59468882,
         "zip_bytes": 4213968927,
         "md5": "50406d29b96b165a68fef73fa31448e3",
+        # 国内备选（ModelScope，作者 qirly2025）：仅在官方 figshare 源全部不可用时才用。
+        "modelscope": "https://www.modelscope.cn/models/qirly2025/pistachio/resolve/master/retrochimera_pistachio.zip",
     },
     "uspto_full": {
         "dirname": "retrochimera_uspto_full",
