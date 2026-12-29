@@ -7,7 +7,8 @@
 
   1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（自动在可用源与网络出口间切换，
      优先 ndownloader.figshare.com；figshare 会按来源 IP 直接拒绝（HTTP 403），
-     脚本会自动尝试环境变量代理、Windows 系统代理设置、本机常见代理端口与直连）；
+     脚本会自动尝试环境变量代理、Windows 系统代理设置、本机常见代理端口与直连；
+     若官方源全部不可用且该模型配置了国内备选（ModelScope），会自动改用 ModelScope 直连下载）；
   2) 已有压缩包时直接从本地 zip 导入（--from-zip），适合用浏览器/网盘下好的情况。
 
 自建镜像/分发给其他用户：设环境变量 RETROSIN_MODEL_MIRROR="https://your-host/{name}"
@@ -65,6 +66,9 @@ MODELS: Dict[str, Dict[str, object]] = {
         "figshare_file": 59511926,
         "zip_bytes": 284852815,
         "md5": "f85766b7b2b8693213b429bfb7b20dd6",
+        # 国内备选（ModelScope 仓库文件直链，实测直连约 11 MB/s）：仅在官方 figshare 源全部不可用时才用。
+        # 其它模型上传到 ModelScope 后按同样格式填 URL 即可（留空/省略表示没有备选）。
+        "modelscope": "https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip",
     },
     "pistachio": {
         "dirname": "retrochimera_pistachio",
@@ -455,6 +459,7 @@ def candidate_urls(meta: Dict[str, object], override: str = "") -> List[str]:
 
     优先级：显式 --url > 环境变量 RETROSIN_MODEL_MIRROR > 官方 FIGSHARE_HOSTS。
     镜像模板可用 {key} / {fid} / {name} 占位符。
+    国内备选（ModelScope）由 fallback_urls() 单独返回，只在上面这些源全部不可用时才用。
     """
     urls: List[str] = []
     if override:
@@ -482,12 +487,28 @@ def candidate_urls(meta: Dict[str, object], override: str = "") -> List[str]:
     return out
 
 
-def _pick_source(urls: List[str], expected_mb: float = 0.0,
-                 proxy: Optional[str] = None) -> Tuple[str, int, bool]:
-    """依次探测候选地址：返回第一个可下载（Range 206/200，且不是区域/风控拦截页）的源。
+def fallback_urls(meta: Dict[str, object], override: str = "") -> List[str]:
+    """国内备选下载地址：ModelScope 仓库文件直链（meta["modelscope"]，可放多个，用 ; 分隔）。
 
-    全部失败时抛出最后一个可读错误。
+    优先级最低：只有 candidate_urls() 返回的官方源 / 镜像全部不可用时才会用到
+    （例如 figshare 直连被 HTTP 403 且本机没有可用代理，或国际访问不可达）。
     """
+    if override:
+        return []
+    raw = str(meta.get("modelscope") or "").strip()
+    return [u.strip() for u in raw.split(";") if u.strip()] if raw else []
+
+
+def _pick_source(urls: List[str], expected_mb: float = 0.0,
+                 proxy: Optional[str] = None,
+                 fallback: Optional[List[str]] = None) -> Tuple[str, int, bool]:
+    """依次探测候选地址：先官方源，全部不可用时才试国内备选（ModelScope）。
+
+    返回第一个可下载（Range 206/200，且不是区域/风控拦截页）的源的 (url, total, range_ok)。
+    fallback 里的地址只在 urls 全部失败后才探测，并在日志 / 返回里保持真实 URL（无额外标记）。
+    全部失败时抛错：若官方源失败过，错误消息保留官方源的说明（403 / 代理建议等），再附上备选失败原因。
+    """
+    last_main_err: Optional[Exception] = None
     last_err: Optional[Exception] = None
     for i, url in enumerate(urls):
         try:
@@ -499,9 +520,44 @@ def _pick_source(urls: List[str], expected_mb: float = 0.0,
             return url, total, range_ok
         except Exception as exc:  # noqa: BLE001
             last_err = exc
+            if last_main_err is None:
+                last_main_err = exc
             first = str(exc).splitlines()[0].strip() if str(exc).strip() else type(exc).__name__
             print(f"[下载源] 探测失败：{url} → {first}")
-    assert last_err is not None
+    fallback = fallback or []
+    last_fb_err: Optional[Exception] = None
+    # 显式指定了代理（proxy 非空）时按该出口试备选，不再擅自改直连；
+    # 自动探测出来的出口则允许在备选失败时改直连（ModelScope 国内直连可达）。
+    allow_direct = proxy is None or proxy == ""
+    cur_outlet = current_proxy() if proxy is None else str(proxy or "")
+    for i, url in enumerate(fallback):
+        outlets = [cur_outlet]
+        if allow_direct and cur_outlet not in ("", _DIRECT):
+            outlets.append(_DIRECT)
+        for outlet in outlets:
+            try:
+                total, range_ok = probe_total(url, proxy=outlet)
+                if total <= 0 and not range_ok:
+                    raise RuntimeError("返回空响应（可能被下载站风控拦截）")
+                if i == 0 and outlet == outlets[0]:
+                    print(f"[下载源] 官方源均不可用，改用国内备选（ModelScope）：{url}")
+                elif outlet == _DIRECT and outlets[0] != _DIRECT:
+                    print(f"[下载源] 国内备选改为直连（{url}）")
+                if outlet != cur_outlet:
+                    _use_proxy(outlet)
+                return url, total, range_ok
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                last_fb_err = exc
+                first = str(exc).splitlines()[0].strip() if str(exc).strip() else type(exc).__name__
+                print(f"[下载源] 探测失败：{url} → {first}")
+    if last_err is None:
+        raise RuntimeError("没有可用的下载地址")
+    if last_main_err is not None and last_fb_err is not None:
+        # 官方源 + 国内备选都失败：保留官方源的完整说明，再补一句备选也失败
+        msg = str(last_main_err)
+        fb_first = str(last_fb_err).splitlines()[0].strip() if str(last_fb_err).strip() else type(last_fb_err).__name__
+        raise RuntimeError(msg + f"\n  国内备选（ModelScope）同样不可用：{fb_first}") from last_err
     raise last_err
 
 
@@ -886,6 +942,7 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
         emit(f"[导入] {key} ← {zip_path}")
     else:
         urls = candidate_urls({**meta, "key": key}, url or "")
+        fb_urls = fallback_urls({**meta, "key": key}, url or "")
         zip_path = DL_DIR / f"{dirname}.zip"
         if force and zip_path.exists():
             zip_path.unlink()
@@ -898,10 +955,10 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
         chosen = usable[0] if usable else _DIRECT
         _use_proxy(chosen)
         emit(f"[代理] 使用出口：{_proxy_label(chosen)}")
-        emit(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{threads} 线程，共 {len(urls)} 个候选源）")
+        emit(f"[下载] {key}（{int(meta['zip_bytes']) / 1048576:.0f} MB，{threads} 线程，共 {len(urls) + len(fb_urls)} 个候选源）")
         prog("probing", 0, int(meta.get("zip_bytes") or 0), "正在探测可用下载源…")
         try:
-            url_sel, total, _range_ok = _pick_source(urls)
+            url_sel, total, _range_ok = _pick_source(urls, fallback=fb_urls)
         except Exception as first_exc:  # noqa: BLE001
             # 当前出口失败（例如直连被 figshare 403）时，再探测本机是否有可用代理，有就换过去重试一次
             alt = ""
@@ -920,11 +977,13 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
                 emit(f"[代理] 当前出口（{_proxy_label(chosen)}）不可用，改用：{_proxy_label(alt)}")
                 _use_proxy(alt)
                 chosen = alt
-                url_sel, total, _range_ok = _pick_source(urls)
+                url_sel, total, _range_ok = _pick_source(urls, fallback=fb_urls)
             else:
                 raise first_exc
         if total and int(meta["zip_bytes"]) and total != int(meta["zip_bytes"]):
             emit(f"[提示] 源报告大小 {total} 与官方 {meta['zip_bytes']} 不一致，仍继续下载并做 MD5 校验")
+        # 出口可能在探测备选源时被改成直连（国内备选直连可达），这里以当前实际出口为准
+        chosen = current_proxy() or _DIRECT
         emit(f"[来源] {url_sel}")
         prog("downloading", 0, total or int(meta.get("zip_bytes") or 0),
              f"正在下载（{threads} 线程，{_proxy_label(chosen)}）：{url_sel}")
@@ -1012,11 +1071,13 @@ def main() -> int:
         return cmd_list(models_dir)
 
     if args.urls:
-        print(f"候选下载地址（按探测顺序；可设 {MIRROR_ENV} 或 --url 覆盖）：\n")
+        print(f"候选下载地址（按探测顺序；官方源全部不可用时才用国内备选；可设 {MIRROR_ENV} 或 --url 覆盖）：\n")
         for key, meta in MODELS.items():
             print(f"{key}:")
             for u in candidate_urls({**meta, "key": key}, args.url):
                 print(f"  {u}")
+            for u in fallback_urls({**meta, "key": key}, args.url):
+                print(f"  {u}  （国内备选，仅在官方源全部不可用时使用）")
             print()
         print("网络出口（探测可用后按优先顺序使用；--proxy / --no-proxy 可强制指定）：")
         try:

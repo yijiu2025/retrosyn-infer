@@ -132,7 +132,8 @@ function dlPanelHtml() {
       '<div class="btn-row" style="margin:0"><button class="btn sm' + (m.installed ? '' : ' primary') + '" data-dl-key="' + esc(m.key) + '"' +
       (busy ? ' disabled' : '') + '>' + (installing ? '下载中…' : (m.installed ? '重新下载' : '在线下载安装')) + '</button></div></div>';
   }).join('') || '<div class="small muted">正在读取模型清单…</div>';
-  return '<div class="small muted" style="margin-bottom:6px">从 figshare 官方源（或环境变量 <span class="mono">RETROSIN_MODEL_MIRROR</span> 指定镜像）多线程下载，' +
+  return '<div class="small muted" style="margin-bottom:6px">优先从 figshare 官方源（或环境变量 <span class="mono">RETROSIN_MODEL_MIRROR</span> 指定镜像）多线程下载，' +
+    '官方源不可用时自动改走国内备选（ModelScope，已为 uspto50k 配置）；' +
     '校验 MD5 后解压到模型权重目录；取消后分片保留，下次自动续传。</div><div>' + rows + '</div>';
 }
 

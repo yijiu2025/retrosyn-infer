@@ -1176,3 +1176,56 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 3. 关掉 Windows 系统代理（梯子）但 mihomo / Clash 仍在运行时，直接点「在线下载」即可：会打印 `[代理] 使用出口：http://127.0.0.1:7897`，进度里显示 `经 http://127.0.0.1:7897`；已下载分片 `data/bootstrap/models_dl/retrochimera_uspto50k.zip.parts/` 自动续传；
 4. 如需指定其它代理：命令行 `--proxy http://127.0.0.1:7890` 或环境变量 `RETROSIN_MODEL_PROXY`（对网关进程设置后重启）；彻底不用代理：`--no-proxy`；
 5. 如果完全退出代理软件，只能：浏览器打开 `https://ndownloader.figshare.com/files/59511926` 下 zip 后「选择 zip 安装」/ `--from-zip`，或自建镜像 `RETROSIN_MODEL_MIRROR`。
+
+---
+
+## 17. ModelScope 国内备选源：官方 figshare 不可用时自动切换（2026-12-29）
+
+### 17.1 背景
+
+上一节已把 figshare 403 改成「自动探测本机代理」。但用户机器直连 figshare 一律 403（按 IP 地区限制），没有代理就完全下不了。
+调研后确认：官方渠道没有免代理直连的下载方式；作者 qirly2025 在 ModelScope 上传了 `uspto50k` 的官方 zip 复本（MIT，与官方 MD5 一致）。
+
+### 17.2 实测（ModelScope 文件直链，清空全部代理环境变量后直连）
+
+| 项 | 结果 |
+| --- | --- |
+| 模型页 / 文件列表 | `GET /api/v1/models/qirly2025/uspto50k` 200；`repo/files?Revision=master` 列出 `retrochimera_uspto50k.zip`（284,852,815 B, LFS） |
+| 文件直链 | `https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip` → 302 到 `cdn-lfs-cn-1.modelscope.cn`，`Range: bytes=0-1023` 返回 **206**（支持分片续传） |
+| 单线程整包下载 | 284,852,815 B / 24.7 s ≈ **11.0 MB/s**；`MD5 = f85766b7b2b8693213b429bfb7b20dd6`（与官方一致）；zip 完整（`testzip()` 无坏块，7 个条目：models.json + 两个子模型 combined.ckpt/vocab.txt/template_lib.json） |
+| 现有脚本 `--url` 多线程（6 线程） | 271.7 MB / 约 25 s（约 10.6 MB/s），MD5 通过，解压安装成功 |
+| 后台 TestClient（直连 403，无代理） | 3 个 figshare 源全 403 → 自动 `[下载源] 官方源均不可用，改用国内备选（ModelScope）` → 45 s 完成（含探测 4s、下载 34s、校验解压 5s），`result=ok`；进度 detail 显示 `[来源]` 为 ModelScope URL |
+| ModelScope 其他模型 | 该账号仅此 1 个仓库；搜索 `pistachio / uspto_full / forwardchimera` 未找到对应复本（搜模型需登录，数据集搜索无命中） |
+
+### 17.3 实现（`scripts/download_model.py`）
+
+- `MODELS["uspto50k"]` 新增 `"modelscope": "https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip"`（其它模型留空即无备选，上传后填同一字段即可启用）。
+- 新增 `fallback_urls(meta, override)`：返回 `meta["modelscope"]`（`;` 分隔可多个）；`--url` 显式指定源时不加备选。
+- `candidate_urls()` 保持只返回官方 3 源 + 自建镜像（`RETROSIN_MODEL_MIRROR`），**探测顺序仍以官方为主**。
+- `_pick_source(urls, fallback=...)`：先按序探测官方源；全部失败后才探测 `fallback`。命中备选时打印
+  `[下载源] 官方源均不可用，改用国内备选（ModelScope）：<url>`，返回真实 URL（无任何标记）。
+- 出口处理：官方源失败后 `install_model` 原逻辑会尝试换代理重试（此时 `_pick_source` 已包含备选，换出口重试仍官方优先）；
+  走到备选时若当前是自动探测的代理且走代理不通，会自动改直连（`[下载源] 国内备选改为直连`）并把线程出口切到 `direct`，
+  下载前 `chosen = current_proxy()` 同步日志与进度里的出口；显式 `--proxy` 时不自作主张改直连。`--no-proxy` 直接直连。
+- 双失败报错保留官方 403 的可操作建议（`--proxy` / `--from-zip` / `RETROSIN_MODEL_MIRROR`），再追加 `国内备选（ModelScope）同样不可用：<原因>`。
+- `--urls` 在每个模型下额外打印 `  <model url>  （国内备选，仅在官方源全部不可用时使用）`。
+- 文档/文案：`README.md` 5.2（备注 + 表后说明）、5.3（自动选源条目）、英文版 mirror 段后；`scripts/build-portable.py` 打包说明；
+  `app/admin_ui/pages/models.js` 下载面板说明改为「优先 figshare 官方源…不可用时自动改走国内备选（ModelScope，已为 uspto50k 配置）」。
+
+### 17.4 验证记录
+
+| 场景 | 结果 |
+| --- | --- |
+| 离线单测（打桩 `probe_total`，6 项） | ① 官方可用→只用官方、不碰备选；② 官方全失败→选备选且 URL 无标记；③ 官方+备选均失败→保留 403 说明 + 备选原因；④ 无备选模型行为不变；⑤ `--url` 覆盖时不加备选；⑥ 自动出口为代理时备选可改直连并切换出口 —— ALL PASS |
+| CLI `--model uspto50k --no-proxy`（清空代理，独立 `--models-dir`，删掉旧 zip 与 parts） | 3 条 figshare 403 → 自动切 ModelScope → MD5 通过 → 解压安装 rc=0 |
+| 有环境代理（`RETROSIN_MODEL_PROXY` 未设，自动探测到 `http://127.0.0.1:7897`） | `resolve_proxies` → 7897；`_pick_source` 选 `ndownloader.figshare.com`（**官方优先未被备选抢走**） |
+| 后台 `POST /admin/api/models/download`（TestClient，直连、隔离模型目录） | `result=ok`，日志含 `[来源] https://www.modelscope.cn/...`，解压后 `models.json + smiles_transformer + template_localization` 齐全 |
+| `py_compile` / `node --input-type=module --check` | 通过 |
+
+### 17.5 现场更新提示
+
+1. `git pull` 后重启网关/托盘进程（后台使用 `scripts/download_model.py` 的 `install_model`）；
+2. 关掉梯子、直连也可点「在线下载」：`uspto50k` 3 个 figshare 源 403 后自动改走 ModelScope（约 10 MB/s，30~50 秒完成），下载日志会看到
+   `[下载源] 官方源均不可用，改用国内备选（ModelScope）：...`；
+3. 其余三个模型（pistachio / uspto_full / forward_pistachio）上传到 ModelScope 后，在 `scripts/download_model.py` 对应 `MODELS[key]` 增加
+   `"modelscope": "https://www.modelscope.cn/models/<你的用户名>/<仓库>/resolve/master/<文件名>.zip"` 即可同样生效（MD5 保持不变）。

@@ -185,6 +185,12 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 > [USPTO-50K](https://figshare.com/articles/software/RetroChimera_USPTO-50K_/30601718)、
 > [USPTO-FULL](https://figshare.com/articles/software/RetroChimera_USPTO-FULL_/30597563)。
 
+> **国内直连备选（ModelScope）**：官方 figshare 全部被 `HTTP 403` 拒绝且本机没有可用代理时，`uspto50k` 会自动改走
+> ModelScope 上的镜像（作者 qirly2025，与官方 zip 同 MD5）：`https://www.modelscope.cn/models/qirly2025/uspto50k`
+> （文件直链 `https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip`，直连实测约 10~11 MB/s，约 25 秒下完）。
+> 其余模型（pistachio / uspto_full / forward_pistachio）上传到 ModelScope 后，在 `scripts/download_model.py` 的
+> `MODELS[key]["modelscope"]` 填文件直链即可自动启用同样的「官方优先、不可用再用国内备选」逻辑。
+
 **方式一（推荐，不熟命令行）：管理后台一键安装——在线下载 或 选择 zip 安装包**
 
 打开管理后台 → 左侧 **系统设置** → 顶部标签 **「模型权重」** → **「模型权重（在线下载 / 选择 zip 安装）」**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
@@ -224,7 +230,12 @@ python scripts/download_model.py --model uspto50k --no-proxy                    
 常用参数：`--threads 6` 线程数、`--models-dir D:/models` 指定目录、`--keep-zip` 保留压缩包、`--force` 重新下载、`--no-checksum` 跳过 MD5、`--url <地址>` 指定源、`--proxy <代理>` / `--no-proxy` 指定网络出口。
 
 - **自动选源**：脚本按 `ndownloader.figshare.com` → `api.figshare.com/v2/file/download` → `figshare.com/ndownloader` 依次探测；
-  第一个能用的就用。下载前会打印实际使用的 `[代理]` 出口与 `[来源]`。
+  第一个能用的就用。官方源全部不可用时，如该模型配置了国内备选（`uspto50k` 已内置 ModelScope 地址，见下表），
+  会自动改用 ModelScope 直连下载（并同样做 MD5 校验）。下载前会打印实际使用的 `[代理]` 出口与 `[来源]`。
+- **国内备选（ModelScope，可选）**：`uspto50k` 的国内镜像（作者 qirly2025，MIT）直连实测约 10~11 MB/s：
+  `https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip`（MD5 与官方一致）。
+  其它模型上传到 ModelScope 后，在 `scripts/download_model.py` 的 `MODELS[key]["modelscope"]` 填入
+  `https://www.modelscope.cn/models/<用户>/<仓库>/resolve/master/<文件名>.zip` 即可（多个用 `;` 分隔）。
 - **自动选出口**：`--proxy` / `RETROSIN_MODEL_PROXY` → `HTTP(S)_PROXY` 环境变量 → Windows 系统代理设置（即使系统代理开关是关的也作为候选）→ 本机常见代理端口（7897 / 7890 / 7891 / 10809 / 1080 / 2080 / 8118）→ 直连。
   每个候选都用一次 `Range: bytes=0-0` 探测 figshare，能拿到 `206/200` 才采用；直连被 `403` 时若本机有代理会自动改走代理。
 - 分片保留在 `data/bootstrap/models_dl/*.parts`，中断后重新执行同一命令自动续传。
@@ -649,6 +660,12 @@ The RetroChimera weights are MIT-licensed, so redistribution is allowed (keep at
 If figshare returns HTTP 403 from your region (IP-based restriction), the script automatically tries environment proxies,
 the Windows system-proxy setting, common local proxy ports and direct; or force one with `--proxy http://127.0.0.1:7897`
 (or `RETROSIN_MODEL_PROXY`). `--no-proxy` forces a direct connection.
+
+**China direct-download fallback (ModelScope)**: if every figshare URL is rejected (`HTTP 403`) and no proxy is available,
+`uspto50k` falls back automatically to the ModelScope mirror (author qirly2025, same MD5 as the official zip):
+`https://www.modelscope.cn/models/qirly2025/uspto50k/resolve/master/retrochimera_uspto50k.zip`
+(verified direct from China, ~10–11 MB/s). After uploading the other models to ModelScope, put the file URL in
+`MODELS[key]["modelscope"]` in `scripts/download_model.py` to enable the same official-first / China-fallback order.
 
 Then refresh the admin **Models** page (status auto-refreshes every 30 s) and click **Load** on the model card.
 
