@@ -165,9 +165,10 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 模型权重托管在 Microsoft 的 figshare 上（MIT 许可，作者 Krzysztof Maziarz / Microsoft Research）。
 **下载域名**：`ndownloader.figshare.com`（官方 CDN，支持断点续传）；
 `figshare.com/ndownloader/files/<id>` 网页入口偶尔返回 `HTTP 202` 空响应，脚本会自动绕开它。
-**地区网络限制**：figshare 会按来源 IP 直接返回 `HTTP 403`（直连被拒、走代理通常可下）。脚本会自动尝试
-环境变量代理、Windows 系统代理设置、本机常见代理端口（7897 / 7890 / 7891 / 10809 / 1080 / 2080 / 8118），
-全部不可用时回退直连；也可手动指定：`--proxy http://127.0.0.1:7897` 或环境变量 `RETROSIN_MODEL_PROXY`。
+**地区网络限制**：figshare 会按来源 IP 直接返回 `HTTP 403`（直连被拒、走代理通常可下）。脚本**只使用你手动开启/指定的代理**
+（`--proxy` / `RETROSIN_MODEL_PROXY` → `HTTP(S)_PROXY` 环境变量 → Windows 系统代理开启时的设置），
+**不会自动探测本机代理软件**（代理软件在后台运行但系统代理关闭时，不会被使用）；没有可用代理就直接连 figshare，
+被 403 后自动回退到 ModelScope 国内直连备选（见下）。也可手动指定：`--proxy http://127.0.0.1:7897` 或环境变量 `RETROSIN_MODEL_PROXY`。
 
 用浏览器直接打开下面的地址即可下载（四个链接均已实测可下）：
 
@@ -199,7 +200,7 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 
 打开管理后台 → 左侧 **系统设置** → 顶部标签 **「模型权重」** → **「模型权重（在线下载 / 选择 zip 安装）」**（或 **模型管理** 页的「在线下载 / 选择 zip 导入」）：
 
-- **在线下载安装**：点对应模型的「在线下载安装」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、自动选择可用网络出口（环境变量代理 → 系统代理 → 本机代理端口 → 直连；也可用 `RETROSIN_MODEL_PROXY` 指定）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。进度里会显示当前出口（如 `经 http://127.0.0.1:7897`）；已安装的模型按钮变为「重新下载」。
+- **在线下载安装**：点对应模型的「在线下载安装」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、网络出口只使用你**手动开启/指定**的代理（`--proxy` / `RETROSIN_MODEL_PROXY` → 环境变量代理 → Windows 系统代理开启时的设置 → 直连；不会自动探测本机代理软件端口）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。进度里会显示当前出口（如 `经 http://127.0.0.1:7897`，直连时显示「直连」或不显示）；已安装的模型按钮变为「重新下载」。
 - **选择 zip 安装**：点对应模型的「选择 zip 安装」→ 用「选择 zip 文件…」弹本机原生文件框（或手动填路径）→ 型号默认「自动识别」（三个逆向模型的压缩包内容相同，文件名不含型号时请手动选 `uspto50k` / `pistachio` / `uspto_full`；正向模型会自动识别）→ 可选「覆盖已安装模型」→「开始导入 zip」。面板显示解压进度与日志、可取消；先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
 - 装好后「模型管理」卡片自动刷新为已安装，点卡片上的**「加载」**即可；设置页区块右上角「到模型管理加载」可直接跳转。
 
@@ -243,10 +244,10 @@ python scripts/download_model.py --model uspto50k --no-proxy                    
   - `forward_pistachio`：`https://www.modelscope.cn/models/qirly2025/denovo_pistachio/resolve/master/forwardchimera_denovo_pistachio.zip`（835 MB，直连实测约 10.5 MB/s）
   其它模型上传到 ModelScope 后，在 `scripts/download_model.py` 的 `MODELS[key]["modelscope"]` 填入
   `https://www.modelscope.cn/models/<用户>/<仓库>/resolve/master/<文件名>.zip` 即可（多个用 `;` 分隔）。
-- **自动选出口**：`--proxy` / `RETROSIN_MODEL_PROXY` → `HTTP(S)_PROXY` 环境变量 → Windows 系统代理设置（即使系统代理开关是关的也作为候选）→ 本机常见代理端口（7897 / 7890 / 7891 / 10809 / 1080 / 2080 / 8118）→ 直连。
-  每个候选都用一次 `Range: bytes=0-0` 探测 figshare，能拿到 `206/200` 才采用；直连被 `403` 时若本机有代理会自动改走代理。
+- **自动选出口**：`--proxy` / `RETROSIN_MODEL_PROXY` → `HTTP(S)_PROXY` 环境变量 → Windows 系统代理（**仅当系统代理开启时**；关闭时即使注册表留着代理地址也不用）→ 直连。**不会自动探测本机代理软件端口**。
+  每个候选都用一次 `Range: bytes=0-0` 探测 figshare，能拿到 `206/200` 才采用；没有可用代理则直连，直连被 `403` 时回退到 ModelScope 国内备选（见 5.2 备注）。
 - 分片保留在 `data/bootstrap/models_dl/*.parts`，中断后重新执行同一命令自动续传。
-- 如果三个官方源都不可用（部分地区网络 / 本机没有任何可用代理），脚本会给出提示：设置代理（`--proxy` 或 `RETROSIN_MODEL_PROXY`）、改用 5.2 的浏览器下载 + `--from-zip`、或使用自建镜像（见下）。
+- 如果三个官方源都不可用（部分地区网络 / 没有手动开启代理），脚本会给出提示：手动打开系统代理或设置代理（`--proxy` 或 `RETROSIN_MODEL_PROXY`）、改用 5.2 的浏览器下载 + `--from-zip`、或使用自建镜像（见下）；四个模型同时也都有 ModelScope 国内直连备选。
 
 ### 5.4 自建镜像 / 分发给其他用户（重要）
 
@@ -522,7 +523,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 **Q5：`download_model.py` 下载报 `HTTP 403` / `HTTP 202`？**
 - **`HTTP 403`（`Server: awselb/2.0`）**：figshare 按来源 IP 做的地区访问限制，不是压缩包问题，也不是 UA / Range 被拦；直连被拒、走代理通常可下。
-  新版脚本会自动尝试环境变量代理、Windows 系统代理设置、本机常见代理端口（7897 / 7890 / 7891 / 10809 / 1080 / 2080 / 8118）与直连，选第一个实测可用的出口；
+  新版脚本只使用你手动开启/指定的代理：显式 `--proxy` / 环境变量 `RETROSIN_MODEL_PROXY`、`HTTP(S)_PROXY` 环境变量、Windows 系统代理**开启时**的设置；**不会自动探测**本机代理软件端口（关闭系统代理时即使代理软件在后台运行也不会被使用），没有就用直连并回退 ModelScope 国内备选；
   也可以手动指定：`python scripts/download_model.py --model <key> --proxy http://127.0.0.1:7897`，或设环境变量 `RETROSIN_MODEL_PROXY=http://127.0.0.1:7897`（`direct` 表示强制直连；多个用 `;` 分隔）。
   本机没有可用代理时，按失败提示用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再
   `python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入；或设置自建镜像 `RETROSIN_MODEL_MIRROR`（见 5.4）。
@@ -664,9 +665,10 @@ Direct browser download links (all verified reachable — use `ndownloader.figsh
 `RETROSIN_MODEL_MIRROR` to a URL template with `{key}` / `{fid}` / `{name}` placeholders, separated by `;` for
 multiple mirrors, e.g. `RETROSIN_MODEL_MIRROR="https://pub-xxxx.r2.dev/retrosyn/{name}"`. MD5 verification still applies.
 The RetroChimera weights are MIT-licensed, so redistribution is allowed (keep attribution).
-If figshare returns HTTP 403 from your region (IP-based restriction), the script automatically tries environment proxies,
-the Windows system-proxy setting, common local proxy ports and direct; or force one with `--proxy http://127.0.0.1:7897`
-(or `RETROSIN_MODEL_PROXY`). `--no-proxy` forces a direct connection.
+If figshare returns HTTP 403 from your region (IP-based restriction), the script only uses a proxy you enable/specify yourself
+(the `HTTP(S)_PROXY` env vars, the Windows system-proxy setting **only while it is switched on**, `--proxy http://127.0.0.1:7897`,
+or `RETROSIN_MODEL_PROXY`); it does **not** auto-probe local proxy ports. `--no-proxy` forces a direct connection; with no proxy the
+China ModelScope fallback below takes over.
 
 **China direct-download fallback (ModelScope)**: if every figshare URL is rejected (`HTTP 403`) and no proxy is available,
 all four models fall back automatically to the ModelScope mirrors (author qirly2025, same MD5 / same size as the official zip):

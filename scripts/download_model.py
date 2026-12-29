@@ -5,10 +5,11 @@
 模型权重体积在 272MB ~ 4.3GB 之间，不随 git 仓库分发（`.gitignore` 已忽略 models/）。
 本脚本提供两条路：
 
-  1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（自动在可用源与网络出口间切换，
-     优先 ndownloader.figshare.com；figshare 会按来源 IP 直接拒绝（HTTP 403），
-     脚本会自动尝试环境变量代理、Windows 系统代理设置、本机常见代理端口与直连；
-     若官方源全部不可用且该模型配置了国内备选（ModelScope），会自动改用 ModelScope 直连下载）；
+  1) 在线下载官方 checkpoint 并解压到 <模型目录>/<dirname>/（优先 ndownloader.figshare.com；
+     figshare 会按来源 IP 直接拒绝（HTTP 403），仅在用户显式指定/开启代理时才走代理
+     （--proxy / RETROSIN_MODEL_PROXY > 环境变量代理 > Windows 系统代理开启时的注册表 ProxyServer），
+     不会主动探测本机代理软件端口；若官方源全部不可用且该模型配置了国内备选（ModelScope），
+     会自动改用 ModelScope 直连下载）；
   2) 已有压缩包时直接从本地 zip 导入（--from-zip），适合用浏览器/网盘下好的情况。
 
 自建镜像/分发给其他用户：设环境变量 RETROSIN_MODEL_MIRROR="https://your-host/{name}"
@@ -35,7 +36,6 @@ import ipaddress
 import json
 import os
 import shutil
-import socket
 import sqlite3
 import sys
 import threading
@@ -116,11 +116,9 @@ FIGSHARE_URL = FIGSHARE_HOSTS[0]  # 兼容旧引用
 #: 自建镜像模板（可选）。设置后优先于官方源；支持 {key} / {fid} / {name} 占位符，
 #: 例如 https://models.example.com/retrosyn/{name} 或 http://1.2.3.4/files/{fid}。
 MIRROR_ENV = "RETROSIN_MODEL_MIRROR"
-#: 指定下载代理（可选，优先于自动探测）：http://host:port，多个用分号分隔；设为 direct/none 强制直连。
+#: 指定下载代理（可选）：http://host:port，多个用分号分隔；设为 direct/none 强制直连。
 PROXY_ENV = "RETROSIN_MODEL_PROXY"
 _DIRECT_ALIASES = {"direct", "none", "off", "no", "-"}
-#: 自动探测本机代理端口（Clash / V2Ray / 其他常见 HTTP 代理端口）
-AUTO_PROXY_PORTS: Tuple[int, ...] = (7897, 7890, 7891, 10809, 1080, 2080, 8118)
 MD5_CHUNK = 4 * 1024 * 1024
 
 
@@ -193,8 +191,10 @@ class _Progress:
 # --------------------------------------------------------------------------- 网络出口（代理 / 直连）
 # 背景（2026-12 实测）：figshare 会按来源 IP 直接返回 HTTP 403（Server: awselb/2.0，无 WAF 挑战页），
 # 同一台机器上「开系统代理」能下、「关掉系统代理」就 403。urllib 只吃 HTTP_PROXY/HTTPS_PROXY 环境变量，
-# 不会读 Windows「系统代理」设置，也不会自动发现本机正在运行的代理，所以这里统一做出口解析：
-#   显式 --proxy / RETROSIN_MODEL_PROXY > 环境变量代理 > 注册表 ProxyServer > 本机常见代理端口 > 直连。
+# 不会读 Windows「系统代理」设置，所以这里统一做出口解析：
+#   显式 --proxy / RETROSIN_MODEL_PROXY > 环境变量代理 > Windows 系统代理开启（ProxyEnable=1）时的注册表 ProxyServer > 直连。
+# 机器上「代理软件进程在跑、但用户没有开启系统代理」时，绝不擅自使用该代理（用户要求：只有手动开了代理才能用）。
+# 得不到可用代理时直接直连，由下载源回退到 ModelScope 国内直连（不需要代理）。
 # 得到的出口一律是「完整代理 URL」，直连用 "direct" 表示（不走系统代理）。
 _PROXY_CTX = threading.local()      # 当前线程使用的出口（供 _open_range / _download_single 等读取）
 _PROXY_CACHE: Dict[str, Dict[str, object]] = {}
@@ -243,8 +243,8 @@ def _env_proxy_values() -> List[str]:
     return vals
 
 
-def _registry_proxy_values(include_disabled: bool = True) -> List[str]:
-    """Windows「系统代理」注册表设置里的 ProxyServer（ProxyEnable=0 时仅作候选，默认不算数）。"""
+def _registry_proxy_values(include_disabled: bool = False) -> List[str]:
+    """Windows「系统代理」注册表设置里的 ProxyServer（仅当 ProxyEnable=1 时返回；关闭时一律返回空）。"""
     if os.name != "nt":
         return []
     try:
@@ -278,32 +278,6 @@ def _registry_proxy_values(include_disabled: bool = True) -> List[str]:
         else:
             out.append(_norm_proxy(item))
     return [p for p in out if p]
-
-
-def _tcp_to_http_proxy(proxy: str) -> str:
-    """不可用出口的兄弟候选（socks5h://127.0.0.1:7897 探测失败时可再试 http://127.0.0.1:7897）。"""
-    try:
-        p = urllib.parse.urlsplit(proxy)
-    except ValueError:
-        return ""
-    if p.scheme in ("socks5h", "socks5") and p.hostname and p.port:
-        return f"http://{p.hostname}:{p.port}"
-    return ""
-
-
-def _local_proxy_candidates() -> List[str]:
-    """本机常见代理端口的候选（http 优先，再 socks5h；只要端口在监听就当作候选）。"""
-    out: List[str] = []
-    for port in AUTO_PROXY_PORTS:
-        try:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
-                pass
-        except OSError:
-            continue
-        # 先 http：探测更快，且多数本地代理软件（Clash / mihomo / v2rayN 等）都直接监听 HTTP
-        out.append(f"http://127.0.0.1:{port}")
-        out.append(f"socks5h://127.0.0.1:{port}")
-    return out
 
 
 def _probe_proxy(proxy: str, url: str, timeout: float = 8.0) -> bool:
@@ -365,8 +339,9 @@ def resolve_proxies(proxy_spec: str = "", url: str = _PROXY_PROBE_URL,
                     use_cache: bool = True, first_only: bool = False) -> List[str]:
     """解析并实测可用的网络出口，返回「可用出口列表」（第一项优先；元素是代理 URL 或 "direct"）。
 
-    顺序：显式 proxy_spec / RETROSIN_MODEL_PROXY > 环境变量代理 > 注册表 ProxyServer（即使 ProxyEnable=0 也作候选）
-          > 本机常见代理端口（仅监听中的） > direct。
+    只使用「用户已开启」的代理，不会主动探测本机代理软件端口：
+    显式 proxy_spec / RETROSIN_MODEL_PROXY > 环境变量代理 > Windows 系统代理开启（ProxyEnable=1）时的注册表 ProxyServer
+    > direct。Windows 系统代理关闭（ProxyEnable=0）时，即使注册表里留着上次的代理地址也不会使用。
     每个候选都会用一次 Range: bytes=0-0 探测目标地址；能拿到 206/200 的才算可用。
     first_only=True 时找到第一个可用出口就立即返回（启动下载/给出错误提示时用，避免不必要的串行探测）。
     全部都不通时仍返回 ["direct"]（由调用方报错并给出可操作提示）。
@@ -394,9 +369,7 @@ def resolve_proxies(proxy_spec: str = "", url: str = _PROXY_PROBE_URL,
             _add(_norm_proxy(item))
         for item in _env_proxy_values():
             _add(_norm_proxy(item))
-        for item in _registry_proxy_values(include_disabled=True):
-            _add(item)
-        for item in _local_proxy_candidates():
+        for item in _registry_proxy_values(include_disabled=False):
             _add(item)
         _add(_DIRECT)
     usable: List[str] = []
@@ -409,11 +382,6 @@ def resolve_proxies(proxy_spec: str = "", url: str = _PROXY_PROBE_URL,
                     break
             continue
         ok = _probe_proxy(c, url, timeout=10.0) or _probe_proxy(c, url, timeout=12.0)
-        if not ok:
-            alt = _tcp_to_http_proxy(c)
-            if alt and alt not in cands and (_probe_proxy(alt, url, timeout=10.0) or _probe_proxy(alt, url, timeout=12.0)):
-                c = alt
-                ok = True
         if ok:
             usable.append(c)
             if first_only:
@@ -533,7 +501,8 @@ def _pick_source(urls: List[str], expected_mb: float = 0.0,
     fallback = fallback or []
     last_fb_err: Optional[Exception] = None
     # 显式指定了代理（proxy 非空）时按该出口试备选，不再擅自改直连；
-    # 自动探测出来的出口则允许在备选失败时改直连（ModelScope 国内直连可达）。
+    # 用户在系统代理关闭（ProxyEnable=0）时手动通过 --proxy / RETROSIN_MODEL_PROXY / 环境变量指定的出口，
+    # 允许在备选失败时改直连（ModelScope 国内直连可达）。
     allow_direct = proxy is None or proxy == ""
     cur_outlet = current_proxy() if proxy is None else str(proxy or "")
     for i, url in enumerate(fallback):
@@ -568,24 +537,16 @@ def _pick_source(urls: List[str], expected_mb: float = 0.0,
 
 
 def _proxy_advice_text() -> str:
-    """给用户的代理设置建议：先说明当前出口，再给出可操作步骤。"""
+    """给用户的可操作建议：说明当前出口，并提示如何手动开启/指定代理。"""
     cur = current_proxy()
     lines: List[str] = []
     if cur and cur != _DIRECT:
         lines.append(f"当前使用的网络出口：{cur}（仍失败可换一个代理重试，或加 --no-proxy 直连）")
     else:
         lines.append("当前为直连（未使用代理）")
-    usable: List[str] = []
-    try:
-        # 复用本轮 install_model 开始时清空、随后探测填充的缓存，避免每条失败信息都重新扫一遍本机端口
-        usable = [p for p in resolve_proxies(first_only=True) if p != _DIRECT]
-    except Exception:  # noqa: BLE001
-        usable = []
-    if usable:
-        lines.append(f"· 已探测到本机可用代理：{usable[0]}")
-        lines.append(f"    重新执行并加 --proxy {usable[0]}，或设环境变量 {PROXY_ENV}={usable[0]}，管理后台网关进程也会自动探测")
-    else:
-        lines.append(f"· 未探测到本机可用代理：请先启动代理软件（如 Clash / mihomo），或用 --proxy http://127.0.0.1:7897 指定代理地址")
+    lines.append("· 本脚本不会自动探测本机代理软件，需手动开启代理：")
+    lines.append(f"    1) 打开代理软件的「系统代理 / 系统 Proxy」（Windows 设置 → 网络和 Internet → 代理），或")
+    lines.append(f"    2) 指定代理：重新执行并加 --proxy http://127.0.0.1:7897，或设环境变量 {PROXY_ENV}=http://127.0.0.1:7897")
     return "\n".join(lines)
 
 
@@ -916,7 +877,8 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
     log(msg) 写日志；on_progress(phase, done, total, detail) 汇报阶段进度；
     cancel()->bool 返回 True 时中止（下载/解压/校验均会尽快退出）。
     proxy: 显式代理（如 http://127.0.0.1:7897，多个用 ; 分隔；direct/none 强制直连）；
-           为空时自动解析（RETROSIN_MODEL_PROXY > 环境变量 > 系统代理设置 > 本机常见代理端口 > 直连）。
+           只使用用户手动开启/指定的代理（--proxy / RETROSIN_MODEL_PROXY / 环境变量代理 / Windows 系统代理开启时的设置），
+    不主动探测本机代理软件端口；没有可用代理时直连，由下载源自动回退到 ModelScope 国内直连。
     取消时抛 _Cancelled；其他失败抛 RuntimeError/ValueError（消息为中文可读文本）。
     """
     emit = log if log is not None else _NullLogger()
@@ -952,7 +914,7 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
         zip_path = DL_DIR / f"{dirname}.zip"
         if force and zip_path.exists():
             zip_path.unlink()
-        # ---- 网络出口解析：显式 --proxy / RETROSIN_MODEL_PROXY / 环境变量 / 系统代理 / 本机代理端口 / 直连
+        # ---- 网络出口解析：显式 --proxy / RETROSIN_MODEL_PROXY / 环境变量 / 系统代理（仅开启时）/ 直连
         try:
             _clear_proxy_cache()
             usable = resolve_proxies(proxy, first_only=True)
@@ -966,7 +928,7 @@ def install_model(key: str, models_dir: Path, *, from_zip: str = "", url: str = 
         try:
             url_sel, total, _range_ok = _pick_source(urls, fallback=fb_urls)
         except Exception as first_exc:  # noqa: BLE001
-            # 当前出口失败（例如直连被 figshare 403）时，再探测本机是否有可用代理，有就换过去重试一次
+            # 当前出口失败（例如直连被 figshare 403）时，仅当存在「用户已开启/指定」的可用代理才换过去重试一次（不主动探测本机端口）
             alt = ""
             try:
                 _clear_proxy_cache()
@@ -1061,7 +1023,7 @@ def main() -> int:
     ap.add_argument("--from-zip", default="", help="从本地 zip 导入（不联网下载）")
     ap.add_argument("--url", default="", help="自定义下载地址（覆盖官方自动选源）")
     ap.add_argument("--no-proxy", dest="proxy", action="store_const", const="direct", default="",
-                    help="强制直连（不走任何代理；默认会自动尝试本机代理）")
+                    help="强制直连（不走任何代理；默认只使用你手动开启/指定的代理）")
     ap.add_argument("--proxy", dest="proxy", default="",
                     help="指定下载代理，如 http://127.0.0.1:7897（多个用 ; 分隔；设为 direct 等同 --no-proxy）")
     ap.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="分片下载线程数（默认 6）")
@@ -1085,7 +1047,7 @@ def main() -> int:
             for u in fallback_urls({**meta, "key": key}, args.url):
                 print(f"  {u}  （国内备选，仅在官方源全部不可用时使用）")
             print()
-        print("网络出口（探测可用后按优先顺序使用；--proxy / --no-proxy 可强制指定）：")
+        print("网络出口（探测可用后按优先顺序使用；--proxy / --no-proxy 可强制指定；不会自动探测本机代理软件）：")
         try:
             _clear_proxy_cache()
             for p in resolve_proxies(args.proxy or ""):

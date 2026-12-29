@@ -1289,3 +1289,43 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 - 因文件 4.61 GB，本次同样未做整包 MD5 实测（按大小一致推断由同一官方 zip 上传，安装时仍强制校验官方 MD5 `47d9f2e3be297d32ce50eb3b7e61c868`）。
 - 文案同步：`README.md`（中文 5.2 备注、5.3 条目、英文段，均改为四个模型齐备）、`scripts/build-portable.py` 打包说明、
   `app/admin_ui/pages/models.js` 下载面板说明（四个模型均已配置）、§17.5 第 3 条改为历史说明并指向 §17.8 / §17.9。
+
+---
+
+## 18. 代理策略收紧：只有用户手动开启代理时才使用（2026-12-29）
+
+### 18.1 问题
+
+用户反馈：系统代理/梯子并没有开，但点「在线下载安装」时仍出现
+`[代理] 使用出口：http://127.0.0.1:7897` 并从 figshare 下载（截图显示 `经 http://127.0.0.1:7897`、`[来源] https://ndownloader.figshare.com/files/59511926`）。
+**根因**：§16 的出口解析为实现「关系统代理也能下载」，主动探测了本机常见代理端口（`AUTO_PROXY_PORTS = 7897, 7890, …`），
+并把 `ProxyEnable=0` 时注册表里残留的 `ProxyServer=127.0.0.1:7897` 也当作候选——只要代理软件（mihomo / Clash Verge 内核）在后台监听，就会被自动拿来用。
+用户明确要求：**只有自己手动开了代理才能用，不能自己偷偷探测并使用代理**。
+
+### 18.2 修改（`scripts/download_model.py`）
+
+- **删除端口探测**：移除 `AUTO_PROXY_PORTS`、`_local_proxy_candidates()`、`_tcp_to_http_proxy()`；`resolve_proxies()` 不再扫描任何本机端口。
+- **注册表仅认「已开启」的系统代理**：`_registry_proxy_values(include_disabled=False)`，只有 `ProxyEnable=1` 才返回 `ProxyServer`；
+  `ProxyEnable=0` 时即使注册表留着 `127.0.0.1:7897` 也一律返回 `[]`。`resolve_proxies()` 调用 `_registry_proxy_values(include_disabled=False)`。
+- **出口优先级**（仅「用户手动开启/指定」的代理）：`--proxy` / `RETROSIN_MODEL_PROXY` → `HTTP(S)_PROXY` 环境变量 → Windows 系统代理开启（`ProxyEnable=1`）时的 `ProxyServer` → **直连**。
+- 没有可用代理时直连 figshare：403 后按原逻辑自动回退 ModelScope 国内直连备选（不需要代理）。
+- 403 失败提示 `_proxy_advice_text()` 改为可操作指引：「本脚本不会自动探测本机代理软件，需手动开启代理：1) 打开代理软件的『系统代理』，或 2) 指定代理 `--proxy http://127.0.0.1:7897` / `RETROSIN_MODEL_PROXY=…`」。
+- 文档串/帮助/`--urls` 末尾说明同步（「不会自动探测本机代理软件」）；`README.md` 5.2 / 5.3 / 安装页 bullet / Q5 / 英文段同步。
+
+### 18.3 验证（Windows 便携 runtime，清空 `HTTP(S)_PROXY` 环境变量模拟用户当前状态）
+
+| 项 | 结果 |
+| --- | --- |
+| 本机环境 | `ProxyEnable=0`、`ProxyServer=127.0.0.1:7897`（残留）、`_registry_proxy_values(False)` → `[]`、`_local_proxy_candidates` / `AUTO_PROXY_PORTS` 已不存在 |
+| `resolve_proxies(first_only=True)`（无 env、系统代理关） | `['direct']`，探测调用只有 `direct`，**没有**任何 `proxy` 调用 |
+| 模拟系统代理开启（`ProxyEnable=1` 场景） | `resolve_proxies` → `['http://127.0.0.1:7897']` |
+| `RETROSIN_MODEL_PROXY=http://127.0.0.1:7890` | 选中 `http://127.0.0.1:7890` |
+| `--proxy direct` / `--no-proxy` | `['direct']` |
+| 无代理环境 `--urls` 末尾 | 「网络出口（…不会自动探测本机代理软件）：直连」 |
+| `py_compile` / AST | 通过 |
+| 原 §17 备选逻辑（官方优先、403 后回退 ModelScope） | 不变（离线单测全部通过） |
+
+### 18.4 现场效果
+
+- 代理软件在后台运行但**系统代理关闭**时点「在线下载安装」：日志 `[代理] 使用出口：直连` → figshare 403 → 自动切 ModelScope 下载（约 10 MB/s，不需代理）。
+- **手动打开系统代理**（或设 `RETROSIN_MODEL_PROXY` / `--proxy`）后：才会出现 `[代理] 使用出口：http://127.0.0.1:7897`，走官方 figshare。
