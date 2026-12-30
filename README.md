@@ -8,7 +8,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 - 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 系统设置 / 日志等）
 - 权重不入库：仓库约 300 个源码文件，**不含 `runtime/`、`data/`、`models/`**，这三项首次使用时自动生成或由你放入
 
-> 版本口径：服务版本 **0.3.10**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
+> 版本口径：服务版本 **0.3.11**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
 
 ---
 
@@ -728,4 +728,4 @@ The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). Wit
 
 There is no `.env` and no user-facing environment variables. All settings live in the admin UI and are stored in `data/infer.sqlite3` (table `kv`): listen address/port (default `127.0.0.1:8001`), models directory, worker port base, rule workers, public docs toggle, key rate/concurrency limits, anonymous reporting toggles, default model, preload list, lazy load, `max_resident`, memory guard, model switch permission, provider (sharing) settings.
 
-> Version note: service version is **0.3.10** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).
+> Version note: service version is **0.3.11** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).

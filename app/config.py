@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.3.10"
+VERSION = "0.3.11"
 PROTOCOL_VERSION = 1
 
 _BOOT_KV: Optional[Dict[str, str]] = None
