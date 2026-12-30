@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='600' fill='white'%3ERS%3C/text%3E%3C/svg%3E">
 <title>RetroSyn 模型服务 · 管理后台</title>
-<link rel="stylesheet" href="/admin/assets/admin.css?v=0.4.0">
+<link rel="stylesheet" href="/admin/assets/admin.css?v=0.6.2">
 </head>
 <body>
 <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -36,7 +36,10 @@
 <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
 <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8V4Z"/></symbol>
 <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></symbol>
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
 </svg>
 
 <div id="app">
@@ -45,44 +48,53 @@
       <div class="brand-logo">RS</div>
       <div class="brand-text">
         <div class="brand-name">RetroSyn Infer</div>
-        <div class="brand-ver">模型服务 v<span id="brandVersion">0.3.7</span></div>
+        <div class="brand-ver">模型服务 v<span id="brandVersion">0.3.9</span></div>
       </div>
     </div>
     <nav class="nav" id="nav">
       <div class="nav-group">工作台</div>
-      <a class="nav-item" data-page="overview"><svg class="ico"><use href="#i-overview"></use></svg>概览</a>
-      <a class="nav-item" data-page="usage"><svg class="ico"><use href="#i-usage"></use></svg>用量统计</a>
-      <div class="nav-group">模型与任务</div>
-      <a class="nav-item" data-page="models"><svg class="ico"><use href="#i-models"></use></svg>模型管理</a>
-      <a class="nav-item" data-page="jobs"><svg class="ico"><use href="#i-jobs"></use></svg>任务中心</a>
-      <div class="nav-group">账号与算力共享</div>
-      <a class="nav-item" data-page="account"><svg class="ico"><use href="#i-account"></use></svg>账号与同步</a>
-      <a class="nav-item" data-page="provider"><svg class="ico"><use href="#i-provider"></use></svg>算力共享</a>
-      <div class="nav-group">接入与安全</div>
-      <a class="nav-item" data-page="access"><svg class="ico"><use href="#i-access"></use></svg>接入指南</a>
-      <a class="nav-item" data-page="users"><svg class="ico"><use href="#i-users"></use></svg>Key 管理</a>
-      <a class="nav-item" data-page="docs"><svg class="ico"><use href="#i-docs"></use></svg>接口文档</a>
-      <div class="nav-group">系统维护</div>
-      <a class="nav-item" data-page="logs"><svg class="ico"><use href="#i-logs"></use></svg>运行日志</a>
-      <a class="nav-item" data-page="settings"><svg class="ico"><use href="#i-settings"></use></svg>系统设置</a>
+      <a class="nav-item" data-page="overview"><svg class="ico"><use href="#i-overview"></use></svg><span class="nav-label">概览</span></a>
+      <a class="nav-item" data-page="usage"><svg class="ico"><use href="#i-usage"></use></svg><span class="nav-label">用量统计</span></a>
+      <a class="nav-item" data-page="jobs"><svg class="ico"><use href="#i-jobs"></use></svg><span class="nav-label">任务中心</span></a>
+      <div class="nav-group">模型</div>
+      <a class="nav-item" data-page="models"><svg class="ico"><use href="#i-models"></use></svg><span class="nav-label">模型管理</span></a>
+      <a class="nav-item nav-item-install" data-page="install"><svg class="ico"><use href="#i-download"></use></svg><span class="nav-label">安装模型<span class="nav-badge" id="navInstallBadge"></span></span></a>
+      <div class="nav-group">接入与开发</div>
+      <a class="nav-item" data-page="access"><svg class="ico"><use href="#i-access"></use></svg><span class="nav-label">接入指南</span></a>
+      <a class="nav-item" data-page="users"><svg class="ico"><use href="#i-users"></use></svg><span class="nav-label">Key 管理</span></a>
+      <a class="nav-item" data-page="docs"><svg class="ico"><use href="#i-docs"></use></svg><span class="nav-label">接口文档</span></a>
+      <div class="nav-group">账号与云端</div>
+      <a class="nav-item" data-page="account"><svg class="ico"><use href="#i-account"></use></svg><span class="nav-label">账号与同步</span></a>
+      <a class="nav-item" data-page="provider"><svg class="ico"><use href="#i-provider"></use></svg><span class="nav-label">算力共享</span></a>
+      <div class="nav-group">系统</div>
+      <a class="nav-item" data-page="logs"><svg class="ico"><use href="#i-logs"></use></svg><span class="nav-label">运行日志</span></a>
+      <a class="nav-item" data-page="settings"><svg class="ico"><use href="#i-settings"></use></svg><span class="nav-label">系统设置</span></a>
     </nav>
     <div class="sidebar-foot">
       <div class="dot-row"><span class="dot" id="sideDot"></span><span id="sideStatus">连接中…</span></div>
-      <div class="side-small" id="sideBase"></div>
     </div>
   </aside>
 
   <main class="main">
-    <header class="topbar">
-      <div class="topbar-left"><h1 id="pageTitle">概览</h1></div>
-      <div class="topbar-right">
-        <button class="pill pill-btn orange" id="topCloud" title="云端账号登录与共享数据同步"><svg class="ico"><use href="#i-cloud"></use></svg>未登录 · 仅本地</button>
-        <button class="pill pill-btn blue hidden" id="btnUpdate" title="检查版本更新"><svg class="ico"><use href="#i-refresh"></use></svg>检查更新</button>
-        <span class="pill" id="topModel">默认模型 —</span>
-        <span class="pill" id="topQueue">队列 0 / 0</span>
-        <button class="btn ghost sm" id="btnRefresh" title="刷新当前页"><svg class="ico"><use href="#i-refresh"></use></svg>刷新</button>
-      </div>
-    </header>
+    <div class="top-sticky">
+      <header class="topbar">
+        <div class="topbar-left"><h1 id="pageTitle">概览</h1></div>
+        <div class="topbar-right">
+          <button class="pill pill-btn blue hidden" id="btnUpdate" title="检查版本更新"><svg class="ico"><use href="#i-refresh"></use></svg>检查更新</button>
+          <span class="pill" id="topModel">默认模型 —</span>
+          <span class="pill" id="topQueue">队列 0 / 0</span>
+          <button class="btn ghost sm" id="btnRefresh" title="刷新当前页"><svg class="ico"><use href="#i-refresh"></use></svg>刷新</button>
+          <button class="account-btn offline" id="topAccount" title="账号与云端同步">
+            <span class="account-avatar" id="topAccountAvatar"></span>
+            <span class="account-meta">
+              <span class="account-name" id="topAccountName">未登录</span>
+              <span class="account-sub" id="topAccountSub"><span class="dot orange"></span>仅本地模式</span>
+            </span>
+          </button>
+        </div>
+      </header>
+      <div id="cloudNotice" class="cloud-notice hidden" role="status"></div>
+    </div>
     <div id="content" class="content"><div class="loading">加载中…</div></div>
   </main>
 </div>
@@ -112,6 +124,6 @@
   </div>
 </div>
 
-<script type="module" src="/admin/assets/core/app.js?v=0.4.0"></script>
+<script type="module" src="/admin/assets/core/app.js?v=0.6.2"></script>
 </body>
 </html>

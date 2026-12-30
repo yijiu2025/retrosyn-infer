@@ -3,6 +3,11 @@ import { $, $$, esc, hashStr, loadingLabel, toast, icon } from './util.js';
 import { api, getToken, showGate } from './api.js';
 import { PAGE_TITLES, statePill } from './ui.js';
 
+/* 提醒条「单列 / 横排」判定阈值（与 admin.css 的 @container toparea 保持一致）：
+ * 主区宽度 < 880px（标题 + 说明 + 两个按钮 + 关闭一行放不下）时切到单列排布；
+ * 用 JS 同步 .is-stacked 类，兼容不支持容器查询的旧版浏览器/内核（WebView2 / 旧 Chrome）。 */
+const NOTICE_STACK_BELOW = 880;
+
 export const state = {
   page: 'overview',
   timer: null,
@@ -15,6 +20,7 @@ export const state = {
   loadingKeys: {},
   reqSeq: {},
   cloud: null,
+  cloudNoticeDismissed: false,
   gateSetup: false,
   usagePeriod: 'today',
   jobsFilter: { status: '', kind: '', source: '' },
@@ -71,12 +77,12 @@ export function patchLiveProgress(data) {
       const sec = $('.live-loadsec', tr);
       if (sec) sec.textContent = m.state === 'ready' ? (m.load_seconds ? m.load_seconds.toFixed(0) + 's' : '—') : (m.state === 'loading' ? num(m.elapsed).toFixed(0) + 's…' : '—');
     }
-    const card = $('#mdCards .model-card[data-live-key="' + byKey + '"]');
-    if (card) {
-      const cbar = $('progress', card);
-      if (cbar && m.state === 'loading') cbar.value = Math.max(3, Math.min(100, num(m.progress)));
-      const cph = $('.model-phase', card);
-      if (cph && m.state === 'loading') cph.textContent = loadingLabel(m);
+    const row = $('#mdTbl tr[data-live-key="' + byKey + '"]');
+    if (row) {
+      const rbar = $('progress.md-prog', row);
+      if (rbar && m.state === 'loading') rbar.value = Math.max(3, Math.min(100, num(m.progress)));
+      const rph = $('.live-phase', row);
+      if (rph && m.state === 'loading') rph.textContent = loadingLabel(m);
     }
   });
 }
@@ -209,7 +215,9 @@ export function updateTopbar(ov) {
   else if (num(counts.loaded) > 0) { dot.className = 'dot green'; status.textContent = '服务在线 · ' + counts.loaded + ' 个模型就绪'; }
   else if (num(counts.failed) > 0) { dot.className = 'dot red'; status.textContent = '有模型加载失败'; }
   else { dot.className = 'dot orange'; status.textContent = '服务在线 · 无就绪模型'; }
-  $('#sideBase').textContent = (ov.service && ov.service.base_url) || '';
+  // 界面不展示服务器地址：侧栏底部只保留在线状态（#sideBase 已移除，兼容旧缓存页面时为空操作）
+  const sideBase = $('#sideBase');
+  if (sideBase) sideBase.textContent = '';
 }
 
 export async function refreshCloudStatus() {
@@ -223,18 +231,77 @@ export async function refreshCloudStatus() {
   return state.cloud;
 }
 export function updateCloudTopbar() {
-  const el = $('#topCloud');
+  // 顶栏最右侧账号区：已登录=头像（首字母）+ 昵称 + 同步状态；未登录=灰色默认头像 + 「未登录」+ 仅本地模式
+  const btn = $('#topAccount'), avatar = $('#topAccountAvatar'), nameEl = $('#topAccountName'), subEl = $('#topAccountSub');
+  if (!btn || !state.cloud) return;
+  const c = state.cloud;
+  const u = c.user || {};
+  if (c.logged_in) {
+    const name = u.name || u.username || u.nickname || u.displayName || u.email || '已登录';
+    btn.className = 'account-btn online';
+    btn.title = '已登录：' + name + ' · 点击进入「账号与同步」';
+    if (avatar) {
+      const pic = u.avatar || u.avatarUrl || u.avatar_url || '';
+      avatar.innerHTML = pic ? '<img src="' + esc(pic) + '" alt="">' : esc(String(name).slice(0, 1).toUpperCase());
+    }
+    if (nameEl) nameEl.textContent = name;
+    if (subEl) subEl.innerHTML = '<span class="dot green"></span>' + (c.auto_sync ? '已登录 · 自动同步' : '已登录 · 手动同步');
+  } else {
+    btn.className = 'account-btn offline';
+    btn.title = '未登录云端账号 · 仅本地模式，点击登录或管理账号';
+    if (avatar) avatar.innerHTML = icon('account');
+    if (nameEl) nameEl.textContent = '未登录';
+    if (subEl) subEl.innerHTML = '<span class="dot orange"></span>仅本地模式';
+  }
+  updateCloudNotice();
+}
+
+/* 顶栏下方（顶栏之后）未登录提醒：置顶显示、可关闭（当次访问有效，不写 localStorage，刷新后重新出现），登录后不再显示 */
+export function updateCloudNotice() {
+  const el = $('#cloudNotice');
   if (!el || !state.cloud) return;
   const c = state.cloud;
-  if (c.logged_in) {
-    el.textContent = '';
-    el.innerHTML = icon('cloud') + esc((c.user && (c.user.name || c.user.username || c.user.uid)) || '已登录') + ' · 已同步';
-    el.className = 'pill pill-btn green';
-  } else {
-    el.innerHTML = icon('cloud') + '未登录 · 仅本地';
-    el.className = 'pill pill-btn orange';
+  if (c.logged_in || state.cloudNoticeDismissed) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = icon('cloud') +
+    '<div class="cloud-notice-text">' +
+      '<b class="cloud-notice-title">未登录云端账号</b>' +
+      '<span class="cloud-notice-desc">当前未登录：本地推理、Key 与用量统计正常可用；可直接开启共享算力（匿名提供，不归属账号、不计积分），登录后自动换发账号凭证，贡献与积分计入账号。</span>' +
+    '</div>' +
+    '<div class="cloud-notice-actions">' +
+      '<button class="btn primary sm" data-global="cloud-login">登录云端账号</button>' +
+      '<button class="btn sm" data-nav="account">账号与同步</button>' +
+    '</div>' +
+    '<button class="cloud-notice-close" id="cloudNoticeClose" title="关闭本次提醒" aria-label="关闭未登录提醒">' + icon('close') + '</button>';
+  el.classList.remove('hidden');
+  syncCloudNoticeLayout();
+}
+
+/* 按「主区实际宽度」同步提醒条排布（横排 / 单列）；
+ * 监听窗口尺寸与 .top-sticky 尺寸（侧边栏展开/收起、内容区滚动条出现等都会触发）。 */
+function syncCloudNoticeLayout() {
+  const el = $('#cloudNotice');
+  if (!el) return;
+  const box = el.parentElement || $('.main');
+  const w = box ? box.clientWidth : window.innerWidth;
+  const stacked = w < NOTICE_STACK_BELOW;
+  if (el.classList.contains('is-stacked') !== stacked) el.classList.toggle('is-stacked', stacked);
+}
+let noticeLayoutBound = false;
+function bindCloudNoticeLayout() {
+  if (noticeLayoutBound) return;
+  noticeLayoutBound = true;
+  window.addEventListener('resize', syncCloudNoticeLayout);
+  const box = $('#cloudNotice') && $('#cloudNotice').parentElement;
+  if (box && typeof ResizeObserver === 'function') {
+    try { new ResizeObserver(syncCloudNoticeLayout).observe(box); } catch (e) { /* 忽略：退回 resize 监听 */ }
   }
 }
+bindCloudNoticeLayout();
+
 export function installPointerGuards() {
   document.addEventListener('pointerdown', () => { state.pointer.down = true; }, true);
   document.addEventListener('pointerup', () => { state.pointer.down = false; state.pointer.lastUp = Date.now(); setTimeout(applyPendingPaint, 500); }, true);

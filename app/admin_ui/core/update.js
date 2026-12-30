@@ -149,7 +149,11 @@ export function showUpdateModal(info) {
   openModal('发现新版本 · v' + esc(info.latest),
     '<div class="banner info">' + icon('info') + '<span>当前版本 v' + esc(info.current) +
     (info.force ? '，此版本为强制更新' : '') + (info.published_at ? ' · 发布于 ' + esc(info.published_at) : '') + '</span></div>' +
-    notes + '<div id="upProgress"></div>',
+    notes +
+    (Array.isArray(info.mirrors) && info.mirrors.length > 1
+      ? '<div class="small muted">更新包下载支持国内加速源（' + info.mirrors.length + ' 个候选地址，逐个自动回退）</div>'
+      : '') +
+    '<div id="upProgress"></div>',
     '<span id="upFoot">' + primary + foot + '</span>');
   const apply = $('#upApply');
   if (apply) apply.addEventListener('click', startApply);
@@ -167,23 +171,46 @@ export async function checkUpdate(force = false) {
   const btn = $('#btnUpdate');
   try {
     const info = await api('/admin/api/update/check' + (force ? '?force=1' : ''));
-    if (!info || !info.update_available) {
-      if (btn) btn.classList.add('hidden');
-      return info;
-    }
-    notifyNative(info);
-    const dismissed = localStorage.getItem(DISMISS_KEY) === info.latest;
-    if (btn && !dismissed) {
-      btn.classList.remove('hidden');
-      btn.textContent = '新版 ' + info.latest + (info.force ? ' · 必更' : '');
-    }
-    if (!force && !dismissed && !shownThisSession) {
-      shownThisSession = true;
-      showUpdateModal(info);
-    }
-    return info;
+    return applyInfo(info, force);
   } catch (e) {
     console.warn('版本检查失败', e);
     return null;
   }
+}
+
+// 统一处理「是否有新版」：更新顶栏按钮、原生事件、首次弹窗
+function applyInfo(info, force) {
+  const btn = $('#btnUpdate');
+  if (!info || !info.update_available) {
+    if (btn) btn.classList.add('hidden');
+    return info;
+  }
+  notifyNative(info);
+  const dismissed = localStorage.getItem(DISMISS_KEY) === info.latest;
+  if (btn && !dismissed) {
+    btn.classList.remove('hidden');
+    btn.textContent = '新版 ' + info.latest + (info.force ? ' · 必更' : '');
+  }
+  if (!force && !dismissed && !shownThisSession) {
+    shownThisSession = true;
+    showUpdateModal(info);
+  }
+  return info;
+}
+
+let notifyTimer = null;
+// 后台定时检查的轻量轮询：服务端发现新版本 → 免刷新自动弹出更新提示（只提示，不自动安装）
+export function startUpdateNotify() {
+  if (notifyTimer) return;
+  const tick = async () => {
+    try {
+      const st = await api('/admin/api/update/notify');
+      if (st && st.update_available) {
+        const info = await api('/admin/api/update/check');
+        if (info && info.update_available) applyInfo(info, false);
+      }
+    } catch (e) { /* 静默：轮询失败不影响使用 */ }
+  };
+  notifyTimer = setInterval(tick, 60 * 1000);
+  tick();
 }

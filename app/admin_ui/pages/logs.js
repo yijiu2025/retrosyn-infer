@@ -5,6 +5,14 @@ import { state, renderIfChanged, loadPage, clearTimer } from '../core/state.js';
 
 const LEVELS = [['', '全部'], ['info', 'INFO'], ['warn', 'WARN'], ['error', 'ERROR']];
 
+// 界面不展示服务器地址：历史日志里可能残留地址，展示前统一折叠
+function safeMsg(text) {
+  return String(text == null ? '' : text)
+    .replace(/https?:\/\/[^\s，。；;）)，、"']+/g, '后台服务')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '后台服务')
+    .replace(/后台服务后台服务/g, '后台服务');
+}
+
 export async function load() {
   const data = await api('/admin/api/logs?limit=200&level=' + encodeURIComponent(state.logsLevel) + '&q=' + encodeURIComponent(state.logsQuery));
   if (state.page !== 'logs') return;
@@ -17,7 +25,7 @@ export function paint(data) {
   const box = $('#content'), logs = data.logs || [];
   if (!$('#lgRoot')) {
     box.innerHTML = '<div id="lgRoot"><div class="card"><div class="card-head"><h3 class="card-title">系统日志</h3>' +
-      '<div class="btn-row"><button class="btn sm" id="lgPause">' + icon('pause') + '暂停刷新</button>' +
+      '<div class="btn-row"><button class="btn sm" id="lgPause">' + icon('pause') + '<span>暂停刷新</span></button>' +
       '<button class="btn sm danger" id="lgClear">清空日志</button></div></div>' +
       '<div class="btn-row" id="lgLevels">' + LEVELS.map(l =>
         '<button class="btn sm ' + (state.logsLevel === l[0] ? 'primary' : '') + '" data-lvl="' + l[0] + '">' + l[1] + '</button>').join('') +
@@ -28,7 +36,7 @@ export function paint(data) {
   const rows = logs.length ? logs.map(l =>
     '<div class="log-row"><span class="log-time">' + fmtTime(l.ts) + '</span>' +
     '<span class="lvl ' + (l.level === 'error' ? 'error' : (l.level === 'warn' ? 'warn' : 'info')) + '">' + esc(l.level.toUpperCase()) + '</span>' +
-    '<span class="log-src">' + esc(l.source) + '</span><span class="grow">' + esc(l.message) + '</span></div>'
+    '<span class="log-src">' + esc(l.source) + '</span><span class="grow">' + esc(safeMsg(l.message)) + '</span></div>'
   ).join('') : '<div class="empty">暂无匹配日志</div>';
   $('#lgRows').innerHTML = rows;
   $('#lgCount').textContent = '当前显示 ' + logs.length + ' 条（最多保留最近 2000 条）';

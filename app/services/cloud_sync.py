@@ -9,10 +9,14 @@
     调用云端业务接口。两种模式都**不做会话换签**，也不碰管理后台会话。
 - 凭据与云端快照只保存在本机 SQLite `kv`（与 provider_token / 管理密码同级），
   不写入浏览器，不打印日志；仅允许 http/https 服务器地址。
-- 登录后自动同步：用户资料、积分账户、算力贡献总览；开启共享算力时自动签发
-  并绑定归属该账号的节点令牌（nsk_…），使贡献与积分可被服务端真实记账。
+- 登录与未登录都支持算力共享：
+  · 已登录：自动签发并绑定归属该账号的节点令牌（nsk_…），贡献与积分计入当前账号；
+  · 未登录：自动申请匿名算力令牌（只提供算力，不归属任何用户、不计积分）。
+- **节点令牌一律由流程自动签发**，界面不展示、不提供手动填写入口，后端也拒绝任何
+  手动写入（PUT /admin/api/settings 的 provider_token 一律忽略）。关闭共享算力或
+  退出登录会撤销令牌；重新登录会换发托管令牌（贡献从此计入账号）。
 - 未登录时：本地 /v1 推理照常可用；允许只上报「有这样一个节点存在」（匿名存在计数），
-  也允许匿名提供算力（自动申请匿名节点令牌），但绝不产生用户归属、积分或具体用户记录。
+  也可提供共享算力，但不产生用户归属、积分或具体用户记录。
 """
 from __future__ import annotations
 
@@ -224,6 +228,44 @@ def _set_error(msg: str) -> None:
     _set("error", str(msg or "")[:300])
 
 
+def _is_missing_route(code: int, body: Any) -> bool:
+    """云端尚未升级到当前版本：Fastify 默认 404 文案 "Route ... not found"。"""
+    if code != 404:
+        return False
+    text = str((body or {}).get("message") or "") if isinstance(body, dict) else ""
+    return ("not found" in text.lower()) or ("404" in text)
+
+
+def cloud_node_name() -> str:
+    """节点名称由系统统一分配（固定为「主机名」），不再提供自定义入口。"""
+    return (socket.gethostname() or "本机算力节点").strip()[:100]
+
+
+def _apply_node_token(plain: str, public_id: str, base: str) -> None:
+    """把签发的节点令牌写入本机配置并让出站代理重连（单一入口，避免各处重复）。"""
+    runtime_config.set("provider_token", plain)
+    runtime_config.set("provider_server", base)
+    _set("node_token", plain)
+    _set("node_id", public_id)
+    from app.services import provider_agent
+
+    provider_agent.agent.reload()
+
+
+def ensure_signed_in_node() -> Dict[str, Any]:
+    """已登录但尚无节点 ID 时补一次自动签发（兼容旧版本登录态，不要求先开启共享算力）。"""
+    if not _has_credential():
+        return {"ok": False, "reason": "not_logged_in"}
+    if str(_kv("node_id") or "") and str(_kv("node_token") or ""):
+        return {"ok": True, "mode": "managed", "node_public_id": str(_kv("node_id") or "")}
+    node = ensure_node_token(force=True)
+    if not node.get("ok"):
+        reg = register_local_device()
+        if reg.get("ok") and str(_kv("node_id") or ""):
+            node = {"ok": True, "mode": "managed", "node_public_id": str(_kv("node_id") or "")}
+    return node
+
+
 def _save_tokens(data: Dict[str, Any], base: str) -> None:
     access = str(data.get("access_token") or "")
     if not access:
@@ -423,7 +465,7 @@ def sync_now() -> Dict[str, Any]:
         elif d_code in (401, 403):
             _clear_session("云端登录已失效，请重新登录")
             return status(sync=False)
-        else:
+        elif not _is_missing_route(d_code, d_body):
             _set_error("模型设备同步失败：" + (_msg(d_body) or f"HTTP {d_code}"))
 
         snap = {
@@ -476,7 +518,11 @@ def sync_now() -> Dict[str, Any]:
 
 
 def ensure_anonymous_node_token() -> Dict[str, Any]:
-    """未登录时申请匿名算力令牌：只提供算力，不归属任何用户、不计积分。"""
+    """未登录时申请匿名算力令牌：只提供算力，不归属任何用户、不计积分。
+
+    登录与未登录都支持算力共享；登录后由 ensure_node_token() 换发归属账号的
+    托管令牌，贡献与积分计入当前账号（登录本身不要求先关闭共享）。
+    """
     from app.services import diagnostics
 
     if _has_credential():
@@ -487,7 +533,7 @@ def ensure_anonymous_node_token() -> Dict[str, Any]:
     payload = {
         "device_code": diagnostics.device_code(),
         "node_id": diagnostics.node_id(),
-        "node_name": str(runtime_config.get("node_name") or "匿名算力节点")[:100],
+        "node_name": cloud_node_name(),
     }
     code, body = _request(
         "POST", "/api/retrosyn/v1/node/anonymous-token", payload,
@@ -510,7 +556,12 @@ def ensure_anonymous_node_token() -> Dict[str, Any]:
 
 
 def ensure_node_token(force: bool = False) -> Dict[str, Any]:
-    """已登录且开启共享算力时，自动签发并绑定归属当前账号的节点令牌。"""
+    """已登录且开启共享算力时，自动签发并绑定归属当前账号的节点令牌。
+
+    - 已有旧版手动令牌：登录后以账号签发的托管令牌为准直接替换（手动令牌不再保留）。
+    - 已有匿名令牌（未登录时共享）：登录后换发托管令牌，贡献从此计入当前账号。
+    - 未登录时共享算力由 ensure_anonymous_node_token() 负责（不归属、不计积分）。
+    """
     if not _has_credential():
         return {"ok": False, "reason": "not_logged_in"}
     cfg = runtime_config.all_values()
@@ -526,15 +577,22 @@ def ensure_node_token(force: bool = False) -> Dict[str, Any]:
     current_token = str(cfg.get("provider_token") or "")
     managed = str(_kv("node_token") or "")
     node_id = str(_kv("node_id") or "")
-    if current_token and current_token != managed:
-        return {"ok": True, "mode": "manual", "reason": "已手动配置节点令牌"}
-    if current_token and managed and node_id:
+    # 节点令牌只由登录流程自动签发：若本地残留与托管令牌不一致的令牌（旧版手动填写），
+    # 以登录态签发的托管令牌为准覆盖，不接受任何手动令牌。
+    if current_token and current_token == managed and node_id:
         return {"ok": True, "mode": "managed", "node_public_id": node_id}
 
+    # 登录后从匿名算力换发账号托管令牌：清理匿名令牌标记，避免状态判定歧义
+    if _kv("anon_token"):
+        _del("anon_token")
+
     # 自动签发节点令牌（明文仅返回一次），立刻写入本机配置并让 provider_agent 重连
-    name = str(cfg.get("node_name") or "本机算力节点")[:100]
+    name = cloud_node_name()
     code, body = _api("/api/retrosyn/v1/provider-nodes", {"name": name}, method="POST")
     if code != 200:
+        if _is_missing_route(code, body):
+            _set_error("")
+            return {"ok": False, "reason": "unsupported", "message": "当前云端暂不支持自动签发节点，已跳过（不影响本地推理）"}
         msg = _msg(body) or f"签发节点令牌失败 HTTP {code}"
         _set_error(msg)
         return {"ok": False, "reason": "create_failed", "message": msg}
@@ -542,24 +600,17 @@ def ensure_node_token(force: bool = False) -> Dict[str, Any]:
     plain = str(data.get("nodeToken") or "")
     if not plain:
         return {"ok": False, "reason": "empty_token", "message": "服务器未返回节点令牌"}
-    runtime_config.set("provider_token", plain)
-    runtime_config.set("provider_server", base)
-    _set("node_token", plain)
-    _set("node_id", str(data.get("publicId") or ""))
+    public_id = str(data.get("publicId") or "")
+    _apply_node_token(plain, public_id, base)
     # 开启共享时同步打开服务端的节点共享开关
-    if cfg.get("provider_enabled"):
-        pid = str(data.get("publicId") or "")
-        if pid:
-            _api(
-                "/api/retrosyn/v1/provider-nodes/" + urllib.parse.quote(pid, safe=""),
-                {"sharedEnabled": True, "idleOnly": bool(cfg.get("provider_idle_only", True))},
-                method="PATCH",
-            )
-    from app.services import provider_agent
-
-    provider_agent.agent.reload()
+    if cfg.get("provider_enabled") and public_id:
+        _api(
+            "/api/retrosyn/v1/provider-nodes/" + urllib.parse.quote(public_id, safe=""),
+            {"sharedEnabled": True, "idleOnly": bool(cfg.get("provider_idle_only", True)), "maxConcurrency": int(cfg.get("provider_max_concurrency") or 1)},
+            method="PATCH",
+        )
     event_log.log_event("info", "cloud", f"已自动绑定云端算力节点：{name}")
-    return {"ok": True, "mode": "managed", "node_public_id": str(data.get("publicId") or "")}
+    return {"ok": True, "mode": "managed", "node_public_id": public_id}
 
 
 def register_local_device() -> Dict[str, Any]:
@@ -572,13 +623,13 @@ def register_local_device() -> Dict[str, Any]:
 
     if not _has_credential():
         return {"ok": False, "reason": "not_logged_in", "message": "请先在「云端账号」通过通用 oauth21 登录"}
-    cfg = runtime_config.all_values()
-    payload = {
-        "device_code": diagnostics.device_code(),
-        "name": str(cfg.get("node_name") or socket.gethostname())[:100],
-    }
+    payload = {"device_code": diagnostics.device_code(), "name": cloud_node_name()}
     code, body = _api("/api/retrosyn/v1/my-devices/register", payload, method="POST")
     if code != 200:
+        if _is_missing_route(code, body):
+            # 云端尚未升级（无该路由）：不影响登录与本地推理，只是设备列表暂不可用
+            _set_error("")
+            return {"ok": False, "reason": "unsupported", "message": "当前云端暂不支持本机设备自动登记，已跳过"}
         msg = _msg(body) or f"登记本机设备失败 HTTP {code}"
         _set_error(msg)
         return {"ok": False, "reason": "register_failed", "message": msg}
@@ -593,15 +644,8 @@ def register_local_device() -> Dict[str, Any]:
     })
     token = str(data.get("nodeToken") or "")
     if token:
-        # 首次登记签发的节点令牌与现有共享算力令牌保持一致，不覆盖用户手动填写的令牌
-        current = str(cfg.get("provider_token") or "")
-        if not current or current == str(_kv("anon_token") or ""):
-            runtime_config.set("provider_token", token)
-            runtime_config.set("provider_server", server())
-            _set("node_token", token)
-            _set("node_id", str(device.get("publicId") or ""))
-            from app.services import provider_agent
-            provider_agent.agent.reload()
+        # 登录流程自动签发并绑定节点令牌（不接受手动填写，直接以本次签发的托管令牌为准）
+        _apply_node_token(token, str(device.get("publicId") or ""), server())
     event_log.log_event("info", "cloud", f"本机模型设备已自动归属当前云端账号：{payload['name']}")
     return {"ok": True, "device": device, "public_id": str(device.get("publicId") or "")}
 
@@ -647,8 +691,11 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
     managed = str(_kv("node_token") or "")
     anon = str(_kv("anon_token") or "")
     current_token = str(cfg.get("provider_token") or "")
-    provider_bound = bool(current_token) and (current_token != managed or bool(node_id))
+    # 绑定态：登录签发的托管令牌（managed）或未登录申请的匿名令牌（anonymous）
+    managed = str(_kv("node_token") or "")
+    provider_bound = bool(current_token) and current_token == managed and bool(node_id)
     provider_anonymous = bool(anon) and current_token == anon
+    manual_legacy = bool(current_token) and current_token not in (managed, anon)
     ep = endpoint_discovery.last_result()
     try:
         from app.services import diagnostics
@@ -680,14 +727,17 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
         "last_error": _kv("error") or "",
         "auto_sync": bool(_kv("auto", True)),
         "node_public_id": node_id,
-        "provider_bound": provider_bound,
+        "provider_bound": provider_bound or provider_anonymous,
         "provider_anonymous": provider_anonymous,
-        "provider_bound_mode": ("anonymous" if provider_anonymous else ("managed" if managed and current_token == managed else ("manual" if current_token else "none"))),
+        "provider_bound_mode": (
+            "anonymous" if provider_anonymous
+            else ("managed" if provider_bound else ("legacy_manual" if manual_legacy else "none"))
+        ),
         "provider_enabled": bool(cfg.get("provider_enabled")),
         "provider_server_follow": bool(_kv("provider_follow", True)),
         "provider_server": cfg.get("provider_server") or "",
         "node_name": cfg.get("node_name") or "",
-        "local_only_notice": "未登录云端账号：本地推理可正常使用；允许匿名存在上报与匿名提供算力，但不记录具体用户与积分",
+        "local_only_notice": "未登录云端账号：本地推理可正常使用；可直接开启算力共享（匿名提供，不归属账号、不计积分）；登录后自动换发账号节点令牌，贡献与积分计入当前账号",
     }
 
 
@@ -711,6 +761,16 @@ def use_auto_server() -> Dict[str, Any]:
     return status(sync=False)
 
 
+def public_host() -> str:
+    """云端服务主机名（界面只展示可读名称，不展示完整地址/端口）。"""
+    try:
+        from urllib.parse import urlparse
+
+        return urlparse(server() or "").hostname or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def set_provider_server_follow(enabled: bool) -> Dict[str, Any]:
     """设置共享算力后台地址是否跟随云端账号地址（单一来源，消除地址冲突）。"""
     follow = bool(enabled)
@@ -732,6 +792,7 @@ def disable_node_sharing(base: str = "") -> Dict[str, Any]:
     node_id = str(_kv("node_id") or "")
     current = str(runtime_config.get("provider_token") or "")
     is_managed = bool(managed) and current == managed
+    is_anon = bool(str(_kv("anon_token") or "")) and current == str(_kv("anon_token") or "")
 
     # 1) 在令牌仍有效时释放全部在途社区任务（回队，不丢任务）
     provider_agent.agent.release_active("共享算力已关闭")
@@ -748,17 +809,17 @@ def disable_node_sharing(base: str = "") -> Dict[str, Any]:
             msg = _msg(body) or f"HTTP {code}"
             _set_error("关闭服务端节点共享失败：" + msg)
             event_log.log_event("warn", "cloud", f"关闭服务端节点共享失败：{msg}")
-    # 3) 撤销托管令牌与匿名令牌，停止本地代理
-    if is_managed:
-        runtime_config.set("provider_token", "")
-    if str(_kv("anon_token") or "") and str(runtime_config.get("provider_token") or "") == str(_kv("anon_token") or ""):
+    # 3) 撤销节点令牌与匿名令牌，停止本地代理
+    #    关闭共享等价于解除节点绑定（重新开启时自动重签）；匿名令牌一并清空，
+    #    不保留任何游离身份。
+    if current:
         runtime_config.set("provider_token", "")
     _del("node_token")
     _del("anon_token")
     _del("node_id")
     provider_agent.agent.reload()
-    event_log.log_event("info", "cloud", "共享算力已关闭，服务端节点共享与托管令牌已同步撤销")
-    return {"ok": True, "shared_enabled_cleared": bool(pid and is_managed)}
+    event_log.log_event("info", "cloud", "共享算力已关闭，服务端节点共享与节点令牌已同步撤销")
+    return {"ok": True, "shared_enabled_cleared": bool(pid and (is_managed or is_anon))}
 
 
 def adopt_tokens(
@@ -808,8 +869,15 @@ def adopt_tokens(
     _set("user", (_unwrap(body).get("user") or {}))
     _sync_provider_server(base)
     status(sync=True)
+    # 登录即自动签发：先登记本机设备（幂等，同设备码只更新归属），再确保节点令牌与节点 ID 就绪。
+    # 未开启共享算力时也要签发节点 ID（账号中心展示、后续开启共享直接复用），
+    # 因此这里强制 ensure_node_token(force=True)，与「登录就自动签发好」保持一致。
     reg = register_local_device()
-    node = ensure_node_token()
+    node = ensure_node_token(force=True)
+    if not node.get("ok") and not node.get("node_public_id"):
+        # 旧云端没有 provider-nodes 签发路由时，回退用设备登记返回的令牌（register 内部已写入 node_id）
+        node = {"ok": bool(reg.get("ok")), "mode": "managed" if reg.get("ok") else "none",
+                "node_public_id": str(_kv("node_id") or ""), "message": str(node.get("message") or "")}
     event_log.log_event("info", "cloud", f"已通过通用 oauth21 登录界面接入云端（{mode}），本机设备已自动归属当前账号")
     out = status(sync=False)
     out["node_binding"] = node
@@ -821,8 +889,11 @@ def logout(revoke: bool = True) -> Dict[str, Any]:
     access = str(_kv("access") or "")
     refresh = str(_kv("refresh") or "")
     base = server()
-    # 先对称关闭服务端共享开关并撤销托管节点令牌，再撤销登录令牌
-    if runtime_config.get("provider_enabled") or _kv("node_token"):
+    was_sharing = bool(runtime_config.get("provider_enabled"))
+    # 注销账号令牌：关闭服务端节点共享开关并撤销托管节点令牌，再撤销登录凭据。
+    # 退出登录后算力共享不中断：若原本开启共享，会清空账号令牌并按未登录规则
+    # 自动换发匿名算力令牌（不归属账号、不计积分）。
+    if was_sharing or _kv("node_token") or _kv("anon_token"):
         disable_node_sharing(base=base)
     if revoke and _kv("cookie"):
         _request(
@@ -838,11 +909,11 @@ def logout(revoke: bool = True) -> Dict[str, Any]:
     elif revoke and access:
         _request("POST", "/api/oauth2.1/revoke", {"token": refresh or access, "client_id": CLIENT_ID}, base=base, timeout=6.0)
     _clear_session("")
-    if runtime_config.get("provider_enabled"):
-        runtime_config.set("provider_enabled", False)
-        from app.services import provider_agent
-
-        provider_agent.agent.reload()
+    if was_sharing:
+        try:
+            ensure_anonymous_node_token()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("退出登录后换发匿名算力令牌失败: %s", exc)
     event_log.log_event("info", "cloud", "已退出云端账号，切换为仅本地模式")
     return status(sync=False)
 
@@ -865,10 +936,26 @@ def start() -> None:
             return
         try:
             sync_now()
+            # 待发队列重试：旧云端不支持节点上报（404）时 flush_pending 会直接返回，不产生额外请求风暴
+            try:
+                from app.services import diagnostics
+
+                if diagnostics.pending_count() > 0:
+                    diagnostics.flush_pending(limit=3)
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("待发队列刷新失败: %s", exc)
+            if _has_credential():
+                # 已登录：确保节点 ID 与托管令牌已自动签发（不要求先开启共享算力）
+                try:
+                    ensure_signed_in_node()
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("自动确保节点签发失败: %s", exc)
             if runtime_config.get("provider_enabled"):
                 if _has_credential():
+                    # 已登录：节点令牌由登录流程自动签发/续绑（贡献与积分计入当前账号）
                     ensure_node_token()
                 elif not str(runtime_config.get("provider_token") or "").strip():
+                    # 未登录：自动申请匿名算力令牌（只提供算力，不归属账号、不计积分）
                     ensure_anonymous_node_token()
         except Exception as exc:  # noqa: BLE001
             _set_error(f"自动同步异常：{type(exc).__name__}: {exc}")

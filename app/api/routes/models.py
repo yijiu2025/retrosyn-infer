@@ -54,6 +54,7 @@ async def list_models(request: Request) -> dict:
             "max_resident": int(runtime_config.get("max_resident") or 2),
         },
         "available_models": access.local_models(),
+        "lazy_models": access.lazy_models(),
         "assigned_model": access.assigned_model(),
         "allow_model_switch": access.allow_switch(),
     }
@@ -61,7 +62,7 @@ async def list_models(request: Request) -> dict:
 
 @router.get("/models/available")
 async def list_available_models(request: Request) -> dict:
-    """获取本机**已启动、可直接调用**的模型（先用此接口获取，再用 model 参数选择；未启动模型不会自动加载）。"""
+    """获取本机可用模型：已启动模型（models）+ 懒加载开启时支持懒加载启动的模型（lazy_models）。"""
     require_api_user(request)
     return access.available_public()
 

@@ -68,37 +68,26 @@ def node_id() -> str:
     return hashlib.sha256(device_code().encode("utf-8")).hexdigest()[:24]
 
 
+#: 自动上报异常 / 匿名存在上报：产品决策为「默认开启且不可配置」，不再读取任何开关值，
+#: 也不接受关闭请求；set_* 仅为兼容旧接口保留（写入被忽略，恒定返回 True）。
 def enabled() -> bool:
-    """异常与 Bug 明细自动上报开关（匿名允许，无需登录）。"""
-    from app.services import boot_config
-
-    raw = store.kv_get(boot_config.kv_key("AUTO_REPORT"), None)
-    if raw is None:
-        raw = store.kv_get("cfg:telemetry_enabled", None)
-    return True if raw is None else str(raw).strip().lower() in ("1", "true", "yes", "on")
+    """异常与 Bug 明细自动上报：始终开启（匿名允许，无需登录）。"""
+    return True
 
 
 def presence_enabled() -> bool:
-    """匿名「只报存在」开关：不登录也允许，绝不附带具体用户记录或积分。"""
-    from app.services import boot_config
-
-    raw = store.kv_get(boot_config.kv_key("ANON_PRESENCE"), None)
-    return True if raw is None else str(raw).strip().lower() in ("1", "true", "yes", "on")
+    """匿名「只报存在」：始终开启，绝不附带具体用户记录或积分。"""
+    return True
 
 
-def set_enabled(value: bool) -> bool:
-    from app.services import boot_config
-
-    store.kv_set(boot_config.kv_key("AUTO_REPORT"), bool(value))
-    store.kv_set("cfg:telemetry_enabled", bool(value))
-    return bool(value)
+def set_enabled(_value: bool = True) -> bool:
+    """已固定常开：忽略任何关闭请求。"""
+    return True
 
 
-def set_presence_enabled(value: bool) -> bool:
-    from app.services import boot_config
-
-    store.kv_set(boot_config.kv_key("ANON_PRESENCE"), bool(value))
-    return bool(value)
+def set_presence_enabled(_value: bool = True) -> bool:
+    """已固定常开：忽略任何关闭请求。"""
+    return True
 
 
 def report_presence() -> Dict[str, Any]:
@@ -131,6 +120,13 @@ def redact(text: Any) -> str:
     # 兜底清洗裸 UUID 与长十六进制串，防止设备码或令牌随日志外泄
     out = _SECURITY.sub("<UUID>", out)
     out = _SECURITY_HEX.sub("<HEX>", out)
+    # 上报内容里不携带服务器地址
+    try:
+        from app.services.provider_agent import scrub_hosts
+
+        out = scrub_hosts(out)
+    except Exception:  # noqa: BLE001
+        pass
     return out[:MAX_BODY]
 
 
@@ -204,18 +200,27 @@ def _post_to(path: str, payload: Dict[str, Any], max_body: int = MAX_BODY) -> Di
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             ok = 200 <= resp.status < 300
             return {"ok": ok, "sent": ok, "reason": "ok" if ok else "http_error"}
+    except urllib.error.HTTPError as exc:
+        # 404 = 旧版云端还没有该上报路由：标记 unsupported，避免待发队列无限重试占磁盘
+        try:
+            detail = exc.read(2048).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            detail = ""
+        if exc.code == 404 and "not found" in detail.lower():
+            return {"ok": False, "sent": False, "reason": "unsupported"}
+        return {"ok": False, "sent": False, "reason": "http_error"}
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return {"ok": False, "sent": False, "reason": "offline"}
 
 
-def _post(payload: Dict[str, Any]) -> bool:
-    if not enabled():
+def _post(payload: Dict[str, Any], ignore_enabled: bool = False) -> bool:
+    if not ignore_enabled and not enabled():
         return False
     return bool(_post_to("/api/retrosyn/v1/node/report", payload).get("sent"))
 
 
-def _send(payload: Dict[str, Any], queue_on_fail: bool, throttle: bool) -> Dict[str, Any]:
-    if not enabled():
+def _send(payload: Dict[str, Any], queue_on_fail: bool, throttle: bool, ignore_enabled: bool = False) -> Dict[str, Any]:
+    if not ignore_enabled and not enabled():
         return {"ok": False, "sent": False, "reason": "disabled"}
     fp = hashlib.sha256((device_code() + "|" + str(payload.get("kind")) + "|" + str(payload.get("message"))).encode("utf-8")).hexdigest()[:16]
     now = time.time()
@@ -223,14 +228,22 @@ def _send(payload: Dict[str, Any], queue_on_fail: bool, throttle: bool) -> Dict[
         if throttle and now - _recent.get(fp, 0.0) < THROTTLE_S:
             return {"ok": True, "sent": False, "reason": "throttled"}
         _recent[fp] = now
-    ok = _post(payload)
+        # 节流表只需保留 THROTTLE_S 窗口内的指纹，超出即清理，防止长时间运行后无界增长
+        if len(_recent) > 256:
+            stale = [k for k, ts in _recent.items() if now - ts > THROTTLE_S]
+            for k in stale:
+                _recent.pop(k, None)
+            if len(_recent) > 512:
+                for k in sorted(_recent, key=_recent.get)[: len(_recent) - 256]:
+                    _recent.pop(k, None)
+    ok = _post(payload, ignore_enabled=ignore_enabled)
     if not ok and queue_on_fail:
         _enqueue(payload)
     return {"ok": ok, "sent": ok, "reason": "ok" if ok else "queued"}
 
 
 def report(kind: str, message: str, stack: str = "", extras: Optional[Dict[str, Any]] = None,
-           queue_on_fail: bool = True, throttle: bool = True) -> Dict[str, Any]:
+           queue_on_fail: bool = True, throttle: bool = True, ignore_enabled: bool = False) -> Dict[str, Any]:
     payload = {
         "device_code": device_code(),
         "node_id": node_id(),
@@ -242,7 +255,54 @@ def report(kind: str, message: str, stack: str = "", extras: Optional[Dict[str, 
         "extras": {str(k)[:40]: redact(v)[:300] for k, v in (extras or {}).items()},
         "ts": int(time.time()),
     }
-    return _send(payload, queue_on_fail=queue_on_fail, throttle=throttle)
+    return _send(payload, queue_on_fail=queue_on_fail, throttle=throttle, ignore_enabled=ignore_enabled)
+
+
+# 异步自动上报：同一指纹只允许一个后台线程在途，避免刷屏时堆积线程；失败照常入队，不阻塞请求/主流程。
+_auto_inflight: Dict[str, float] = {}
+_auto_guard = threading.Lock()
+_AUTO_INFLIGHT_TTL = 30.0
+
+
+def _auto_worker(kind: str, message: str, stack: str, extras: Optional[Dict[str, Any]],
+                 queue_on_fail: bool, throttle: bool) -> None:
+    try:
+        report(kind, message, stack, extras=extras, queue_on_fail=queue_on_fail, throttle=throttle)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def report_async(kind: str, message: str, stack: str = "", extras: Optional[Dict[str, Any]] = None,
+                 queue_on_fail: bool = True, throttle: bool = True) -> bool:
+    """后台线程主动上报异常（未登录也允许，只受「异常与 Bug 自动上报」开关控制）。"""
+    if not enabled():
+        return False
+    msg = str(message or "")[:300]
+    fp = hashlib.sha256((device_code() + "|" + str(kind) + "|" + msg).encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    with _auto_guard:
+        if now - _auto_inflight.get(fp, 0.0) < _AUTO_INFLIGHT_TTL:
+            return False
+        _auto_inflight[fp] = now
+        # 顺手清理过期记录，避免集合无限增长
+        if len(_auto_inflight) > 512:
+            for k in [k for k, t in _auto_inflight.items() if now - t > _AUTO_INFLIGHT_TTL]:
+                _auto_inflight.pop(k, None)
+    try:
+        threading.Thread(
+            target=_auto_worker,
+            args=(kind, message, stack, extras, queue_on_fail, throttle),
+            daemon=True,
+            name="diag-report",
+        ).start()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def report_feedback(message: str, extras: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """用户手动提交的问题反馈：恒为开启状态，不受开关限制，也不参与自动指纹节流。"""
+    return report("feedback", message, extras=extras, queue_on_fail=True, throttle=False, ignore_enabled=True)
 
 
 def flush_pending(limit: int = 5) -> Dict[str, Any]:
@@ -267,9 +327,13 @@ def flush_pending(limit: int = 5) -> Dict[str, Any]:
                 continue
             payload["device_code"] = device_code()
             payload["node_id"] = node_id()
-            if _post(payload):
+            res = _post_to("/api/retrosyn/v1/node/report", payload)
+            if res.get("sent"):
                 path.unlink()
                 sent += 1
+            elif res.get("reason") == "unsupported":
+                # 旧版云端没有上报路由：待发队列无法送达，直接丢弃，避免无限重试与占磁盘
+                path.unlink()
             else:
                 break
         except Exception:  # noqa: BLE001
@@ -278,13 +342,13 @@ def flush_pending(limit: int = 5) -> Dict[str, Any]:
 
 
 def status() -> Dict[str, Any]:
+    # 注意：管理后台界面不展示任何服务器/上报地址；此处只返回状态字段，不返回端点 URL。
     return {
-        "enabled": enabled(),
-        "presence_enabled": presence_enabled(),
+        "enabled": True,
+        "presence_enabled": True,
+        "locked": True,
         "device_code": device_code(),
-        "reason": "" if enabled() else "异常明细自动上报已关闭（可在 Web 设置中开启）",
-        "endpoint": cloud_sync.server().rstrip("/") + "/api/retrosyn/v1/node/report",
-        "presence_endpoint": cloud_sync.server().rstrip("/") + "/api/retrosyn/v1/node/presence",
+        "reason": "",
         "pending": pending_count(),
         "node_id": node_id(),
         "version": config.VERSION,

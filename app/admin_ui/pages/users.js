@@ -29,7 +29,7 @@ export function paint(data) {
   }).join('') : '<tr><td colspan="8"><div class="empty">还没有 API Key，点击「新建 API Key」创建</div></td></tr>';
 
   const reveal = state._revealedKey ? '<div class="key-reveal"><div class="grow"><div class="small muted">新密钥（仅展示一次，请立即复制保存）</div><code>' + esc(state._revealedKey) + '</code></div>' +
-    '<button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '复制</button><button class="btn sm ghost" id="keyRevealedClose">收起</button></div>' : '';
+    '<button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '<span>复制</span></button><button class="btn sm ghost" id="keyRevealedClose">收起</button></div>' : '';
   const keyRequired = data.api_key_required !== false;
 
   box.innerHTML = '<div class="stats-strip">' +
@@ -40,7 +40,7 @@ export function paint(data) {
     '<div class="stat"><div class="stat-label">调用方式</div><div class="stat-big">Bearer</div><div class="stat-foot"><span>请求头携带 <code>Authorization</code></span></div></div></div>' +
     '<div class="card"><div class="card-head"><h3 class="card-title">Key 管理中心</h3><div class="btn-row">' +
       '<button class="btn ghost sm" data-nav="usage">查看用量明细 ' + icon('arrow') + '</button>' +
-      '<button class="btn primary" id="uNew">' + icon('plus') + '新建 API Key</button></div></div>' + reveal +
+      '<button class="btn primary" id="uNew">' + icon('plus') + '<span>新建 API Key</span></button></div></div>' + reveal +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>名称 / 密钥</th><th>状态</th><th class="num">每日配额</th><th>今日用量</th><th class="num">累计请求</th><th class="num">今日成功</th><th>最近使用</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 
   $('#keyRevealedClose')?.addEventListener('click', () => { state._revealedKey = ''; paint(data); });

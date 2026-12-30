@@ -16,6 +16,21 @@ export function isWindowsClient() {
   }
 }
 
+// 重启服务后轮询 /admin/api/auth/status（登录页即可访问），服务恢复后自动刷新页面
+export function reloadWhenServiceBack() {
+  let tries = 0;
+  const probe = async () => {
+    tries += 1;
+    try {
+      const r = await fetch('/admin/api/auth/status', { cache: 'no-store' });
+      if (r.ok) { location.reload(); return; }
+    } catch (e) { /* 服务重启中，继续等待 */ }
+    if (tries < 40) setTimeout(probe, 700);
+    else toast('服务重启较慢，请手动刷新页面', 'warn');
+  };
+  setTimeout(probe, 1500);
+}
+
 export function esc(s) {
   if (s === null || s === undefined) return '';
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -147,3 +162,10 @@ export const SNIPPET_TITLES = {
   js_fetch: 'JavaScript fetch',
   python: 'Python requests'
 };
+
+/* 接口示例占位符：后端返回的示例里不写死服务器地址，统一用 {base_url}；
+ * 界面展示继续保持占位符，只有用户点「复制」时才替换成当前来源地址（location.origin）。 */
+export function fillBaseUrl(text, base) {
+  const origin = base || (typeof location !== 'undefined' ? location.origin : '');
+  return String(text == null ? '' : text).replace(/\{base_url\}/g, origin || '');
+}

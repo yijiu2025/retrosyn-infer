@@ -199,13 +199,18 @@ RetroSyn 模型服务 · 便携版 v{version}
 
     print(f"便携包已生成：{out}（{files} 个源码/资源文件）")
     if make_zip:
-        zip_path = out.with_suffix(".zip")
+        # 注意：不能用 with_suffix(".zip")——目录名里的版本号（如 0.3.9）会被误当成扩展名替换
+        zip_path = out.parent / (out.name + ".zip")
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for item in out.rglob("*"):
                 if item.is_file():
-                    zf.write(item, item.relative_to(out.parent))
+                    # 更新包根必须是 app/main.py（self_update._apply_zip 校验），不能带顶层目录名
+                    zf.write(item, item.relative_to(out))
         digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        print(f"已打包：{zip_path}（sha256={digest[:16]}…）")
+        print(f"已打包：{zip_path}")
+        print(f"sha256={digest}")
+        print(f"发布：python ../scripts/update-endpoint.py <api_base> --release-version <版本> "
+              f"--release-notes \"...\" --release-url <下载地址> --release-sha256 {digest}")
 
 
 def main() -> None:

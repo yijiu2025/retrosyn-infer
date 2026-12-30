@@ -2,7 +2,7 @@
 import { $, $$, esc, num, fmtInt, fmtPct, fmtMs, fmtTime, fmtAgo, icon } from '../core/util.js';
 import { api } from '../core/api.js';
 import { state, renderIfChanged } from '../core/state.js';
-import { jobPill, barChart, hourBars, barItem, meterBar } from '../core/ui.js';
+import { jobPill, barChart, hourBars, barItem, meterBar, sourcePill, sourceLabel } from '../core/ui.js';
 
 const PERIODS = [['hour', '近 1 小时'], ['today', '今日'], ['7d', '7 天'], ['30d', '30 天']];
 const PERIOD_LABEL = Object.fromEntries(PERIODS);
@@ -55,12 +55,12 @@ export function paint(data) {
   const recent = data.recent || [];
   const recentRows = recent.length ? recent.map(r =>
     '<tr><td class="small muted">' + fmtTime(r.ts) + '</td><td>' + esc(r.user || 'local') + '</td><td>' + esc(r.model || '—') + '</td><td>' + esc(r.kind) + '</td>' +
-    '<td><span class="pill ' + (r.source === 'community' ? 'purple' : (r.source === 'sync' ? 'blue' : '')) + '">' + esc(r.source) + '</span></td>' +
+    '<td>' + sourcePill(r.source) + '</td>' +
     '<td>' + jobPill(r.status) + '</td><td class="num">' + fmtMs(r.duration_ms) + '</td><td class="err-text">' + esc(r.error || '') + '</td></tr>'
   ).join('') : '<tr><td colspan="8"><div class="empty">' + emptyText + '</div></td></tr>';
 
-  const groupTable = (title, rows) => '<div class="card"><div class="card-head"><h3 class="card-title">' + title + '</h3></div>' +
-    ((rows || []).length ? rows.map(r => barItem(r.key, r.count + ' 次 · 成功率 ' + fmtPct(r.success_rate), r.share, r.key === 'community' ? 'orange' : '')).join('') : '<div class="empty">' + emptyText + '</div>') + '</div>';
+  const groupTable = (title, rows, labelFn) => '<div class="card"><div class="card-head"><h3 class="card-title">' + title + '</h3></div>' +
+    ((rows || []).length ? rows.map(r => barItem(labelFn ? labelFn(r.key) : r.key, r.count + ' 次 · 成功率 ' + fmtPct(r.success_rate), r.share, r.key === 'community' ? 'orange' : '')).join('') : '<div class="empty">' + emptyText + '</div>') + '</div>';
 
   box.innerHTML = periodHtml + cards +
     '<div class="card"><div class="card-head"><h3 class="card-title">' + dailyTitle + '</h3><span class="card-sub">统计口径：' + PERIOD_LABEL[state.usagePeriod] + '（趋势含 ' + dailyDays + ' 天，含 0 请求日）</span></div>' + dailyHtml + '</div>' +
@@ -70,7 +70,7 @@ export function paint(data) {
     '<div class="card"><div class="card-head"><h3 class="card-title">模型明细</h3></div><div class="table-wrap"><table class="tbl"><thead><tr><th>模型</th><th class="num">请求</th><th class="num">成功</th><th class="num">失败</th><th class="num">成功率</th><th class="num">平均耗时</th><th>占比</th></tr></thead><tbody>' + byModelRows + '</tbody></table></div></div>' +
     '<div class="card"><div class="card-head"><h3 class="card-title">Key 使用次数</h3><button class="btn sm ghost" data-nav="users">Key 管理 ' + icon('arrow') + '</button></div>' +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>API Key</th><th class="num">当前周期</th><th class="num">今日</th><th class="num">累计调用</th><th class="num">累计成功</th><th>最近使用</th></tr></thead><tbody>' + byKeyRows + '</tbody></table></div></div>' +
-    '<div class="grid c2">' + groupTable('按类型', data.by_kind) + groupTable('按来源', data.by_source) + '</div>' +
+    '<div class="grid c2">' + groupTable('按类型', data.by_kind) + groupTable('按来源', data.by_source, sourceLabel) + '</div>' +
     '<div class="card"><div class="card-head"><h3 class="card-title">最近请求</h3></div><div class="table-wrap"><table class="tbl"><thead><tr><th>时间</th><th>用户</th><th>模型</th><th>类型</th><th>来源</th><th>状态</th><th class="num">耗时</th><th>错误</th></tr></thead><tbody>' + recentRows + '</tbody></table></div></div>';
 
   $$('[data-period]', box).forEach(btn => btn.addEventListener('click', () => {

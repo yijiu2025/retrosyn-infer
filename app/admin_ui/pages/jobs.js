@@ -2,7 +2,7 @@
 import { $, esc, num, hashStr, fmtMs, fmtDuration, fmtTime, toast, confirmDialog, openModal } from '../core/util.js';
 import { api } from '../core/api.js';
 import { state, loadPage, renderIfChanged } from '../core/state.js';
-import { JOB_STATUS, jobPill } from '../core/ui.js';
+import { JOB_STATUS, jobPill, sourcePill, sourceLabel, SOURCE_LABEL, SOURCE_HINT } from '../core/ui.js';
 
 export async function load() {
   const q = state.jobsFilter;
@@ -16,7 +16,7 @@ export const silent = load;
 function detailHtml(d) {
   const rows = [
     ['Job ID', d.job_id], ['状态', d.status], ['类型', d.kind], ['模型', d.model],
-    ['来源', d.source], ['创建时间', fmtTime(d.created_at)], ['开始时间', fmtTime(d.started_at)],
+    ['来源', d.source ? sourceLabel(d.source) + (SOURCE_HINT[d.source] ? '（' + SOURCE_HINT[d.source] + '）' : '') : ''], ['创建时间', fmtTime(d.created_at)], ['开始时间', fmtTime(d.started_at)],
     ['结束时间', fmtTime(d.finished_at)], ['启动耗时', fmtDuration(d.load_seconds)],
     ['错误码', d.error_code], ['错误信息', d.error]
   ];
@@ -43,7 +43,7 @@ export function paint() {
     if (j.status === 'queued' || j.status === 'running') actions += '<button class="btn sm danger" data-jact="cancel" data-id="' + esc(j.job_id) + '">取消</button> ';
     actions += '<button class="btn sm" data-jact="detail" data-id="' + esc(j.job_id) + '">详情</button>';
     return '<tr><td class="mono small">' + esc(j.job_id) + '</td><td>' + esc(j.kind) + '</td><td>' + esc(j.model) + '</td>' +
-      '<td><span class="pill ' + (j.source === 'community' ? 'purple' : '') + '">' + esc(j.source) + '</span></td><td>' + jobPill(j.status) + '</td>' +
+      '<td>' + sourcePill(j.source) + '</td><td>' + jobPill(j.status) + '</td>' +
       '<td class="small muted">' + esc(progress.phase || '') + ' ' + (j.status === 'running' ? num(progress.elapsed_s).toFixed(0) + 's' : '') + '</td>' +
       '<td class="num small">' + (j.finished_at && j.started_at ? fmtMs((j.finished_at - j.started_at) * 1000) : '—') + '</td>' +
       '<td class="num small">' + (j.load_seconds ? fmtDuration(j.load_seconds) : '—') + '</td>' +
@@ -56,8 +56,8 @@ export function paint() {
       '<option value="' + s + '" ' + (f.status === s ? 'selected' : '') + '>' + (JOB_STATUS[s] ? JOB_STATUS[s].label : s) + '</option>').join('') + '</select>' +
     '<select id="jbKind" class="w-kind"><option value="">全部类型</option>' + ['predict', 'search', 'feasibility', 'forward'].map(s =>
       '<option value="' + s + '" ' + (f.kind === s ? 'selected' : '') + '>' + s + '</option>').join('') + '</select>' +
-    '<select id="jbSource" class="w-source"><option value="">全部来源</option>' + ['sync', 'api', 'community'].map(s =>
-      '<option value="' + s + '" ' + (f.source === s ? 'selected' : '') + '>' + s + '</option>').join('') + '</select>' +
+    '<select id="jbSource" class="w-source" title="sync=同步调用 / api=异步作业 / community=社区任务"><option value="">全部来源</option>' + ['sync', 'api', 'community'].map(s =>
+      '<option value="' + s + '" ' + (f.source === s ? 'selected' : '') + '>' + esc(SOURCE_LABEL[s] || s) + '</option>').join('') + '</select>' +
     '<button class="btn sm" id="jbApply">筛选</button></div></div>' +
     '<div class="table-wrap"><table class="tbl"><thead><tr><th>Job ID</th><th>类型</th><th>模型</th><th>来源</th><th>状态</th><th>进度</th><th class="num">调用耗时</th><th class="num">启动耗时</th><th>创建时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 

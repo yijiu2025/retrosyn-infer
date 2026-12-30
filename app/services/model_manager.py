@@ -810,14 +810,17 @@ class ModelManager:
         idle_s = int(runtime_config.get("idle_unload_s") or 0)
         if idle_s <= 0:
             return
+        # 防御：空闲卸载依赖懒加载（正常保存路径已强制绑定），未开懒加载时绝不卸载
+        if not runtime_config.get("lazy_load"):
+            return
         now = time.time()
         with self._lock:
+            # 默认模型同样参与空闲卸载（空闲超过阈值且无在途任务即可卸载，下次请求由懒加载拉回）
             victims = [
                 s
                 for s in self._slots.values()
                 if s.state == "ready"
                 and s.inflight == 0
-                and s.spec.key != self._default_model()
                 and s.last_used_at
                 and now - s.last_used_at > idle_s
             ]

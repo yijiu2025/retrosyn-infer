@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from app import config
 from app.errors import AppError
-from app.services import access, catalog, event_log, model_manager, runtime_config, store, worker_client
+from app.services import access, catalog, event_log, hardware, model_manager, runtime_config, store, worker_client
 
 _WORKER_TIMEOUT_SYNC = 300.0
 _WORKER_TIMEOUT_SEARCH_EXTRA = 120.0
@@ -168,6 +168,14 @@ class _ModelQueue:
                     return pick
                 self._cond.wait(timeout=0.5)
 
+    def purge(self, job: Job) -> None:
+        """作业对象已被回收：清掉队列里对它的残留引用，避免继续占内存。"""
+        with self._cond:
+            self._high = [j for j in self._high if j is not job]
+            self._low = [j for j in self._low if j is not job]
+            if self._running is job:
+                self._running = None
+
     def mark_running(self, job: Optional[Job]) -> None:
         with self._cond:
             self._running = job
@@ -197,6 +205,9 @@ class JobManager:
         self._running: Dict[str, Optional[Job]] = {}
         self._prune_started = False
         self.preempt_hook: Optional[Callable[[Job], None]] = None
+        # 社区作业今日统计计数（日结时间戳 + 计数），替代长期保留 Job 对象，避免内存只增不减
+        self._comm_day = 0.0
+        self._comm_stats: Dict[str, int] = {"claimed": 0, "done": 0, "failed": 0}
 
     # ------------------------------------------------------------------ 内部
     def _set_running(self, model: str, job: Optional[Job]) -> None:
@@ -228,19 +239,68 @@ class JobManager:
 
         threading.Thread(target=_loop, name="job-prune", daemon=True).start()
 
+    #: 社区已完成作业最多保留条数（超过后按完成时间最旧的先清，防止一天跑满大量社区任务时内存持续增长）
+    COMMUNITY_KEEP_MAX = 200
+
+    def _comm_roll_locked(self) -> Dict[str, int]:
+        """跨天重置今日社区统计（调用方需持锁）。"""
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        if self._comm_day != midnight:
+            self._comm_day = midnight
+            self._comm_stats = {"claimed": 0, "done": 0, "failed": 0}
+        return self._comm_stats
+
+    def _comm_note(self, status: str) -> None:
+        with self._lock:
+            stats = self._comm_roll_locked()
+            if status == "done":
+                stats["done"] += 1
+            elif status == "failed":
+                stats["failed"] += 1
+            elif status == "cancelled":
+                stats["failed"] += 1
+
     def prune(self) -> None:
         ttl = config.job_ttl_s()
         cutoff = time.time() - ttl
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with self._lock:
+            # 社区作业：只看今日计数，不长期持有 Job 对象；
+            # 已完成且早于今日（或超出保留上限的最旧记录）直接回收。
             stale = [
                 jid
                 for jid, job in self._jobs.items()
                 if job.finished_at and job.finished_at < cutoff and job.source != "community"
             ]
-            for jid in stale:
+            comm_done = sorted(
+                (
+                    (job.finished_at or job.created_at or 0.0, jid, job)
+                    for jid, job in self._jobs.items()
+                    if job.source == "community" and job.status in ("done", "failed", "cancelled")
+                ),
+                key=lambda x: x[0],
+            )
+            drop_ids = set(stale)
+            # 跨天：把社区作业的累计计数保留在 _comm_stats，对象本身可安全回收
+            excess = len(comm_done) - self.COMMUNITY_KEEP_MAX
+            for ts, jid, job in comm_done:
+                if ts < midnight or excess > 0:
+                    drop_ids.add(jid)
+                    if excess > 0:
+                        excess -= 1
+            dropped: List[Job] = []
+            for jid in drop_ids:
                 job = self._jobs.pop(jid, None)
                 if job and job.client_request_id:
                     self._by_client_id.pop(job.client_request_id, None)
+                if job is not None:
+                    dropped.append(job)
+            queues = {m: self._queues[m] for m in {j.model for j in dropped if j.model in self._queues}}
+        # 锁外清理各模型队列里的残留引用（_ModelQueue 自带条件变量锁）
+        for job in dropped:
+            q = queues.get(job.model)
+            if q is not None:
+                q.purge(job)
 
     # ------------------------------------------------------------------ 提交
     def submit(
@@ -297,22 +357,33 @@ class JobManager:
         elif kind == "forward":
             raise AppError("社区任务仅支持逆合成模型，不支持独立正向预测", 403, "MODEL_NOT_REGISTERED")
         elif source == "community":
-            # 社区任务只能用本节点已注册（且硬件可运行）的模型，由后台按注册信息调度
+            # 社区任务：云端派单按「运行中模型优先、懒加载兜底」；这里放通本节点可运行的模型，
+            # 是否已加载与内存是否足够在 _execute 里统一判断（不够/加载失败走可重试上报）
             from app.services import provider_agent
 
             registered = provider_agent.agent.registered_models()
             if kind == "feasibility" and not preferred_model:
                 preferred_model = model_manager.manager.forward_owner()
-            if not preferred_model or preferred_model not in registered:
-                raise AppError(
-                    f"社区任务模型 {preferred_model or '(空)'} 不在本节点已注册模型中（注册：{', '.join(registered) or '无'}）",
-                    403,
-                    "MODEL_NOT_REGISTERED",
-                )
+            if not preferred_model:
+                raise AppError("社区任务缺少模型标识", 400, "MODEL_NOT_REGISTERED")
+            if preferred_model not in registered:
+                # 懒加载开启时允许派发到「已安装且硬件可运行」的模型，执行前按内存校验再加载
+                usable = set(registered)
+                try:
+                    if access.lazy_enabled():
+                        usable |= set(access.lazy_models())
+                except Exception:  # noqa: BLE001
+                    pass
+                if preferred_model not in usable:
+                    raise AppError(
+                        f"社区任务模型 {preferred_model} 不在本节点可运行模型中（注册：{', '.join(registered) or '无'}）",
+                        403,
+                        "MODEL_NOT_REGISTERED",
+                    )
             model_key = preferred_model
         else:
-            # 本地调用：model 参数须落在 GET /v1/models/available 返回的已启动模型内；
-            # 未启动模型直接报错，不自动加载。
+            # 本地调用：已启动模型直接执行；懒加载开启时支持懒加载启动的模型放通（作业执行前自动加载）；
+            # 懒加载关闭且没有已加载模型时由 access.resolve_model 直接报错。
             model_key = access.resolve_model(preferred_model, kind=kind)
         if model_key not in model_manager.manager.slots:
             raise AppError(f"未知模型：{model_key}（可选：{', '.join(catalog.reverse_keys())}）", 400, "UNKNOWN_MODEL")
@@ -341,6 +412,8 @@ class JobManager:
             self._jobs[jid] = job
             if client_request_id:
                 self._by_client_id[client_request_id] = jid
+            if source == "community":
+                self._comm_roll_locked()["claimed"] += 1
 
         q = self._queue(model_key)
         q.put(job)
@@ -373,6 +446,8 @@ class JobManager:
                 model_manager.manager.record_call(job.model, d_ms)
         except Exception:  # noqa: BLE001
             pass
+        if job.source == "community" and status in ("done", "failed", "cancelled"):
+            self._comm_note(status)
         try:
             store.record_usage(
                 model=job.model,
@@ -403,6 +478,13 @@ class JobManager:
         if job.wait_event:
             job.wait_event.set()
 
+    # 可预期的用户/环境错误码：只在本地事件日志留一条 warn，不算服务故障，不自动上报
+    _EXPECTED_FAIL_CODES = {
+        "MODEL_NOT_READY", "NO_READY_MODEL", "FORWARD_NOT_READY", "MODEL_BUSY",
+        "BAD_REQUEST", "BAD_KIND", "MISSING_SMILES", "MISSING_STEPS", "MISSING_REACTANTS",
+        "UNKNOWN_MODEL", "MODEL_NOT_REGISTERED", "MODEL_SWITCH_DISABLED",
+    }
+
     def _fail(self, job: Job, message: str, code: str) -> None:
         job.status = "failed"
         job.error = message
@@ -414,7 +496,8 @@ class JobManager:
         if job.wait_event:
             job.wait_event.set()
         if job.source != "community":
-            event_log.log_event("warn", "job", f"作业失败 {job.job_id[:8]}（{job.model} {job.kind}）：{message[:200]}")
+            level = "warn" if code in self._EXPECTED_FAIL_CODES else "error"
+            event_log.log_event(level, "job", f"作业失败 {job.job_id[:8]}（{job.model} {job.kind}）：{message[:200]}")
 
     def _execute(self, job: Job) -> None:
         manager = model_manager.manager
@@ -422,31 +505,55 @@ class JobManager:
         job.started_at = time.time()
         job.progress = {"phase": "准备执行", "percent": 1, "elapsed_s": 0}
         self._log(job, "info", f"开始执行 {job.kind}（模型 {job.model}）")
-        manager.acquire(job.model)
+        # 懒加载/占用判断需要把作业本身先计入 queued/running（在等待模型 worker 前即生效）；
+        # 真正占位在拿到模型前再 acquire，避免加载期间被空闲卸载或重复加载
+        acquired = False
         try:
             # 1) 模型未就绪：懒加载（或明确失败）
             if not manager.is_ready(job.model):
                 if not runtime_config.get("lazy_load"):
                     if job.kind == "forward":
                         raise AppError(
-                            "独立正向模型未就绪 —— 请在管理后台「正向模型」卡片点「加载」",
+                            "懒加载已关闭且独立正向模型未就绪 —— 请在管理后台加载，或开启懒加载后重试",
                             503,
                             "FORWARD_NOT_READY",
                         )
                     raise AppError(
-                        f"模型未就绪（{job.model} 当前未启动）—— "
-                        "请先 GET /v1/models/available 获取已启动的可用模型，或在管理后台加载该模型；"
-                        "未启动模型不会自动加载。",
+                        f"懒加载已关闭且模型 {job.model} 未启动 —— "
+                        "请先 GET /v1/models/available 确认可用模型，或在管理后台加载该模型后再调用。",
                         503,
                         "MODEL_NOT_READY",
                     )
                 job.progress = {"phase": f"等待加载模型 {job.model}", "percent": 5, "elapsed_s": round(time.time() - job.started_at, 1)}
                 event_log.log_event("info", "job", f"作业 {job.job_id[:8]} 需要加载模型 {job.model}（懒加载）")
+                # 社区任务：启动前先查内存/显存够不够，不够直接按可重试失败处理（不启动 worker）
+                if job.source == "community":
+                    try:
+                        hardware.assert_can_load(job.model, margin=bool(runtime_config.get("memory_guard")))
+                    except AppError as exc:
+                        job.error_code = "INSUFFICIENT_MEMORY"
+                        raise AppError(
+                            f"模型 {job.model} 启动前资源不足：{exc.message}",
+                            503,
+                            "INSUFFICIENT_MEMORY" if job.source == "community" else "MODEL_LOAD_FAILED",
+                        ) from exc
                 try:
                     manager.load(job.model, reason="lazy")
                 except AppError as exc:
-                    raise AppError(f"模型加载失败：{exc.message}", 503, "MODEL_LOAD_FAILED") from exc
+                    raise AppError(
+                        f"模型加载失败：{exc.message}",
+                        503,
+                        str(getattr(exc, "code", "") or "MODEL_LOAD_FAILED") if job.source == "community" else "MODEL_LOAD_FAILED",
+                    ) from exc
                 self._log(job, "info", f"模型 {job.model} 加载完成")
+                if job.kind == "feasibility" or (job.kind == "search" and job.params.get("use_forward_filter")):
+                    try:
+                        manager.ensure_forward_ready(job.model)
+                    except AppError as exc:
+                        raise AppError(f"正向模型加载失败：{exc.message}", 503, "FORWARD_NOT_READY") from exc
+
+            manager.acquire(job.model)
+            acquired = True
 
             if job.cancel_requested or job.preempted:
                 self._finish_cancelled(job)
@@ -538,11 +645,50 @@ class JobManager:
         except Exception as exc:  # noqa: BLE001
             self._fail(job, f"{type(exc).__name__}: {exc}", "INTERNAL")
         finally:
-            manager.release(job.model)
+            if acquired:
+                manager.release(job.model)
             job.finished_at = job.finished_at or time.time()
-            manager.touch(job.model)
+            if acquired:
+                manager.touch(job.model)
             if job.wait_event:
                 job.wait_event.set()
+            if job.source == "community":
+                # 社区任务执行完：后续没有同一模型的排队任务时主动卸载，避免白占内存/显存
+                self._maybe_unload_after_community(job)
+
+    def _model_has_pending(self, model: str) -> bool:
+        """该模型是否还有排队中的本地/社区作业（含尚未被 worker 取走的）。"""
+        with self._lock:
+            for j in self._jobs.values():
+                if j.model == model and j.status == "queued":
+                    return True
+        q = self._queues.get(model)
+        if q is not None and q.pending_count() > 0:
+            return True
+        return False
+
+    def _maybe_unload_after_community(self, job: Job) -> None:
+        """社区任务结束后的模型回收：没有后续同模型任务就卸载，防止长期占用。"""
+        model = job.model
+        try:
+            if not model or model == catalog.FORWARD_MODEL.key:
+                return
+            # 还有同模型任务（含本地任务）排队：继续常驻，避免反复加载
+            if self._model_has_pending(model):
+                return
+            slot = model_manager.manager.slots.get(model)
+            if slot is None or slot.state != "ready" or slot.pid is None:
+                return
+            # 有在途任务（正在执行）不能卸载；本地任务优先，正在执行的本地任务绝不打断
+            if int(getattr(slot, "inflight", 0) or 0) > 0:
+                return
+            running = self._queues.get(model).running_job() if self._queues.get(model) else None
+            if running is not None and running.status == "running":
+                return
+            event_log.log_event("info", "model", f"社区任务完成且无后续任务，自动卸载模型 {model} 释放占用")
+            model_manager.manager.unload(model)
+        except Exception as exc:  # noqa: BLE001
+            event_log.log_event("warn", "model", f"社区任务后卸载模型 {model} 失败：{exc}")
 
     # ------------------------------------------------------------------ 查询
     def get(self, job_id: str) -> Optional[Job]:
@@ -618,18 +764,13 @@ class JobManager:
             job.cancel_requested = True
 
     def community_stats_today(self) -> Dict[str, int]:
-        local_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        claimed = done = failed = 0
         with self._lock:
-            for job in self._jobs.values():
-                if job.source != "community" or job.created_at < local_midnight:
-                    continue
-                claimed += 1
-                if job.status == "done":
-                    done += 1
-                elif job.status == "failed":
-                    failed += 1
-        return {"claimed": claimed, "done": done, "failed": failed}
+            stats = self._comm_roll_locked()
+            out = dict(stats)
+            # 仍在队列中/执行中的社区任务也算「今日已接单」
+            pending = sum(1 for j in self._jobs.values() if j.source == "community" and j.status in ("queued", "running"))
+            out["claimed"] = max(out["claimed"], out["done"] + out["failed"] + pending)
+        return out
 
 
 jobs = JobManager()

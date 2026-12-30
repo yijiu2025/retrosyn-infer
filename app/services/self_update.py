@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from app import config
-from app.services import diagnostics, endpoint_discovery
+from app.services import diagnostics, endpoint_discovery, event_log
 
 MANAGED_DIRS = ("app", "core", "guide", "scripts")
 MANAGED_FILES = ("start.bat", "start.sh", "requirements.txt", "README.md")
@@ -149,6 +149,140 @@ def _validate_url(url: str) -> None:
     raise ValueError("更新包地址必须为 https 或本机回环地址")
 
 
+#: GitHub 下载地址的国内加速镜像（按序回退）：直接拼接原始 URL 转发
+#: 仅保留实测可用的镜像；ghfast.top 实测不可达，已移除。
+GH_MIRRORS = (
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+)
+#: GitHub 资源域名 → 对应 jsDelivr 无法转发 release 资产，仅镜像前缀可用
+_GITHUB_HOSTS = ("github.com", "objects.githubusercontent.com", "githubusercontent.com")
+
+
+def candidate_urls(url: str) -> list[str]:
+    """为更新包地址生成候选下载列表：原始地址优先，GitHub 资源追加国内加速镜像。
+
+    非 GitHub 地址（如自有服务器）只返回原始地址；镜像仅在原始地址失败时依次尝试。
+    """
+    raw = str(url or "").strip()
+    out = [raw] if raw else []
+    p = urllib.parse.urlparse(raw)
+    host = (p.hostname or "").lower()
+    if raw and any(host == h or host.endswith("." + h) for h in _GITHUB_HOSTS):
+        for prefix in GH_MIRRORS:
+            cand = prefix.rstrip("/") + "/" + raw
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 定时检查更新（只发现并提示，绝不自动安装）
+# ---------------------------------------------------------------------------
+CHECK_INTERVAL_S = 6 * 3600  # 每 6 小时检查一次
+_check_started = False
+_check_state: Dict[str, Any] = {
+    "checked_at": 0.0,
+    "latest": "",
+    "update_available": False,
+    "force": False,
+    "notes": "",
+    "download_url": "",
+    "published_at": "",
+    "offline": False,
+    "source": "",
+}
+_check_lock = threading.Lock()
+
+
+def _ver_tuple(v: str) -> tuple[int, int, int]:
+    parts: list[int] = []
+    for piece in str(v or "").strip().lstrip("vV").split("."):
+        num = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(num or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def check_info(force: bool = False) -> Dict[str, Any]:
+    """检查是否有新版本（不安装）。结果同时用于后台定时检查与 /update/check 接口。"""
+    res = endpoint_discovery.fetch(force=force) if force else endpoint_discovery.snapshot()
+    rel = res.get("release") or {}
+    latest = str(rel.get("version") or "").strip()
+    current = str(config.VERSION)
+    available = bool(latest) and _ver_tuple(latest) > _ver_tuple(current)
+    min_ver = str(rel.get("min_version") or "").strip()
+    force_update = bool(rel.get("force")) or (bool(min_ver) and _ver_tuple(current) < _ver_tuple(min_ver))
+    info = {
+        "ok": True,
+        "current": current,
+        "latest": latest or current,
+        "update_available": available,
+        "force": bool(available and force_update),
+        "published_at": str(rel.get("published_at") or ""),
+        "notes": str(rel.get("notes") or ""),
+        "download_url": str(rel.get("download_url") or rel.get("url") or ""),
+        "sha256": str(rel.get("sha256") or "").lower(),
+        "can_auto_update": bool(rel.get("download_url") or rel.get("url")),
+        "channel": str(rel.get("channel") or "stable"),
+        "source": res.get("source") or "",
+        "offline": not res.get("ok"),
+        "mirrors": candidate_urls(str(rel.get("download_url") or rel.get("url") or "")),
+    }
+    with _check_lock:
+        _check_state.update({
+            "checked_at": time.time(),
+            "latest": info["latest"],
+            "update_available": available,
+            "force": info["force"],
+            "notes": info["notes"],
+            "download_url": info["download_url"],
+            "published_at": info["published_at"],
+            "offline": info["offline"],
+            "source": info["source"],
+        })
+    return info
+
+
+def check_state() -> Dict[str, Any]:
+    """最近一次后台定时检查的结果（前端轮询用，不触发网络请求）。"""
+    with _check_lock:
+        return dict(_check_state)
+
+
+def start_checker() -> None:
+    """后台线程定时检查更新；发现新版本时写一条事件日志，供前端轮询后弹出更新提示。"""
+    global _check_started
+    with _check_lock:
+        if _check_started:
+            return
+        _check_started = True
+
+    def _run() -> None:
+        # 启动后先等 gateway 初始化完成，再错开首轮检查
+        time.sleep(8.0)
+        while True:
+            try:
+                prev = check_state()
+                info = check_info(force=True)
+                if info.get("update_available") and (not prev.get("update_available") or prev.get("latest") != info.get("latest")):
+                    event_log.log_event("info", "update", f"发现新版本 v{info['latest']}（当前 v{info['current']}），可在后台确认后更新")
+            except Exception as exc:  # noqa: BLE001
+                _log_warning(f"定时检查更新异常: {exc}")
+            time.sleep(CHECK_INTERVAL_S)
+
+    threading.Thread(target=_run, name="self-update-checker", daemon=True).start()
+
+
+def _log_warning(msg: str) -> None:
+    try:
+        import logging
+        logging.getLogger(__name__).warning(msg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _backup(tag: str) -> Path:
     dst = update_dir() / ("backup_" + tag)
     if dst.exists():
@@ -204,34 +338,68 @@ def _apply_zip(zip_path: Path) -> None:
                 shutil.copyfileobj(src, dst)
 
 
-def _download(url: str, target: Path, expected_sha256: str) -> None:
+def _download_one(url: str, tmp: Path, expected_sha256: str) -> None:
+    """从单个候选地址下载到临时文件；失败抛异常由调用方换下一个源。"""
     req = urllib.request.Request(url, headers={"User-Agent": "RetroSyn-Updater/" + config.VERSION})
     digest = hashlib.sha256()
     total = 0
-    tmp = target.with_suffix(".zip.part")
-    try:
-        with urllib.request.urlopen(req, timeout=60.0) as resp, open(tmp, "wb") as out:
-            length = int(resp.headers.get("Content-Length") or 0)
-            if length > MAX_DOWNLOAD:
+    with urllib.request.urlopen(req, timeout=60.0) as resp, open(tmp, "wb") as out:
+        length = int(resp.headers.get("Content-Length") or 0)
+        if length > MAX_DOWNLOAD:
+            raise ValueError("更新包超过 8GB 上限")
+        while True:
+            _check_cancel()
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_DOWNLOAD:
                 raise ValueError("更新包超过 8GB 上限")
-            while True:
-                _check_cancel()
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_DOWNLOAD:
-                    raise ValueError("更新包超过 8GB 上限")
-                digest.update(chunk)
-                out.write(chunk)
-                pct = min(55, int(total / length * 55)) if length else 25
-                _save_state("downloading", pct, f"正在下载更新包（{total // 1024 // 1024} MB）")
-        _check_cancel()
-        actual = digest.hexdigest()
-        if expected_sha256 and actual != expected_sha256:
-            raise ValueError("更新包 SHA-256 校验失败，已中止")
-        os.replace(tmp, target)
-        _save_state("downloading", 60, "校验通过，准备备份当前版本")
+            digest.update(chunk)
+            out.write(chunk)
+            pct = min(55, int(total / length * 55)) if length else 25
+            _save_state("downloading", pct, f"正在下载更新包（{total // 1024 // 1024} MB）")
+    _check_cancel()
+    actual = digest.hexdigest()
+    if expected_sha256 and actual != expected_sha256:
+        raise ValueError("更新包 SHA-256 校验失败，已中止")
+
+
+def _download(url: str, target: Path, expected_sha256: str) -> None:
+    """按候选源依次尝试下载更新包；GitHub 地址自动追加国内加速镜像回退。
+
+    只有全部源都失败才抛异常；单个源失败（超时/403/校验失败）自动换下一个。
+    """
+    tmp = target.with_suffix(".zip.part")
+    cands = candidate_urls(url)
+    last_err: Optional[Exception] = None
+    tried: list[str] = []
+    try:
+        for i, cand in enumerate(cands):
+            try:
+                _validate_url(cand)
+                if len(cands) > 1:
+                    _save_state("downloading", 1, f"正在下载更新包（第 {i + 1}/{len(cands)} 个源）")
+                _download_one(cand, tmp, expected_sha256)
+                if len(cands) > 1:
+                    event_log.log_event("info", "update", f"更新包已从第 {i + 1} 个源下载成功")
+                os.replace(tmp, target)
+                _save_state("downloading", 60, "校验通过，准备备份当前版本")
+                return
+            except UpdateCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                tried.append((urllib.parse.urlparse(cand).hostname or "?"))
+                last_err = exc
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                continue
+        if len(cands) > 1:
+            raise RuntimeError(f"全部 {len(cands)} 个下载源均失败（{', '.join(tried)}）：{type(last_err).__name__}: {last_err}")
+        raise last_err if last_err is not None else RuntimeError("没有可用的下载地址")
     finally:
         if tmp.exists():
             try:

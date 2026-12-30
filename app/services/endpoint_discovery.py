@@ -20,15 +20,33 @@ from typing import Any, Dict
 
 from app.services import store
 
+#: 多源按序尝试。
+#: 顺序原则：**实时源的优先，CDN 缓存滞后的靠后**——
+#: - GitHub Pages（发布即构建，分钟级生效，实测最稳定）、raw 直连（海外最快）；
+#: - jsDelivr 各边缘节点（对 `@main` 分支存在边缘缓存滞后，作为兜底仍保留）；
+#: - ghproxy 类加速镜像（转发 raw 内容实时，但可能被国内网络拦截/限速，放最后）。
 ENDPOINT_URLS = [
     "https://yijiu2025.github.io/retrosyn/endpoint.json",
     "https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
+    "https://fastly.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
+    "https://testingcf.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
+    "https://gcore.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
     "https://cdn.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
+    "https://ghproxy.net/https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
 ]
 CACHE_TTL_S = 300.0
-#: 单源 HTTP 超时：三个源串行最坏约 3×3.5s ≈ 10.5s，低于管理后台前端 12s 默认请求超时
+#: 单源 HTTP 超时：主源优先，兜底源靠后，全部失败最坏约 8×3.5s
 HTTP_TIMEOUT_S = 3.5
 KV_CACHE = "cloud:endpoint_cache"
+
+#: 已知 CDN 边缘缓存滞后的源前缀：不允许被「上次成功源优先」提升到首位，
+#: 避免它们长期压住实时源、让更新检查看不到新的 release 段。
+_LAGGING_SOURCE_HINTS = ("jsdelivr.net",)
+
+
+def _is_lagging_source(url: str) -> bool:
+    return any(h in str(url or "") for h in _LAGGING_SOURCE_HINTS)
 
 _lock = threading.RLock()
 #: 仅网络抓取使用；`last_result()` / `cached()` / `snapshot()` 读取时绝不等待它
@@ -129,10 +147,23 @@ def fetch(force: bool = False) -> Dict[str, Any]:
             if not force and _last_result and now - _last_fetch_at < CACHE_TTL_S:
                 return dict(_last_result)
         errors = []
-        for url in ENDPOINT_URLS:
+        # 上次成功的源优先（国内镜像通常稳定命中同一节点），其余按默认顺序兜底。
+        # 但只对「来源不在滞后黑名单」时提升：jsDelivr 各边缘对 @main 缓存滞后明显，
+        # 若上次命中过它，继续把它放首位会一直拿到旧 endpoint.json（无 release 段）。
+        order = list(ENDPOINT_URLS)
+        prev_ok = str((_last_result or {}).get("source") or "")
+        if prev_ok in order and not _is_lagging_source(prev_ok):
+            order.remove(prev_ok)
+            order.insert(0, prev_ok)
+        # 陈旧兜底：记录「内容缺 release 段」的第一个可用源；优先返回有 release 的实时源
+        stale_fallback: Dict[str, Any] | None = None
+        for url in order:
             try:
-                # 分钟级 query 绕过 GitHub Pages / raw 的 5 分钟 CDN 缓存，不影响内容语义
-                target = url + ("?t=" + str(int(now // 60)) if "github.io" in url or "raw.githubusercontent.com" in url else "")
+                # 分钟级 query 绕过 GitHub Pages / raw / jsDelivr 的 CDN 缓存，不影响内容语义
+                target = url + ("?t=" + str(int(now // 60)) if (
+                    "github.io" in url or "raw.githubusercontent.com" in url
+                    or "jsdelivr.net" in url or "ghproxy.net" in url or "gh-proxy.com" in url
+                ) else "")
                 req = urllib.request.Request(
                     target,
                     headers={"Accept": "application/json", "Cache-Control": "no-cache"},
@@ -161,6 +192,13 @@ def fetch(force: bool = False) -> Dict[str, Any]:
                     "release": cfg["release"],
                     "errors": errors,
                 }
+                if not cfg["release"]:
+                    # 该源缺少 release 段（典型为 CDN 边缘缓存滞后）：记为兜底并继续尝试后续源；
+                    # 若后面有带 release 的实时源就直接返回它。
+                    if stale_fallback is None:
+                        stale_fallback = result
+                    errors.append(f"{url}: stale(no release)")
+                    continue
                 with _lock:
                     _last_fetch_at = time.time()
                     _last_result = result
@@ -171,6 +209,16 @@ def fetch(force: bool = False) -> Dict[str, Any]:
                 return dict(result)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{url}: {type(exc).__name__}")
+        if stale_fallback is not None:
+            # 所有可用源都缺 release（或后续源全部失败）：用陈旧兜底（地址配置仍可用）
+            with _lock:
+                _last_fetch_at = time.time()
+                _last_result = stale_fallback
+            try:
+                store.kv_set(KV_CACHE, stale_fallback["config"])
+            except Exception:  # noqa: BLE001
+                pass
+            return dict(stale_fallback)
         result = _result_from_cache(errors)
         with _lock:
             _last_result = result

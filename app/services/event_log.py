@@ -10,6 +10,16 @@ from typing import List
 from app.services import store
 
 
+def _auto_report_error(source: str, message: str) -> None:
+    """错误事件自动上报（异步、脱敏、按指纹节流）；任何异常都吞掉，绝不影响日志本身。"""
+    try:
+        from app.services import diagnostics
+
+        diagnostics.report_async("error", message, extras={"source": source})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def log_event(level: str, source: str, message: str) -> None:
     level = (level or "info").lower()
     try:
@@ -20,6 +30,9 @@ def log_event(level: str, source: str, message: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] [{level.upper()}] [{source}] {message}", flush=True)
     except Exception:
         pass
+    # 仅 error / critical 主动上报；info / warn（如连接退避、作业外部取消）不打扰服务器
+    if level in ("error", "critical"):
+        _auto_report_error(source, message)
 
 
 class _EventLogHandler(logging.Handler):
@@ -29,7 +42,10 @@ class _EventLogHandler(logging.Handler):
         try:
             if record.levelno < logging.WARNING:
                 return
-            store.add_event(record.levelname.lower(), "python", self.format(record))
+            msg = self.format(record)
+            store.add_event(record.levelname.lower(), "python", msg)
+            if record.levelno >= logging.ERROR:
+                _auto_report_error("python", msg)
         except Exception:
             pass
 

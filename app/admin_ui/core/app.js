@@ -1,11 +1,12 @@
 /* 管理后台入口：路由注册、鉴权门、全局动作与通用 oauth21 登录 */
-import { $, $$, esc, icon, toast, openModal, closeModal, setModalCloseHook, copyText } from './util.js';
+import { $, $$, esc, icon, toast, openModal, closeModal, setModalCloseHook, copyText, fillBaseUrl, SNIPPET_TITLES } from './util.js';
 import { api, getToken, setToken, showGate, hideGate, isGateSetup } from './api.js';
-import { state, setPages, navigate, refreshCloudStatus, updateCloudTopbar, installPointerGuards } from './state.js';
-import { checkUpdate, showUpdateModal } from './update.js';
+import { state, setPages, navigate, refreshCloudStatus, updateCloudTopbar, updateCloudNotice, installPointerGuards } from './state.js';
+import { checkUpdate, showUpdateModal, startUpdateNotify } from './update.js';
 import * as overview from '../pages/overview.js';
 import * as usage from '../pages/usage.js';
 import * as models from '../pages/models.js';
+import * as install from '../pages/install.js';
 import * as jobs from '../pages/jobs.js';
 import * as account from '../pages/account.js';
 import * as provider from '../pages/provider.js';
@@ -16,7 +17,7 @@ import * as logs from '../pages/logs.js';
 import * as settings from '../pages/settings.js';
 
 setPages({
-  overview, usage, models, jobs, account, provider, access, users, docs, logs, settings
+  overview, usage, models, install, jobs, account, provider, access, users, docs, logs, settings
 });
 
 let ssoHandler = null;
@@ -85,7 +86,7 @@ function openCloudLogin() {
 function showDefaultKeyModal(key) {
   openModal('默认 API Key 已创建',
     '<p class="row"><span class="grow">管理密码已生效。已自动创建一把默认 API Key（仅展示这一次），可直接填到客户端；也可在「Key 管理中心」随时新建或轮换。</span></p>' +
-    '<div class="key-reveal"><div class="grow"><code>' + esc(key) + '</code></div><button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '复制</button></div>' +
+    '<div class="key-reveal"><div class="grow"><code>' + esc(key) + '</code></div><button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '<span>复制</span></button></div>' +
     '<div class="small muted">调用记录会按 Key 计入「用量统计」。</div>',
     '<button class="btn primary" data-nav="users">前往 Key 管理中心</button>');
   state._revealedKey = key;
@@ -100,7 +101,7 @@ function bindEvents() {
     if (info.update_available) showUpdateModal(info);
     else toast('当前已是最新版本', 'ok');
   });
-  $('#topCloud').addEventListener('click', () => navigate('account'));
+  $('#topAccount').addEventListener('click', () => navigate('account'));
   $('#modalClose').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target === $('#modal')) closeModal(); });
 
@@ -135,6 +136,11 @@ function bindEvents() {
 
   document.addEventListener('click', e => {
     if (e.target.closest('[data-modal-close]')) { closeModal(); return; }
+    if (e.target.closest('#cloudNoticeClose')) {
+      state.cloudNoticeDismissed = true;
+      updateCloudNotice();
+      return;
+    }
     const nav = e.target.closest('[data-nav]');
     if (nav) { closeModal(); navigate(nav.getAttribute('data-nav')); return; }
     const g = e.target.closest('[data-global]');
@@ -145,8 +151,16 @@ function bindEvents() {
     else if (act === 'copy-input') {
       const input = g.closest('.copy-box')?.querySelector('input');
       if (input) copyText(input.value, '已复制');
+    } else if (act === 'copy-endpoint') {
+      // 界面不展示地址；复制时再注入当前来源地址
+      const url = g.getAttribute('data-url') || (location.origin.replace(/\/+$/, '') + '/');
+      copyText(url, '接口地址已复制');
     } else if (act === 'copy-access-curl') {
-      copyText(((state.data.access || {}).snippets || {}).curl_infer || '', '示例已复制');
+      copyText(fillBaseUrl(((state.data.access || {}).snippets || {}).curl_infer || '', location.origin), '示例已复制');
+    } else if (act === 'copy-code') {
+      // 通用代码示例复制：展示文本保持占位符，复制时替换为当前地址
+      const tpl = g.getAttribute('data-copy-text') || '';
+      copyText(fillBaseUrl(tpl, location.origin), '示例已复制');
     } else if (act === 'copy-revealed') {
       copyText(state._revealedKey || '', '密钥已复制');
     } else if (act === 'reload') location.reload();
@@ -174,6 +188,7 @@ async function boot() {
   }
   if (who && who.version) $('#brandVersion').textContent = who.version;
   checkUpdate();
+  startUpdateNotify();
   refreshCloudStatus();
   const urlPage = new URLSearchParams(location.search).get('page');
   const saved = state.nav.page || localStorage.getItem('rs_admin_page');

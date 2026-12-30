@@ -69,6 +69,7 @@ def _run_sync(
             "job_id": job.job_id,
             "status": job.status,
             "available_models": access.local_models(),
+            "lazy_models": access.lazy_models(),
         }
         raise err
     result = job.result
@@ -123,8 +124,8 @@ def infer_sync(body: Dict[str, Any], request: Request) -> dict:
     """统一推理入口：单步 / 多步 / 正向预测 / 路线可行性共用同一 API，用 mode 与参数区分。
 
     请求体：`{model?, mode?: "predict"|"search"|"feasibility"|"forward", ...}`
-    先调 `GET /v1/models/available` 获取已启动模型，再用 `model` 参数选择其中之一；
-    请求未启动模型直接报错，不会自动加载。
+    先调 `GET /v1/models/available` 获取可用模型，再用 `model` 参数选择其中之一；
+    开启懒加载时未启动但可运行模型会在入队后自动加载，关闭时未启动模型直接报错。
     不传 `mode` 时按参数自动判定（steps → feasibility；仅 reactants → forward；
     reactants + smiles → feasibility；带搜索参数 → search；否则 predict）。
     返回统一信封：`{ok, mode, model, job_id, elapsed_ms, call_ms, queue_ms, load_seconds, result}`。

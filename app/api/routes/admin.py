@@ -390,6 +390,8 @@ def models() -> dict:
         "recommended_primary": rec["recommended_primary"],
         "runnable_models": rec["runnable_models"],
         "available_models": access_policy.local_models(),
+        "lazy_models": access_policy.lazy_models(),
+        "lazy_load": access_policy.lazy_enabled(),
         "assigned_model": access_policy.assigned_model(),
         "allow_model_switch": access_policy.allow_switch(),
         "registered_models": provider_agent.agent.registered_models(),
@@ -498,20 +500,20 @@ def unload_forward(key: str) -> dict:
 _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "default_model": {"label": "默认模型", "desc": "请求未带 model 参数时使用的模型", "group": "model", "type": "select"},
     "preload_models": {"label": "启动时预加载", "desc": "网关启动时自动加载的模型（all=全部已安装，none=不预加载）", "group": "model", "type": "multi"},
-    "lazy_load": {"label": "懒加载", "desc": "默认关闭：请求未启动模型直接报错，不自动加载；仅管理员在后台手动加载", "group": "model", "type": "bool"},
+    "lazy_load": {"label": "懒加载", "desc": "开启后：请求未启动但已安装且硬件可运行的模型时，入队后自动加载再执行；关闭后：请求未启动模型直接报错，且空闲卸载同步关闭", "group": "model", "type": "bool"},
     "max_resident": {"label": "最大常驻逆合成模型数", "desc": "默认 3（三个逆合成模型可同时常驻，独立正向进程不占名额）；四模型同时驻留仍需内存/显存足够", "group": "model", "type": "int", "min": 1, "max": 5},
-    "idle_unload_s": {"label": "空闲卸载（秒）", "desc": "0 = 不自动卸载", "group": "model", "type": "int", "min": 0, "max": 86400},
+    "idle_unload_s": {"label": "空闲卸载（秒）", "desc": "0 = 不自动卸载；设为大于 0 会自动开启懒加载（卸载后由下次请求自动拉回，默认模型同样适用）", "group": "model", "type": "int", "min": 0, "max": 86400},
     "memory_guard": {"label": "严格内存守卫", "desc": "加载前预判内存与显存；关闭时仍按裸峰值硬拦，仅不额外预留安全余量", "group": "model", "type": "bool"},
     "local_models": {"label": "本机可调用模型", "desc": "允许本地调用方使用的模型（空=按设备硬件自动推荐）；不可切换模型时以此为准", "group": "model", "type": "multi"},
-    "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的已启动模型间用 model 参数选择；未启动模型仍直接报错，加载/卸载仅限后台", "group": "model", "type": "bool"},
-    "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：所有 /v1 请求（含本机）必须携带有效 API Key，用量归属到对应 Key；关闭后仅本机可匿名调用", "group": "auth", "type": "bool"},
-    "node_name": {"label": "节点名称", "desc": "共享算力展示名（默认主机名）", "group": "provider", "type": "str"},
-    "provider_enabled": {"label": "启用共享算力", "desc": "开启后向后台上报并领取社区任务（不影响本地 API）", "group": "provider", "type": "bool"},
+    "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的可用模型间用 model 参数选择（已启动模型，以及懒加载开启时支持懒加载的模型）；加载/卸载仍仅限后台", "group": "model", "type": "bool"},
+    "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：本地直连 /v1 请求必须携带有效 API Key；关闭后仅本机可匿名调用。共享算力节点使用自签发节点令牌，不需要 API Key", "group": "auth", "type": "bool"},
+    "node_name": {"label": "节点名称", "desc": "由系统统一分配（主机名），不支持自定义", "group": "provider", "type": "str", "readonly": True},
+    "provider_enabled": {"label": "启用共享算力", "desc": "开启后向后台轮询领取任务并主动上报运行中 / 支持懒加载的模型（不影响本地 API）", "group": "provider", "type": "bool"},
     "provider_server": {"label": "后台服务器地址", "desc": "后台根地址（不含 /api）；登录云端账号时自动跟随云端地址", "group": "provider", "type": "str"},
-    "provider_token": {"label": "Provider Token", "desc": "后台下发的算力节点令牌（留空表示不修改）", "group": "provider", "type": "secret"},
+    "provider_token": {"label": "Provider Token", "desc": "由云端登录流程自动签发（nsk_ 节点令牌），界面不展示、不可手动填写", "group": "provider", "type": "secret", "internal": True},
     "provider_idle_only": {"label": "仅空闲时接单", "desc": "本地有作业或模型加载中时不领取社区任务", "group": "provider", "type": "bool"},
-    "provider_models": {"label": "注册上报的模型", "desc": "向共享服务端注册的模型（空 = 按硬件推荐自动注册）；只上报已安装且硬件可运行的模型，服务端据此调度", "group": "provider", "type": "multi"},
-    "provider_max_concurrency": {"label": "社区任务并发上限", "desc": "同时执行的社区任务数（建议 1）", "group": "provider", "type": "int", "min": 1, "max": 4},
+    "provider_models": {"label": "注册上报的模型", "desc": "向共享服务端注册的模型（空 = 按硬件推荐自动注册）；上报「运行中」与「支持懒加载」的模型，服务端据此调度", "group": "provider", "type": "multi"},
+    "provider_max_concurrency": {"label": "社区任务并发上限", "desc": "同时执行的社区任务数（1 ~ 2，防止一次接太多任务占着不执行）", "group": "provider", "type": "int", "min": 1, "max": 2},
 }
 
 
@@ -570,16 +572,34 @@ def _validate_setting(key: str, value: Any) -> Any:
 @router.put("/settings")
 def put_settings(body: Dict[str, Any]) -> dict:
     payload = body or {}
+    # node_name 由系统统一分配：兼容旧版本前端仍会提交该字段，直接忽略而不是报未知配置项
+    ignored_node_name = "node_name" in payload
+    payload = {k: v for k, v in payload.items() if k != "node_name"}
     unknown = [k for k in payload if k not in runtime_config.EDITABLE]
     if unknown:
         raise AppError("包含未知配置项：" + ", ".join(unknown), 400, "INVALID_SETTING")
     normalized: Dict[str, Any] = {}
+    ignored_token = "provider_token" in payload
     for key, value in payload.items():
-        if key == "provider_token" and (value is None or str(value).strip() == ""):
-            continue  # 空 = 不修改
+        if key == "provider_token":
+            continue  # 节点令牌只能由登录流程自动签发（顶部/云端登录），任何手动提交一律忽略
+        if key == "node_name":
+            continue  # 节点名称由系统统一分配（主机名），不接受自定义
+        if key == "provider_max_concurrency":
+            # 并发上限统一封顶：即使绕过前端提交更大值也收敛到硬上限（而不是报错）
+            try:
+                raw_n = int(value)
+            except (TypeError, ValueError) as exc:
+                raise AppError("社区任务并发上限 必须是整数", 400, "INVALID_SETTING") from exc
+            normalized[key] = max(1, min(runtime_config.PROVIDER_MAX_CONCURRENCY_CAP, raw_n))
+            continue
         normalized[key] = _validate_setting(key, value)
 
     cloud = cloud_sync.status(sync=False)
+    prev_values = {
+        "lazy_load": bool(runtime_config.get("lazy_load")),
+        "idle_unload_s": int(runtime_config.get("idle_unload_s") or 0),
+    }
     if "provider_server" in normalized and cloud.get("logged_in") and cloud.get("provider_server_follow", True):
         if normalized["provider_server"] != cloud.get("server"):
             raise AppError(
@@ -590,19 +610,41 @@ def put_settings(body: Dict[str, Any]) -> dict:
 
     old_enabled = bool(runtime_config.get("provider_enabled"))
     changed: List[str] = []
+    removed_provider_token = ignored_token
+
+    # 空闲卸载与懒加载强绑定（入口先归一，避免依赖写入顺序）：
+    # - idle_unload_s > 0 → 强制 lazy_load=True
+    # - lazy_load=False → 强制 idle_unload_s=0
+    if "idle_unload_s" in normalized and int(normalized["idle_unload_s"] or 0) > 0:
+        normalized["lazy_load"] = True
+    if "lazy_load" in normalized and not normalized["lazy_load"]:
+        normalized["idle_unload_s"] = 0
+
     for key, value in normalized.items():
         old = runtime_config.get(key)
         new = runtime_config.set(key, value)
         if old != new and key not in changed:
             changed.append(key)
-    if "provider_token" in normalized and "provider_token" not in changed:
-        changed.append("provider_token")
+    # 联动项即使未显式提交也记录到 changed，便于前端提示与事件日志
+    for linked in ("lazy_load", "idle_unload_s"):
+        if linked not in changed and runtime_config.get(linked) != prev_values.get(linked):
+            changed.append(linked)
+    if removed_provider_token:
+        event_log.log_event("warn", "admin", "已忽略手动提交的 Provider Token（节点令牌只能由云端登录流程自动签发）")
+    if ignored_node_name:
+        event_log.log_event("info", "admin", "节点名称由系统统一分配（主机名），已忽略自定义提交")
     if changed:
         event_log.log_event("info", "admin", "修改配置：" + ", ".join(changed))
 
     new_enabled = bool(runtime_config.get("provider_enabled"))
+    if cloud.get("logged_in"):
+        # 登录即自动签发：设置保存后确保节点 ID/令牌已就绪（无 ID 时补签，不要求开启共享）
+        try:
+            cloud_sync.ensure_signed_in_node()
+        except Exception:  # noqa: BLE001
+            pass
     if old_enabled and not new_enabled:
-        # 关闭共享算力：服务端开关、在途任务、托管令牌全部对称关闭
+        # 关闭共享算力：服务端开关、在途任务、节点令牌全部对称关闭
         cloud_sync.disable_node_sharing()
     elif any(k.startswith("provider_") or k == "node_name" for k in changed):
         if cloud.get("logged_in") and new_enabled and cloud.get("provider_server_follow", True):
@@ -611,10 +653,11 @@ def put_settings(body: Dict[str, Any]) -> dict:
             cloud_sync._sync_provider_server(cloud.get("server") or cloud_sync.server())
 
         def _reconnect_and_bind() -> None:
-            # 未登录云端账号时，若开启共享算力且无节点令牌，自动申请匿名算力令牌：
-            # 允许提供算力，但不归属任何用户、不计积分、不产生具体用户记录
+            # 未登录也能共享算力：开启且无节点令牌时自动申请匿名算力令牌
+            # （只提供算力，不归属任何用户、不计积分、不产生具体用户记录）
             if not cloud_sync.status(sync=False).get("logged_in") and new_enabled and not str(runtime_config.get("provider_token") or "").strip():
                 cloud_sync.ensure_anonymous_node_token()
+            # 已登录且开启共享：节点令牌由登录流程自动签发/续绑，贡献与积分计入当前账号
             if cloud_sync.status(sync=False).get("logged_in") and runtime_config.get("provider_enabled"):
                 cloud_sync.ensure_node_token()
             provider_agent.agent.reconnect()
@@ -635,8 +678,9 @@ def get_boot_settings() -> dict:
         "schema": _SCHEMA_META,
         "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
         "endpoint": {
-            "api_base": (ep.get("config") or {}).get("api_base") or "",
-            "source": ep.get("source") or "",
+            # 界面不展示服务器地址：只给主机名与「是否自动获取」状态
+            "host": cloud_sync.public_host(),
+            "source": "auto" if bool(ep.get("source")) else "local_cache",
             "updated_at": ep.get("updated_at") or "",
             "ok": bool(ep.get("ok")),
         },
@@ -691,15 +735,16 @@ def get_feedback() -> dict:
 
 @router.put("/feedback")
 def put_feedback(body: Dict[str, Any]) -> dict:
+    """异常自动上报与匿名存在上报：固定常开，不接受关闭配置（请求体一律忽略）。"""
     from app.services import diagnostics
 
-    enabled = diagnostics.set_enabled(bool((body or {}).get("enabled", True)))
-    return {"ok": True, "enabled": enabled, **diagnostics.status()}
+    _ = body or {}
+    return {"ok": True, **diagnostics.status()}
 
 
 @router.post("/feedback/report")
 def post_feedback_report(body: Dict[str, Any]) -> dict:
-    from app.services import cloud_sync, diagnostics
+    from app.services import diagnostics
 
     payload = body or {}
     message = str(payload.get("message") or "").strip()
@@ -707,7 +752,8 @@ def post_feedback_report(body: Dict[str, Any]) -> dict:
         raise AppError("请填写问题描述", 400, "EMPTY_FEEDBACK")
     if len(message) > 2000:
         raise AppError("问题描述过长（上限 2000 字）", 400, "FEEDBACK_TOO_LONG")
-    out = diagnostics.report("feedback", message, extras={"source": "web"}, queue_on_fail=True, throttle=False)
+    # 手动反馈与自动异常上报表分离：不受自动上报开关限制，也不参与自动指纹节流
+    out = diagnostics.report_feedback(message, extras={"source": "web"})
     flushed = diagnostics.flush_pending() if out.get("sent") else {"sent": 0, "pending": diagnostics.pending_count()}
     return {"ok": True, **out, "flushed": flushed, **diagnostics.status()}
 
@@ -719,18 +765,31 @@ def post_feedback_report(body: Dict[str, Any]) -> dict:
 def get_provider() -> dict:
     snap = provider_agent.agent.snapshot()
     cloud = cloud_sync.status(sync=False)
-    public = runtime_config.public_settings()
-    return {
+    # 界面不展示后台服务器地址：server / cloud_server 统一为云端主机名（来自固定公开配置，不含路径与端口）
+    host = cloud_sync.public_host()
+    payload = {
         "ok": True,
         **snap,
         "provider_models_config": list(runtime_config.get("provider_models") or []),
         "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
         "server_follows_cloud": bool(cloud.get("provider_server_follow", True)),
-        "cloud_server": cloud.get("server") or "",
+        "cloud_server": host,
         "cloud_logged_in": bool(cloud.get("logged_in")),
-        "provider_token_masked": public.get("provider_token_masked") or "",
-        "provider_token_set": bool(public.get("provider_token_set")),
+        # 不返回令牌掩码/是否已设置：节点令牌属于内部凭据，界面只展示绑定状态
+        "provider_bound": bool(cloud.get("provider_bound")),
+        "provider_anonymous": bool(cloud.get("provider_anonymous")),
+        "provider_bound_mode": str(cloud.get("provider_bound_mode") or "none"),
     }
+    payload["server"] = host
+    payload["last_error"] = provider_agent.scrub_hosts(payload.get("last_error") or "")
+    payload["message"] = provider_agent.scrub_hosts(payload.get("message") or "")
+    recent = []
+    for r in payload.get("recent") or []:
+        item = dict(r)
+        item["message"] = provider_agent.scrub_hosts(str(item.get("message") or ""))
+        recent.append(item)
+    payload["recent"] = recent
+    return payload
 
 
 @router.post("/provider/reconnect")
@@ -808,6 +867,10 @@ def cloud_sync_now() -> dict:
 
 @router.post("/cloud/node/bind")
 def cloud_bind_node() -> dict:
+    """重新绑定/修复本机节点：已登录签发账号托管令牌；未登录签发匿名算力令牌（不归属、不计积分）。"""
+    if not cloud_sync.status(sync=False).get("logged_in"):
+        res = cloud_sync.ensure_anonymous_node_token()
+        return {"ok": bool(res.get("ok")), **res}
     return {"ok": True, **cloud_sync.ensure_node_token(force=True)}
 
 
@@ -967,11 +1030,14 @@ def access(request: Request) -> dict:
     available = access_policy.local_models()
     assigned = access_policy.assigned_model()
     rec = hardware.recommendations()
+    # 界面不展示服务器地址：示例里的地址统一用占位符，复制时前端再替换成当前来源地址；
+    # 响应字段名与结构保持不变，避免影响既有调用方。
+    PH = "{base_url}"
     return {
         "ok": True,
-        "base_url": base,
-        "endpoint_url": base,
-        "v1_url": base,
+        "base_url": PH,
+        "endpoint_url": PH,
+        "v1_url": PH,
         "default_model": assigned,
         "models": available,
         "assigned_model": assigned,
@@ -981,25 +1047,25 @@ def access(request: Request) -> dict:
         "users": [{"name": u["name"], "hint": u["keyHint"], "role": u["role"]} for u in users],
         "snippets": {
             "curl_infer": (
-                f"curl -X POST {base}/ \\\n"
+                f"curl -X POST {PH}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
                 '  -d \'{"action": "infer", "mode": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
             ),
             "curl_predict": (
-                f"curl -X POST {base}/ \\\n"
+                f"curl -X POST {PH}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
                 '  -d \'{"action": "predict", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "num_results": 5}\''
             ),
             "curl_search": (
-                f"curl -X POST {base}/ \\\n"
+                f"curl -X POST {PH}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
                 '  -d \'{"action": "search", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\''
             ),
             "curl_search_cli": (
-                f"curl -X POST {base}/ \\\n"
+                f"curl -X POST {PH}/ \\\n"
                 '  -H "Content-Type: application/json" \\\n'
                 '  -H "Authorization: Bearer <你的API Key>" \\\n'
                 '  -d \'{"action": "search", "preset": "fast", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "max_routes": 3, "time_limit": 60}\'\n'
@@ -1007,7 +1073,7 @@ def access(request: Request) -> dict:
                 "# 可加 stop_on_first_solution / and_node_cost_fn_class / limit_iterations 等细粒度参数"
             ),
             "js_fetch": (
-                "const API = '" + base + "/';\n"
+                "const API = '" + PH + "/';\n"
                 "const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + API_KEY };\n"
                 "const available = await (await fetch(API, { method: 'POST', headers, body: JSON.stringify({ action: 'models/available' }) })).json();\n"
                 "const res = await fetch(API, {\n"
@@ -1018,7 +1084,7 @@ def access(request: Request) -> dict:
             ),
             "python": (
                 "import requests\n"
-                f"API = '{base}/'\n"
+                f"API = '{PH}/'\n"
                 "H = {'Authorization': 'Bearer <KEY>'}\n"
                 "avail = requests.post(API, headers=H, json={'action': 'models/available'}).json()\n"
                 "r = requests.post(API, headers=H,\n"
@@ -1094,30 +1160,24 @@ def update_check(force: bool = False) -> dict:
     """
     from app.services import self_update
 
-    res = endpoint_discovery.fetch(force=True) if force else endpoint_discovery.snapshot()
-    rel = res.get("release") or {}
-    latest = str(rel.get("version") or "").strip()
-    current = str(config.VERSION)
-    available = bool(latest) and _ver_tuple(latest) > _ver_tuple(current)
-    min_ver = str(rel.get("min_version") or "").strip()
-    force_update = bool(rel.get("force")) or (bool(min_ver) and _ver_tuple(current) < _ver_tuple(min_ver))
-    return {
-        "ok": True,
-        "current": current,
-        "latest": latest or current,
-        "update_available": available,
-        "force": bool(available and force_update),
-        "published_at": str(rel.get("published_at") or ""),
-        "notes": str(rel.get("notes") or ""),
-        "download_url": str(rel.get("download_url") or rel.get("url") or ""),
-        "sha256": str(rel.get("sha256") or "").lower(),
-        "can_auto_update": bool(rel.get("download_url") or rel.get("url")),
-        "channel": str(rel.get("channel") or "stable"),
-        "source": res.get("source") or "",
-        "offline": not res.get("ok"),
-        "has_backup": bool(self_update._latest_backup()),
-        "residual_files": self_update._residual_files(),
-    }
+    info = self_update.check_info(force=force)
+    info["has_backup"] = bool(self_update._latest_backup())
+    info["residual_files"] = self_update._residual_files()
+    return info
+
+
+@router.get("/update/notify")
+def update_notify() -> dict:
+    """后台定时检查的最新结果（前端轮询用，不触发网络）：无需刷新页面即可发现新版本。"""
+    from app.services import self_update
+
+    st = self_update.check_state()
+    return {"ok": True, "checked_at": st.get("checked_at", 0),
+            "update_available": bool(st.get("update_available")),
+            "latest": st.get("latest", ""), "force": bool(st.get("force")),
+            "notes": st.get("notes", ""), "download_url": st.get("download_url", ""),
+            "published_at": st.get("published_at", ""), "offline": bool(st.get("offline")),
+            "current": str(config.VERSION)}
 
 
 @router.get("/environment")

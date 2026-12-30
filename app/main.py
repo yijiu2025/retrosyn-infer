@@ -96,6 +96,12 @@ def _bootstrap() -> None:
     retention.start()
     cloud_sync.start()
     try:
+        from app.services import self_update
+
+        self_update.start_checker()
+    except Exception as exc:  # noqa: BLE001
+        event_log.log_event("error", "gateway", f"更新检查线程启动异常：{type(exc).__name__}: {exc}")
+    try:
         from app.services import diagnostics, endpoint_discovery
 
         endpoint_discovery.fetch()
@@ -163,18 +169,19 @@ def create_app() -> FastAPI:
         except Exception:  # noqa: BLE001
             pass
         try:
-            import threading
             import traceback
-            from app.services import cloud_sync, diagnostics
+            from app.services import diagnostics
 
-            # 未主动登录云端账号时绝不向服务器上报任何内容
-            if cloud_sync._has_credential():
-                tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-                threading.Thread(
-                    target=diagnostics.report,
-                    args=("crash", f"{type(exc).__name__}: {exc}", tb, {"path": _request.url.path, "method": _request.method}),
-                    daemon=True,
-                ).start()
+            # 主动上报：未登录云端账号也允许（匿名、脱敏、节流）。
+            # 是否上报只由「异常与 Bug 自动上报」开关控制；日志事件已由 event_log 异步上报，这里补完整堆栈。
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            diagnostics.report_async(
+                "crash",
+                f"{type(exc).__name__}: {exc}",
+                tb,
+                {"path": _request.url.path, "method": _request.method},
+                throttle=False,
+            )
         except Exception:  # noqa: BLE001
             pass
         msg = f"服务内部错误：{type(exc).__name__}: {exc}"

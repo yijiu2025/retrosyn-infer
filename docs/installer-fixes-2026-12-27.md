@@ -1420,3 +1420,648 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 - `docs/installer-fixes-2026-12-27.md`（本节）
 - 注：§8.1 / §15.6 记录的「路径输入框 / 型号下拉 / 严格 MD5 开关」为旧版形态，已被本节取代。
 - 前端复现提示：两个页面的 JS 变化需**刷新管理后台页面**（或 `Ctrl+F5`）后生效；正在运行的网关进程无需重启，`/admin/assets/*` 为 `no-store` 不缓存。
+
+---
+
+### 20. 管理后台导航与账号区重设计 · 独立「安装模型」页（2026-12-29）
+
+#### 20.1 用户需求（原文 + 四张截图）
+
+> 「最右边显示头像和未登录等的状况，未登录提醒放在最上面并支持关闭，每次访问时重新打开，登录后则不再显示。侧栏重新分类排一下。安装模型的位置不好找，逻辑重新设计，方便用户找到。」
+
+拆解为四项改造：
+
+1. **顶栏最右侧**：原橙色胶囊「未登录 · 仅本地」改为「头像 + 未登录/已登录状态」卡片按钮（`.account-btn`），点击进入「账号与同步」；已登录显示头像/首字母 + 昵称 + 同步状态，未登录显示默认头像图标 + 「未登录」+ 橙点「仅本地模式」。
+2. **未登录提醒置顶**：提醒条从概览/算力共享页内横幅移到页面最顶部（`.top-sticky` 内、顶栏上方 `#cloudNotice`），带「登录云端账号 / 账号与同步 / 关闭」按钮；关闭后当次访问不再出现（内存态 `state.cloudNoticeDismissed`，不写 localStorage，刷新重新出现）；登录后不再显示（`state.cloud.logged_in` 驱动）。原概览/算力共享的重复横幅已去重（`cloudLineHtml` 未登录返回空串）。
+3. **侧栏重分类**：由 12 项混合排列改为 5 组：工作台（概览 / 用量统计 / 任务中心）、模型（模型管理 / **安装模型**）、接入与开发（接入指南 / Key 管理 / 接口文档）、账号与云端（账号与同步 / 算力共享）、系统（运行日志 / 系统设置）。
+4. **「安装模型」独立成一级页面**：原先模型管理页顶部与「系统设置 → 模型权重」两处重复安装入口，且藏在设置页标签内不好找。现统一收敛到侧栏「模型 → 安装模型」独立页（`pages/install.js`）：
+   - 模型权重目录卡片（查看/修改 `MODELS_DIR`、`选择目录` 弹原生框、保存后若需重启则显示「已保存，需重启服务生效」+「立即重启服务」）；
+   - 模型列表：每个模型一行显示安装状态、加载状态、目录名、压缩包大小，行内按钮「在线下载 / 重新下载」「选择 zip 导入 / 重新 zip 导入」；已安装行带「去模型管理加载」；
+   - 下载/导入进度与日志内联展示，支持取消（分片保留续传），任务结束自动刷新模型列表；
+   - 侧栏导航角标 `#navInstallBadge` 显示未安装模型数量（0 隐藏，`@media(max-width:760px)` 隐藏）；
+   - 页面自驱动轮询（`scheduleRefresh` 不包含 install），离开页面 `teardown()` 停轮询；
+   - 系统设置移除「模型权重」标签（3 标签：运行环境 / 应用设置 / 账号与反馈），原标签内的下载/导入/目录全部逻辑删除；运行环境卡片底部新增「安装模型」引导行（`data-nav="install"`）；
+   - 模型管理页顶部改为一条引导卡（`#mdInstallBar`）：显示未安装数量与模型 key，右侧「前往安装模型」按钮；模型卡片未安装提示文案改为引导到「安装模型」页；模型管理页不再包含任何下载/导入逻辑与轮询。
+
+#### 20.2 实现要点
+
+- **`index.html`**：SVG sprite 新增 `#i-download`；侧栏重排 5 组 + 新 `data-page="install"`；`.top-sticky` 包裹 `#cloudNotice` 与 `header.topbar`；顶栏最右 `button#topAccount.account-btn.offline`（头像 `#topAccountAvatar` + 名称 `#topAccountName` + 副标题 `#topAccountSub`）；静态资源版本号 `admin.css?v=0.5.0` / `core/app.js?v=0.5.0` 强制刷新缓存。
+- **`core/state.js`**：`state.cloudNoticeDismissed`；`updateCloudTopbar()` 重写（已登录/未登录两态 + `icon('account')` 默认头像，末尾调 `updateCloudNotice()`）；导出 `updateCloudNotice()`（未登录且未关闭时渲染 `#cloudNotice`，否则 `hidden` + 清空）。
+- **`core/app.js`**：`import * as install from '../pages/install.js'` 加入 `setPages`；`#topAccount` 点击 `navigate('account')`；全局 click 委托最前处理 `#cloudNoticeClose` → `state.cloudNoticeDismissed = true; updateCloudNotice()`。
+- **`core/ui.js`**：`PAGE_TITLES` 增加 `install: '安装模型'`；`cloudLineHtml()` 未登录返回 `''`（去重横幅）；`modelCardHtml()` 未安装提示改指向「安装模型」页。
+- **`admin.css`**：`.top-sticky { position: sticky; top: 0; z-index: 5 }`，`.topbar` 改 `position: relative`（保留 `loading::after` 定位基准）；新增 `.account-btn`（`.online`/`.offline`）、`.account-avatar`、`.account-meta/-name/-sub`、`.cloud-notice*`、`.nav-badge`、`#mdInstallBar*`、`.card-title .ico`、`.banner .ico` 及 `@media(max-width:760px)` 适配。
+- **`pages/install.js`（新建，约 569 行）**：模块级 `ui` 状态；`modelsList/errText/paintBadge/dlRunning/impRunning/anyBusy/dirCardHtml/dlStatusHtml/impStatusHtml/meterRow/modelRowHtml/rowsHtml/paintContent/stopPoll/startPoll/refreshAll/loadModelStates/load/teardown`；`startDownload/startImport/pickZipFor/saveDir/pickDir/restartService`；`#instRoot` 事件委托（`[data-dl]`、`[data-imp]`、`#instRefresh`、`#inSaveDir`、`#inPickDir`、`#inRestart`、`#inDlCancel`、`#inImpCancel`、`#inDirInput` input）。zip 导入复用 `openModelImportDialog`（文件选择 → 校验弹窗 → 上传）。
+- **`pages/models.js`（重写，565 → 约 200 行）**：删除 `imp`/`dl` 状态与全部下载/导入/轮询/弹窗逻辑及无用 import；`load()` 仅 `api('/admin/api/models')`；`paint()` 顶部 `#mdInstallBar` 引导卡 + 保留硬件面板、模型卡片、模型服务配置；`syncInstallBar()` 同步未安装数量说明与侧栏角标 `#navInstallBadge`。
+- **`pages/settings.js`**：`ST_TABS` 改为 3 项；删除 `weightsTabHtml` 及整套 `md*` 下载/导入逻辑与事件；运行环境底部新增「安装模型」引导行；`releaseSkeleton` 选择器同步清理。
+- **`core/import_dialog.js`**：仅更新头部注释为「安装模型页使用」。
+
+#### 20.3 验证记录
+
+| 项 | 结果 |
+| --- | --- |
+| `node --input-type=module --check`（`core/app.js`、`core/state.js`、`core/ui.js`、`pages/models.js`、`pages/install.js`、`pages/settings.js`、`core/import_dialog.js`） | 全部通过 |
+| 轻量 DOM 桩模块导入（util/api/state/ui/import_dialog/models/install/settings/overview） | 9/9 `IMPORT OK`，无顶层异常 |
+| 旧引用 grep（`系统设置 · 模型权重`、`设置 → 模型权重`、`data-st-tab="weights"`、`weightsTabHtml`、`mdImportBar`、`mdDlUi`、`data-md-dl`、`data-md-imp`、`#mdRows`） | 0 命中 |
+| `http://127.0.0.1:8001/admin` 与 `/admin/assets/pages/install.js`、`/admin/assets/pages/models.js`、`/admin/assets/core/app.js?v=0.5.0`、`admin.css?v=0.5.0` | 均 HTTP 200 |
+| 侧栏 5 组结构 / `#cloudNotice` 位于 `.top-sticky` 内 / `#topAccount` 结构 | `index.html` 核对通过 |
+
+#### 20.4 变更文件
+
+- `app/admin_ui/index.html`（sprite `i-download`、侧栏 5 组 + 安装模型、`.top-sticky` + `#cloudNotice`、顶栏账号按钮、资源版本 0.5.0）
+- `app/admin_ui/admin.css`（`.top-sticky`、`.account-btn*`、`.cloud-notice*`、`.nav-badge`、`#mdInstallBar*`、`.card-title .ico`、`.banner .ico`）
+- `app/admin_ui/core/state.js`（`cloudNoticeDismissed`、`updateCloudTopbar`、`updateCloudNotice`）
+- `app/admin_ui/core/app.js`（注册 install 页、`#topAccount` 点击、`#cloudNoticeClose` 委托）
+- `app/admin_ui/core/ui.js`（`PAGE_TITLES.install`、`cloudLineHtml` 未登录返回空、`modelCardHtml` 未安装提示）
+- `app/admin_ui/pages/install.js`（新建：安装模型页）
+- `app/admin_ui/pages/models.js`（重写：移除安装区块 → 顶部引导条 + 角标同步）
+- `app/admin_ui/pages/settings.js`（移除「模型权重」标签及逻辑、运行环境加「前往安装模型」入口）
+- `app/admin_ui/core/import_dialog.js`（注释）
+- `README.md`（安装说明、5.2、菜单一览、FAQ、英文段同步为新入口）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 前端生效提示：刷新管理后台页面（`Ctrl+F5`）即可；`/admin/assets/*` 为 `no-store` 不缓存；后端未改动、无需重启服务。
+
+---
+
+### 21. 未登录提醒改到顶栏（header）下方 + 单列响应式 + 侧栏宽度适配（2026-12-29，第 20 节后续修订）
+
+#### 21.1 用户需求（原文）
+
+> 「这个提示要放在 head 下面，适配一下不同屏幕宽度，尤其侧边栏。支持一下缩成一列 ->
+> 未登录云端账号
+> 当前为仅本地模式：本地推理、Key 与用量统计正常可用；算力贡献与积分不会记录到云端。」
+
+即对第 20 节的两处修订/增强：
+1. **位置**：提醒条从「顶栏上方」改为「顶栏（header.topbar）下方」，仍随顶栏一起 sticky 置顶（`.top-sticky` 内、`</header>` 之后）。
+2. **响应式 / 单列**：按不同视口宽度、以及侧边栏展开（208px）/收起（56px）导致的主区宽度变化自适应；主区放不下时收成单列——第一行标题「未登录云端账号」，第二行说明文字（可折行），再接按钮一行、右上角关闭。
+
+#### 21.2 实现要点
+
+- **位置**：`index.html` 把 `<div id="cloudNotice" class="cloud-notice hidden" role="status"></div>` 移到 `</header>` 之后（仍在 `.top-sticky` 内），`.top-sticky { position: sticky; top: 0; z-index: 5; }` 维持顶栏与提醒一起吸顶；提醒条自身 `border-bottom` 仍作顶栏下方分隔线。
+- **DOM 结构**（`core/state.js::updateCloudNotice` 重写）：`icon('cloud')` + `.cloud-notice-text`（`<b class="cloud-notice-title">未登录云端账号</b>` + `<span class="cloud-notice-desc">当前为仅本地模式：…</span>`）+ `.cloud-notice-actions`（`登录云端账号`（`data-global="cloud-login"`）/ `账号与同步`（`data-nav="account"`））+ `.cloud-notice-close#cloudNoticeClose`（`icon('close')`）。标题与说明拆成独立元素，才能在同一行时「标题 · 说明」并排、单列时「标题一行 / 说明一行」。
+- **横排 ↔ 单列判定**：`const NOTICE_STACK_BELOW = 880;`，`syncCloudNoticeLayout()` 读取 `#cloudNotice.parentElement.clientWidth`（即 `.top-sticky`/`.main` 实际宽度），`< 880` 时给 `#cloudNotice` 加 `.is-stacked`；`window.addEventListener('resize', …)` + `ResizeObserver` 监听 `.top-sticky`（侧边栏宽度变化、滚动条出现、窗口缩放都会触发）；`updateCloudNotice()` 渲染末尾调用一次；模块加载时 `bindCloudNoticeLayout()` 绑定一次。
+- **CSS（`admin.css`）**：
+  - 横排（默认）：`.cloud-notice { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; … }`、`.cloud-notice-text { flex:1 1 260px; display:flex; align-items:baseline; gap:6px; flex-wrap:wrap }`、`.cloud-notice-actions { margin-left:auto }`、`.cloud-notice-close` 26×26 透明按钮。
+  - 单列（`.cloud-notice.is-stacked`）：`flex-direction:column; align-items:stretch; padding:10px 12px 10px 14px; position:relative`；图标绝对定位在左上（`top:10px; left:12px`），标题/说明文字块 `padding-left:24px`；`.cloud-notice-text { flex-direction:column; gap:2px }`；说明 `padding-right:28px` 避开关闭按钮；按钮组 `padding-left:24px; flex-wrap:nowrap`，两个按钮 `flex:1 1 0; min-height:28px; justify-content:center` 平分整行；关闭按钮 `position:absolute; top:7px; right:6px`。
+  - 旧内核兜底：`@supports not (container-type: inline-size)` 内 `@media (max-width: 969px)` 重复一遍单列规则（`969px ≈ 208px 侧栏 + 761px 主区`）。`.top-sticky` 已不再声明 `container-type`，这段只在老旧引擎下作为 JS 未生效时的最终兜底，现代浏览器不会命中。
+  - 窄屏（`@media (max-width:760px)`，侧栏自动折叠为 56px 图标栏）：`.main { overflow-x: clip; }` 防止页面横向滚动把提醒条/顶栏撑破；`#topQueue { display:none; }` 腾出顶栏空间，使 480/390px 宽度下顶栏仍保持单行（高 53px）；`.account-meta { display:none; } .account-btn { padding:3px; max-width:none; }` 只留头像按钮。
+  - 提醒条按钮配色：`.cloud-notice .btn:not(.primary)` 暖色描边（`#fffdf9` 底 / `#ecd3a8` 边 / `#7a4b08` 字），hover 变亮。
+- **静态资源版本**：`index.html` 中 `admin.css?v=0.5.1`、`core/app.js?v=0.5.1`（`/admin/assets/*` 本就 `no-store`，版本号用于保险）。
+- **状态逻辑未变**：未登录且未关闭才显示；点击 `#cloudNoticeClose` 置 `state.cloudNoticeDismissed = true`（仅内存，不写 localStorage，刷新重开）；`state.cloud.logged_in` 为 true 时隐藏且清空内容；关/开/登录态切换都走 `updateCloudNotice()`。
+
+#### 21.3 验证记录（Chrome 159 无头 + CDP，`127.0.0.1:8001`，未登录真实接口 + mock 已登录）
+
+**A. 全宽系列（侧栏 208px；1440 → 390）与侧栏收起 56px 组合**，逐项断言：`belowTopbar`（提醒条顶 == 顶栏底）、`.is-stacked` 期望、按钮同一行、按钮/关闭在视口内、关闭在提醒条内、说明不溢出、页面无横向滚动：
+
+| 宽度 | 侧栏 | 主区宽 | 提醒高 | 排布 | 位置 | 横向溢出 | 异常 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1440 / 1280 / 1180 | 208 | 1217 / 1057 / 957 | 43 | 横排（单行） | 顶栏底 54 = 提醒顶 54 | 无 | 无 |
+| 1100 / 1000 / 960 / 900 / 820 | 208 | 877 / 777 / 737 / 677 / 597 | 95 | **单列**（标题 20 / 说明 19 / 按钮一行） | 顶栏底 54 = 提醒顶 54 | 无 | 无 |
+| 760 / 700（侧栏自动折叠） | 56 | 689 / 629 | 95 | 单列（同宽时 689 > 侧栏展开 760 的主区，仍单列，因阈值按 880） | 顶栏底 53 = 提醒顶 53 | 无 | 无 |
+| 600 / 480 | 56 | 529 / 409 | 114 | 单列（说明折 2 行，按钮平分一行） | 顶栏底 53 = 提醒顶 53 | 无 | 无 |
+| 390 | 56 | 319 | 132 | 单列（说明折 3 行，按钮平分一行） | 顶栏底 53 = 提醒顶 53 | 无 | 无 |
+| 1100 | 强制 56（收起） | 1029 | 43 | **横排**（主区 ≥ 880 即回到单行，无需刷新） | 顶栏底 54 = 提醒顶 54 | 无 | 无 |
+| 900 / 760 / 600 / 480 | 强制 56（收起） | 829 / 689 / 529 / 409 | 95 / 95 / 114 / 114 | 单列 | 顶栏底 = 提醒顶 | 无 | 无 |
+
+**B. 状态与动态响应**：
+- 1280：初始显示（`hidden:false, stacked:false, title:"未登录云端账号"`）→ 点 `#cloudNoticeClose` 后 `hidden:true` 且清空 → 刷新页面重新显示（`hidden:false`）。
+- 不刷新实时缩放：1280 → 950 时即时切到单列（`stacked:true`）→ 回到 1280 即时回到横排（`stacked:false`）；强制把 `.sidebar` 改 56px（视口不变）ResizeObserver 触发重算（1280 下主区仍 ≥ 880，保持横排）。
+- 滚动 300px 后：`.topbar` 顶 0、底 54，提醒条顶 54（与顶栏一起 sticky 紧贴）。
+- 已登录（mock `/admin/api/cloud/status` 返回 `logged_in:true, user.name:"张三"`）：提醒 `hidden:true` 且无标题节点；顶栏账号 `account-btn online`、名称「张三」、副标题「已登录 · 自动同步」。
+- 600（单列）：显示 → 关闭隐藏 → 刷新重开，均正确。
+- 单列下按钮可用：点 `账号与同步` 跳转到「账号与同步」页（顶栏标题变化）；点 `登录云端账号` 能打开登录弹窗；全程控制台 `consoleErrors: []`、无抛错。
+
+#### 21.4 变更文件（本节）
+
+- `app/admin_ui/index.html`（`#cloudNotice` 移到 `</header>` 之后；`admin.css`/`core/app.js` 版本 → `v=0.5.1`）
+- `app/admin_ui/admin.css`（`@media(max-width:760px)` 增加 `.main{overflow-x:clip}` 与 `#topQueue{display:none}`；`.cloud-notice*` 重写为「标题/说明/按钮组/关闭」结构 + `.is-stacked` 单列 + `@supports` 旧内核兜底）
+- `app/admin_ui/core/state.js`（`NOTICE_STACK_BELOW`、`updateCloudNotice` 新结构、`syncCloudNoticeLayout`、`bindCloudNoticeLayout`）
+- `docs/installer-fixes-2026-12-27.md`（本节；第 20.1/20.2 中「提醒条在顶栏上方 / `.top-sticky` 包裹 `#cloudNotice` 与 `header.topbar`」的描述以本节为准：现为 `header.topbar` 在前、`#cloudNotice` 紧随其后）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+---
+
+### 22. 模型压缩包校验弹窗：「安装路径」改为草稿+显式应用、取消/关闭自动还原、卡片式重排（2026-12-29，第 21 节后续）
+
+#### 22.1 需求原文
+
+> "@image#1:Clipboard_Screenshot.png 选择了目录还要点应用才行，不能直接应用，不然出问题了，取消不导入，关掉后还提示要重启。这里ui优化一下，这样放是不是不太美观。"
+
+（截图：zip 导入「模型压缩包校验」弹窗的「安装路径」区——`st-kv` 左标签「安装路径」，右侧输入框 + 后缀 `\retrochimera_uspto50k`，下一行挤着「选择目录」「应用」「重启服务」与提示文字。）
+
+#### 22.2 根因
+
+- `core/import_dialog.js::pickDir()` 选到目录后直接 `await applyDir()` → `PUT /admin/api/settings/boot {MODELS_DIR}` 立即落库，并回调安装页 `onModelsDirChanged` 把 `ui.dirChanged = true` → 安装页显示「已保存，需重启服务生效 / 立即重启服务」。
+- 弹窗关闭 hook（取消 / 右上角 X / 点遮罩）只清 `ui`、不去回滚已保存的目录，也不通知安装页撤销「需重启」，于是“取消不导入、关掉后还提示要重启”。
+- 旧布局是 `st-kv` 两列网格里塞输入框 + 后缀 + 下一行按钮与提示，拥挤且层级不清。
+
+#### 22.3 实现要点
+
+- **草稿与已保存分离**：`import_dialog.js` 状态新增 `dirInput`（草稿）、`origDir`（打开弹窗时的目录，用于回滚）、`dirPicking`、`_draftTouched`。
+  - `pickDir()`：只把选到的路径写入 `dirInput` 与输入框（`render()` 后聚焦），不再 `PUT`，toast「已选择目录，点击「应用」后才会保存」。
+  - 输入框 `input` 事件：`onModalInput` 更新 `dirInput`，只局部刷新底部（`#impPathFoot`）与「应用」按钮可用态（`updatePathFoot`），不重绘输入框、不丢焦点/光标；Enter 等同点「应用」。
+  - `applyDir()`：仅此处 `PUT /admin/api/settings/boot {MODELS_DIR}` 并标记 `changedDir = true`，回调页面 `onModelsDirChanged(dir, models, { changed: true })`；保存途中弹窗被关则自动 `restoreModelsDir(orig)` 还原。
+- **取消 / 关闭自动还原**：`showDialog()` 的 `setModalCloseHook` 在关闭时（未在上传中、非「覆盖已安装模型」二次确认流程）若 `changedDir === true`，调用 `restoreModelsDir(origDir)`：`PUT {MODELS_DIR: 原值}` → 拉 `/admin/api/models/import/status` 取 models → 回调 `onModelsDirChanged(dir, models, { changed: false, rolledBack: true })` → toast「已取消导入，模型权重目录已还原为原值」（失败则提示去「系统设置」检查）。成功上传路径 `startUpload` 先 `ui = null` 再 `closeModal()`，不会回滚。
+- **安装页配合**（`pages/install.js`）：`openModelImportDialog` 打开前记录 `dirChangedBefore`；`onModelsDirChanged(dir, models, meta)` 中 `meta.changed === false` 时 `ui.dirChanged = dirChangedBefore`（撤销本次弹窗带来的“需重启”提示），否则置 `true` 并同步 `modelsDir/dirDraft`。
+- **UI 重排**：新增 `.imp-path` 卡片（浅底、圆角、边框），替换原 `st-kv` 那两行：
+  - 头部：`icon('folder') + 安装路径`（加粗）+ 右侧 muted 说明「模型会解压到该目录下的模型子目录」；
+  - 第二行 `.imp-path-line`：输入框（`flex:1` 可收缩、等宽字体）+「选择目录」（带文件夹图标）+「应用」（主色，未改动时禁用）；
+  - 底部 `.imp-path-foot`：左侧「将安装到 `<目录>\<子模型目录>`」（未保存时按草稿实时预览；无标明时显示「模型权重目录：…」），右侧 `.imp-path-tail` 状态：
+    - 草稿 ≠ 已保存：「已填写目录，未保存；点击「应用」后生效」（橙色）；
+    - 已保存：橙色 pill「已保存，重启服务后生效」+「重启服务」主按钮；
+    - 未改动：muted「修改目录后需点「应用」，重启服务后才生效」。
+- **图标与版本**：`index.html` 新增 `<symbol id="i-folder">`；静态资源版本 `0.5.1 → 0.5.2`（`admin.css` / `core/app.js`）。
+
+#### 22.4 验证记录（Chrome 无头 9334 + CDP，`127.0.0.1:8001`，真实后端 + 仅 mock `pick-folder`/`pick-file`/`import` 上传回执，`PUT settings/boot` 真实发出并计数）
+
+| 场景 | 断言结果 |
+| --- | --- |
+| 打开弹窗（目录 `F:/retrochimera/models`，zip 为 uspto50k） | 卡片渲染、输入框为当前目录、「应用」禁用、底部「将安装到 F:/…/retrochimera_uspto50k / 修改目录后需点…」、上传可用 |
+| 点「选择目录」返回 `D:/rs_tmp_pick/weights` | 输入框变为新路径；`PUT` 次数 **0**；「应用」可用；底部「已填写目录，未保存；点击「应用」后生效」；无「重启服务」按钮；toast「已选择目录，点击「应用」后才会保存」 |
+| 未点应用直接「取消」 | `PUT` 0 次；安装页目录卡片仍是原目录、无 pill/无重启按钮 |
+| 选目录 → 点「应用」 | `PUT` 1 次 `{MODELS_DIR:"D:/rs_tmp_pick/weights"}`；出现 pill「已保存，重启服务后生效」+「重启服务」；toast「模型权重目录已保存，重启服务后生效」；安装页 `#instDirCard .pill.orange` 与 `#inRestart` 出现 |
+| 应用后点「取消」 | 自动 `PUT` 第 2 次 `{MODELS_DIR:"F:/retrochimera/models"}`；toast「已取消导入，模型权重目录已还原为原值」；安装页 pill / 重启按钮**消失**、目录恢复原值 |
+| 应用后点右上角 X | 同上自动还原（`PUT` 还原生效，安装页 pill / 重启按钮消失、toast 还原提示） |
+| 应用后直接点「上传」（模拟导入已开始） | 无回滚 `PUT`（保留新目录），弹窗关闭、toast「已开始导入模型 USPTO-50K」 |
+| 480 宽视口 | `.imp-path` 宽 401 / 行宽 375，无横向溢出，输入框 230、按钮同行不折行 |
+| 语法/控制台 | `node --input-type=module --check`：`import_dialog.js` / `install.js` 通过；页面 `exceptions: 0` |
+| 收尾 | 真实后端 `rs:MODELS_DIR` 已还原为 `F:/retrochimera/models`（`/admin/api/models/import/status` 返回 `models_dir: F:/retrochimera/models`） |
+
+截图：`rs_import_dialog_1440.png`（初始）、`rs_import_dialog_picked.png`（选目录后未保存）、`rs_import_dialog_applied.png`（应用后 pill+重启）、`rs_import_dialog_480.png`（窄屏单列不溢出）。
+
+#### 22.5 变更文件（本节）
+
+- `app/admin_ui/core/import_dialog.js`（`icon` 导入；`pathCardHtml/pathFootHtml/updatePathFoot/restoreModelsDir`；`pickDir` 不再自动 `applyDir`；`applyDir` 适配草稿与回调 meta；`#impDirInput` 的 `input` 监听；关闭 hook 回滚；`openModelImportDialog` 初始化 `origDir/dirInput`）
+- `app/admin_ui/pages/install.js`（`onModelsDirChanged` 第三参 `meta`，撤销/恢复 `ui.dirChanged`）
+- `app/admin_ui/admin.css`（`.imp-path*` 卡片样式，`#impDlg .imp-path-line input[type="text"]` 紧凑内边距）
+- `app/admin_ui/index.html`（`#i-folder` 图标；`admin.css`/`core/app.js` 版本 → `v=0.5.2`）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+---
+
+### 23. 修复侧边栏：窄屏（≤760px）导航整列消失（2026-12-29）
+
+#### 23.1 现象（用户截图）
+
+窗口宽度 ≤ 760px（如截图 511px 宽）时，左侧栏只剩一个白色空条 + 顶部的「RS」logo，所有导航项（概览 / 用量统计 / … / 系统设置）全部不可见，无法切页。
+
+#### 23.2 根因
+
+`app/admin_ui/admin.css` 的 `@media (max-width: 760px)` 折叠规则写成了：
+
+```css
+.brand-text, .nav-item:not(.ico), .nav-group, .sidebar-foot { display: none; }
+```
+
+选择器本意是“隐藏导航项的文字、只留图标”，但 `.ico` 是导航项**内部**的 `<svg class="ico">`，`.nav-item` 本身从不带 `.ico` 类，于是 `.nav-item:not(.ico)` 命中了**全部 12 个导航项本身**，`display: none` 一刀切掉；折叠后的 56px 侧栏只剩 `.brand-logo`。
+
+（该规则自 `362045e` 起就在仓库里，与本次前几轮改动无关，只是宽屏时从不触发，一直没有暴露。）
+
+#### 23.3 修复
+
+- `index.html`：给 12 个 `.nav-item` 的文字部分包一层 `<span class="nav-label">`（图标保持独立 `.ico`）。
+  - 安装模型的角标 `<span class="nav-badge" id="navInstallBadge">` 仍在文字后，随 `.nav-label` 一并隐藏（窄屏本来就隐藏角标）。
+- `admin.css` `@media (max-width: 760px)`：
+  ```css
+  .brand-text, .nav-label, .nav-group, .sidebar-foot { display: none; }
+  .brand { justify-content: center; padding: var(--sp-2) 0; }
+  .nav-item { justify-content: center; padding: var(--sp-1) 0; gap: 0; }
+  .nav-item.active::before { display: none; }
+  ```
+  即窄屏真正折叠为「图标栏」：品牌只留 RS、导航项只留 16px 图标并居中、出现选中态块背景；≥761px 不变（208px 侧栏，图标+文字+分组标题齐全）。
+- 静态资源版本 `0.5.2 → 0.5.3`（`admin.css` / `core/app.js`），刷新页面即生效。
+
+#### 23.4 验证（Chrome 无头 9336 + CDP，`127.0.0.1:8001`，真实页面）
+
+| 视口宽 | 侧栏宽 | 导航项可见数 | 首项「概览」 | 品牌文字/分组/底部 | 侧栏或页面横向溢出 |
+| --- | --- | --- | --- | --- | --- |
+| 1440 | 208 | 12 / 12 | 191×36，图标 16，`nav-label` 显示，文字「概览」 | block / block / block | 无 |
+| 1000 | 208 | 12 / 12 | 同上 | block / block / block | 无 |
+| 760 | 56 | 12 / 12 | 39×32，图标 16，`nav-label` 隐藏（折叠为纯图标） | none / none / none | 无 |
+| 600 | 56 | 12 / 12 | 同上 | none / none / none | 无 |
+| 390 | 56 | 12 / 12 | 同上 | none / none / none | 无 |
+
+- 600 宽下点击 `[data-page="settings"]`：页面切到「系统设置」、`.nav-item.active` 为 `settings`、侧栏宽 56、12 项可见；`exceptions: 0`。
+- 截图 `rs_sidebar_w1440.png`（完整 208px 侧栏）与 `rs_sidebar_w390.png`（56px 图标栏 12 个图标依次可见、当前项高亮）正常。
+
+#### 23.5 变更文件
+
+- `app/admin_ui/index.html`（12 个 `.nav-item` 文字包 `.nav-label`；版本 → `v=0.5.3`）
+- `app/admin_ui/admin.css`（`@media (max-width:760px)` 折叠规则改正；窄屏图标居中/去左侧竖条）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+---
+
+### 24. 滚动条改为最细样式（2026-12-29）
+
+#### 24.1 需求
+
+> "滚动条显示最细的"
+
+#### 24.2 实现
+
+`app/admin_ui/admin.css` 在 `.hidden` 规则后新增全局滚动条样式（作用于页面主滚动条与 `.nav` / `.table-wrap` / `.modal-body` / `.docspre` 等内部滚动区，无需改 DOM）：
+
+```css
+@supports selector(::-webkit-scrollbar) {
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #cfd4dc; border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: #aeb6c2; }
+  ::-webkit-scrollbar-thumb:active { background: #98a1ae; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+}
+@supports not selector(::-webkit-scrollbar) {
+  html, .nav, .table-wrap, .modal-body, .docspre {
+    scrollbar-width: thin;
+    scrollbar-color: #cfd4dc transparent;
+  }
+}
+```
+
+要点：
+- **新旧内核互斥**：Chrome 121+ 起若同时存在 `scrollbar-width` 与 `::-webkit-scrollbar`，Chrome 会忽略后者只走标准属性（Windows 下 `thin` 实测约 10px 且带上下箭头，比自定义的更粗更丑）。因此用 `@supports selector(::-webkit-scrollbar)` 分支：Chromium / Edge / Safari 走 6px 自定义细滚动条（去除箭头），只有 Firefox（不支持该伪元素）才启用 `scrollbar-width: thin` 兜底。
+- 滑块去掉 `border` + `background-clip` 技巧，直接 6px 宽 + 圆角 + 透明轨道，视觉上是一根 6px 的浅灰细条；悬停/按下有深浅反馈。
+
+#### 24.3 验证（Chrome 159 无头 + CDP，`127.0.0.1:8001`，511×786 视口）
+
+- `CSS.supports('scrollbar-width','thin') === true`（新内核分支能力存在，但样式表已互斥走伪元素）；`getComputedStyle(html).scrollbarWidth === 'auto'`、`scrollbarColor === 'auto'`（确认未被标准属性抢占）。
+- 滚动条占位：`innerWidth 511 - clientWidth 505 = 6px`（改造前 Windows 默认约 17px，第一版 `scrollbar-width:thin` 实测 10px）。
+- 截图放大核对：右侧为 6px 宽、无箭头、浅灰圆角细条；系统设置页（长内容）同样 6px；`exceptions: 0`。
+- 版本 `0.5.4 → 0.5.5`（`admin.css` / `core/app.js`）。
+
+#### 24.4 变更文件
+
+- `app/admin_ui/admin.css`（全局滚动条 6px 细条 + Firefox 兜底）
+- `app/admin_ui/index.html`（版本 → `v=0.5.5`）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+### §25 模型管理页：模型列表改单表横向排列 + 模型服务配置重排
+
+#### 25.1 背景
+
+用户反馈（截图 `clipboard-2026-12-29T14-32-11-095Z-7b05bc20.png`，1697×864）：
+1. 模型以 3 列卡片网格排列，「模型在一个表中横向排列」更易对比；卡片信息堆叠、页面被拉长。
+2. 「模型服务配置」用 `grid c2` / `grid c3` / `grid c3` 三组硬排，跨行不齐、开关与标签混排、间距异常。
+3. 「本机可调用模型白名单」为空时只显示标题，看不出是什么、空值什么含义、怎么用。
+4. 配置没有改动/保存反馈，不知道当前是否已保存、保存按钮何时可用。
+
+#### 25.2 模型列表：单表横向排列（`core/ui.js` + `pages/models.js`）
+
+- `core/ui.js`：`modelCardHtml` 替换为 `modelRowHtml` + `modelTableHtml`（`core/state.js` 的 `patchLiveProgress` 改为定位 `#mdTbl tr[data-live-key]` 行，就地刷新 `progress.md-prog` 与 `.live-phase`）。
+- 表结构（`table.tbl.md-tbl`，固定 5 列）：
+  - **模型**：名称 + 徽章（默认 / 预加载 / 硬件推荐 / 可调用 / 资源不足 / 独立进程）、`key` + 权重目录 `dirname`、描述（2 行截断，悬停看全文）。
+  - **状态**：状态 pill（已就绪 / 加载中 / 未加载 / 加载失败 / 未安装）；加载中/失败附进度条。
+  - **资源占用**：大小 / 预估内存 / 内部端口；未安装显示「权重未安装」。
+  - **运行指标**：就绪显示启动耗时 / 调用耗时 / 已常驻 / PID / 执行中；加载中显示阶段 + 百分比 + ETA + 已用秒 + 估算依据；失败显示错误；未加载显示「已安装，未加载」。
+  - **操作**：保留原 `data-act` 按钮（加载 / 取消加载 / 卸载 / 重试加载 / 重置状态 / 设为默认）与 `state.modelBusy` 禁用逻辑；未安装给「安装权重 →」（`data-nav="install"`）。
+- 分组：已安装模型在上；未安装模型折叠到「未安装权重 N」分区行（附指引：前往「安装模型」在线下载或导入 zip），不再混在一起。
+- 卡片标题右侧加状态摘要（`N 就绪 · N 加载中 · N 失败 · N 未安装`），标题下说明「按行横向对比各模型；加载 / 卸载 / 设为默认等操作在行内完成」。
+- 响应式：>1100px 固定列宽表格（`min-width:860px`，窄于表格时 `.table-wrap` 横向滚动）；≤1100px 表格转卡片式（隐藏表头，每行 grid 两列，各单元格加「状态 / 资源占用 / 运行指标」小标题）；≤640px 单列。
+
+#### 25.3 模型服务配置：分组清晰 + 可感知状态（`pages/models.js`）
+
+- **修复数据源缺陷**：`/admin/api/models` 不返回 `model_keys`（只有 `/admin/api/settings` 有）。原实现用 `data.model_keys` 生成预加载 / 白名单 pill，结果**两个列表都为空**。现 `load()` 并行拉取 `/admin/api/models` 与 `/admin/api/settings`，取 `settings.model_keys` 缓存到 `_modelKeys`，`cfgKeys(data)` 按 `data.model_keys → _modelKeys → data.models` 顺序兜底。
+- **三个分组**（卡片内 `.cfg-group`，组间分隔线，统一 `.cfg-grid` 等宽列、`align-items:start`，同一行字段顶对齐）：
+  1. **启动与预加载**（2 列）：启动时预加载（容器内 pill：全部已安装 / 不预加载 / 4 个具体模型，互斥规则不变；label 冷灰提示互斥关系）；默认模型（下拉，未安装模型标「· 未安装」；说明「请求未带 model 参数时使用该模型；独立正向模型不可设为默认」）。
+  2. **常驻与资源**（3 列）：最大常驻逆合成模型数（`1 – 5` 范围徽标 + 说明）、空闲卸载（`0 – 86400` 范围徽标 + 动态说明：0 时「模型常驻不自动卸载」/ >0 时「空闲超过 N 秒后自动卸载」）、严格内存守卫（switch 行 + 说明：开启按裸峰值+安全余量、关闭仍硬拦裸峰值）。
+  3. **调用与白名单**（2 列）：响应策略（懒加载 + 允许按 model 参数选择两行 switch，统一 `.cfg-field-switch` 的 32px 行高与 34px 轨道，说明「两者都关闭时，所有请求只使用默认模型」）；本机可调用模型白名单（**空态摘要**「未设置 · 留空时后端默认允许全部模型」，已选时「已选 N 个 · 仅所选模型对本地调用方开放」；4 个 pill 带名称 + key；**已常驻未加入快捷按钮**（`#mdWlQuick`：已常驻且未在白名单的模型显示「+ key」一键加入，全部加入或未常驻时不显示）；说明「白名单与已常驻状态取交集…当前实际可调用：…」）。
+- **底部保存条**（`.cfg-foot`）：左侧显示当前生效摘要（最大常驻 / 空闲卸载 / 懒加载 / 模型切换），有改动时切换为橙色「有未保存的修改，点击「保存配置」后生效」；右侧「保存配置」按钮**无改动时禁用**、有改动时启用并加聚焦光圈；`syncConfigDirty()` 在每次 input/change/切换/保存/还原/模型操作后重算（比较 `cfgState` 规范化值与 `readConfigDraft`）。
+- **保存条吸底**：卡片在视口内时 `position: sticky; bottom: 0`（IntersectionObserver 切 `.md-cfg.in-view`）；整卡在视口外时不 sticky，避免被 clamp 到卡片顶部遮住标题（初版直接 sticky 导致 1440 截图标题被盖，已修复）。
+- **还原**：`#mdReloadSettings` 放弃未保存修改并重绘配置（`renderConfig(force=true)` + 重绑 observer + 刷新 dirty）。
+- **保存语义**：全部取消预加载勾选时提交 `['none']`（语义同「不预加载」），避免空数组回退到后端默认 `uspto50k`。
+
+#### 25.4 样式（`admin.css`）
+
+- 删除 `.model-card` 系列（模型管理页不再使用）；`.model-head/.model-name/.model-desc/.model-meta/.model-phase/.model-key` 保留给接口文档页。
+- 新增：`.md-models/.md-summary/.md-sum/.md-sum-sep`、`table.md-tbl`（固定布局、列宽、行状态左侧色条 ready/loading/failed、`.md-name/.md-sub/.md-desc/.md-prog/.md-cell-line/.md-actions`、`.md-sec-row` 未安装分区行），以及 ≤1100px / ≤640px 两档响应式。
+- 新增：`.md-cfg/.cfg-group/.cfg-group-head/.cfg-group-title/.cfg-group-sub/.cfg-grid(-2/-3)/.cfg-field/.cfg-label/.cfg-tip/.cfg-range/.cfg-hint/.cfg-empty/.cfg-foot/.cfg-foot-info/.md-saved-dot/.cfg-foot-dirty/.md-cfg.dirty` 与 `.wl-summary/.wl-quick`；≤1080px 三列→两列、≤760px 全部单列且保存条按钮通栏。
+- `index.html`：新增 `#i-check` 图标；版本 `admin.css` / `core/app.js` 升到 `v=0.5.6`。
+
+#### 25.5 验证（Chrome 无头 + CDP，`127.0.0.1:8001`，写操作 fetch 拦截记录 payload，真实配置未改动）
+
+| 项 | 结果 |
+| --- | --- |
+| 1440 宽：4 行模型表、5 列表头、行高 100–118px | 表宽 1166，无溢出；配置卡 1200 宽；`pageOverflow=0` |
+| 配置三组字段顶对齐 | 「启动与预加载」两字段 top=1373；「常驻与资源」三字段 top=1531；「调用与白名单」两字段 top=1695（同组同行严格对齐） |
+| 配置加载后不误报改动 | `dirty=false`、`#mdSave.disabled=true`、底部显示「当前生效：最大常驻 3 · 空闲卸载 关闭 · 懒加载 关 · 模型切换 允许」 |
+| 预加载 pill 互斥 | 点「全部已安装」→ `all:on` 且 pistachio 自动 off、dirty=true；点 pistachio → 恢复原状 dirty=false；点「不预加载」→ `none:on`、dirty=true |
+| 空态/保存 payload | 全部取消勾选 + 最大常驻 4 + 空闲卸载 120 + 懒加载开 + 白名单 pistachio → PUT 体 `{"preload_models":["none"],"default_model":"pistachio","lazy_load":true,"max_resident":4,"idle_unload_s":120,"memory_guard":true,"local_models":["pistachio"],"allow_model_switch":true}`；空闲文案实时变「空闲超过 120 秒后自动卸载，释放内存/显存」 |
+| 还原 | 改动后点「还原为当前配置」→ `max_resident` 回到 3、dirty=false、保存按钮禁用、toast「已还原为当前生效配置」 |
+| 白名单空态 | 摘要「未设置 留空时后端默认允许全部模型」；勾选 pistachio → 「已选 1 个 仅所选模型对本地调用方开放」，dirty=true |
+| 多状态渲染（mock） | ready：`卸载/设为默认` + 启动 5 分 12 秒/调用 43 ms/已常驻/PID/执行中 1；loading：进度条 value=63.2、`加载权重 · 63% · 预计还需 约 1 分 35 秒 · 已用 140s`、按钮「取消加载」；failed：红色进度条、`内存不足：需要 10.5 GB，可用 6.2 GB`、`重试加载/重置状态/设为默认`；未安装：进入「未安装权重 1」分区行、`安装权重 →`、资源列「权重未安装」；摘要 `1 就绪·1 加载中·1 失败·1 未安装` |
+| 已常驻快捷加入白名单 | 就绪 uspto50k 时 `#mdWlQuick` 显示「+ uspto50k」；点击后摘要变「已选 1 个」、快捷区隐藏、dirty=true |
+| busy 交互 | 点击 uspto_full「加载」挂起请求期间：按钮文案变「加载请求中…」且 `disabled`、同行的「设为默认」也 disabled；只发出 1 次 `POST /admin/api/models/uspto_full/load` |
+| 宽度 1280 / 1100 / 1024 / 760 / 520 / 390 | `docOverflow=0`、无越界元素；≤1100 表格转卡片、≤640 单列；配置列数 2→2→2→1→1→1，保存条按钮 ≤760 通栏（宽 642 / 402 / 272）；所有 switch 轨道与文案同行 |
+| 控制台 | `exceptions: 0`，无 console error |
+| 真实后端配置 | 验证后用 `/admin/api/models` 确认仍为 `preload=["pistachio"], local=[], default="pistachio", max=3, idle=0, lazy=false, guard=true, switch=true`（未被测试改动） |
+
+#### 25.6 变更文件
+
+- `app/admin_ui/pages/models.js`（表格渲染、配置三组重排、改动检测、白名单摘要与快捷加入、`load()` 合并 `settings.model_keys`、IntersectionObserver 吸底）
+- `app/admin_ui/core/ui.js`（`modelCardHtml` → `modelRowHtml` / `modelTableHtml`）
+- `app/admin_ui/core/state.js`（`patchLiveProgress` 改为 `#mdTbl tr[data-live-key]` 就地刷新）
+- `app/admin_ui/admin.css`（新增表格与配置面板样式、删除 `.model-card`、修复 sticky 遮挡）
+- `app/admin_ui/index.html`（`#i-check` 图标、`v=0.5.6`）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+### §26 全站相邻区块零间距排查修复 + 模型服务配置卡按功能重构（2026-12-29）
+
+#### 26.1 需求原文
+- 图 1（用量统计页）：周期按钮行与统计条之间零间距贴死 →「相同问题都检查一下修复」。
+- 图 2（模型管理页「模型服务配置」）：「启动与预加载」重新设计 UI；「默认模型」下拉删掉；「常驻与资源」重新设计 UI；「调用与白名单」重新排列分布 →「直接重构，按功能分析设计」。
+
+#### 26.2 全站间距缺陷排查与修复（`admin.css` + `docs.js`）
+
+根因：页面由多个块级片段（`.btn-row` / `.stats-strip` / `.grid` / `.copy-box` / `.docspre` / `.table-wrap`）直接拼装，前一块只有 padding 或 `margin-bottom`、后一块没有 `margin-top` 时贴死；`.group`（接入指南步骤卡）内部只有 padding，子元素之间没有任何垂直间距。
+
+新增规则（集中一处，见 `admin.css`「相邻区块垂直节奏」注释）：
+- `.btn-row + .stats-strip / + .card / + .grid / + .table-wrap { margin-top: var(--sp-2) }`（16px）—— 修复图 1 用量统计的周期按钮行贴统计条，同时覆盖 `.btn-row` 后接卡片/表格/网格的所有页面。
+- `.btn-row + .copy-box { margin-top: var(--sp-1) }`（8px）—— 账号与同步页端点编辑。
+- `.doc-tabs + .card { margin-top: var(--sp-2) }`。
+- `#lgRows { margin-top: 10px }` —— 运行日志级别按钮行 → 日志列表。
+- `.row-between + .docspre { margin-top: 8px }` —— 接入指南「最小请求示例」标题行 → 代码框。
+- `.grid { margin-bottom: var(--sp-2) }` + `.grid > .card { margin-bottom: 0 }` —— **`grid` 子项的 `margin-bottom` 不参与行轨高度**，`.card` 自带的 `margin-bottom:16px` 在 `.grid.c2` 内既让网格底部贴住下一个块、又让上下两排网格高度不一致；改为由 `.grid` 自身统一控制。
+- `.field > label + input, .field > label + .check-list { margin-top: 6px }`、`.field > input + .field-hint { margin-top: 6px }` —— 共享算力/设置页 `.field` 内标签与控件、输入与提示。
+- `.access-steps .group` 改为 `display:flex; flex-direction:column; align-items:stretch; padding:12px` + `.access-steps .group > * + * { margin-top: 8px }`，内部 `.row/.btn-row/.copy-box(.copy-box input)` 宽度 100% —— 接入指南三张步骤卡内「标题 → 控件 / 按钮行 → Key 列表 / 行 → 说明」不再贴在一起。
+- 次级统一：`.card-head > div:first-child > .card-sub { margin-top: 3px }`、`.md-cell-line + .md-cell-line { margin-top: 3px }`、`#mdInstallBar .card-sub { margin-top: 3px }`、`.doc-model > * + * { margin-top: 6px }`（`pages/docs.js` 模型清单 `group` → `group doc-model`）、`.stat-big` 下边距 2→4px、`.st-tile-val { margin-top: 5px }`、`.st-hero-title + .st-hero-sub { margin-top: 6px }`、`.st-hint { margin-top: 2px }`。
+
+保留未动（判定为设计预期）：`tr` 之间、`.log-row`/`.st-item` 连排（有分隔线/背景色）、`.bar` 与刻度标签之间 4px。
+
+#### 26.3 模型服务配置卡按功能重构（`pages/models.js` 整文件重写）
+
+**信息架构**：卡头（标题 / 说明 / 「还原为当前配置」）→ 四个浅灰底功能区 `.cfg-func`（编号 + 标题 + 副标题说明 + 控件）→ 底部保存条 `.cfg-foot`（sticky）。
+
+| 区 | 标题 | 设计 |
+| --- | --- | --- |
+| 1 | 启动时预加载 | 分段选择 `指定模型 / 全部已安装 / 不预加载`（`.cfg-seg`，选中态 `aria-pressed` + 主色高亮）；`指定模型` 展开 2 列模型行卡片 `.cfg-model`（`check-pill`：名称 + key；未安装权重置灰并标「未安装」标签，点击 toast「该模型尚未安装权重，无法预加载」）；一个都没选时提示「尚未选择模型：保存后将视为『不预加载』」；`全部已安装` 列出将被预加载的模型名；`不预加载` 说明不自动加载。切换模式保留已选具体模型；切回 pick 且无选择时自动回填当前默认模型（若已安装） |
+| 2 | 常驻与资源 | 三张等宽白底 `.cfg-cell`（`.cfg-res-grid` 3 列，≤1080px 2 列，≤760px 1 列）：最大常驻逆合成模型数（1–5，label 两端对齐范围胶囊）、空闲卸载（秒，0–86400，`#mdIdleHint` 实时提示：0→关闭自动卸载/常驻直至手动卸载或超上限；>0→空闲超过 N 秒后自动卸载）、严格内存守卫（自定义开关 `.cfg-switch-row` + 右侧状态字「严格 / 宽松」实时切换） |
+| 3 | 调用策略 | 两列 `.cfg-policy-grid`（≤900px 单列）：模型选择（允许调用方按 `model` 参数选择已加载模型 / 仅默认，状态字「允许 / 仅默认」；hint 中 `#mdDefaultName` 实时显示当前默认模型并说明「在下方模型列表行内『设为默认』」）、未加载模型（懒加载 / 直接报错，状态字「自动加载 / 直接报错」；hint 说明仅异步作业生效） |
+| 4 | 本机可调用模型 | 白名单，按功能放到最后：摘要 `.wl-summary`（`已选 N 个 / 未设置 · 留空时后端默认允许全部模型`）+ 2 列模型行（勾选 + 右侧 `.wl-side` 状态位：已常驻绿标「已常驻」且未勾选时附「+ 加入」快捷按钮 / 加载失败红标 / 未安装灰标）+ 虚线顶栏 `#mdAvail`「实际可调用（登记 ∩ 已加载）：…」+ 规则提示（与已常驻状态取交集；仅在 3「调用策略」允许切换时支持按参数选模型） |
+
+**删除「默认模型」下拉**：默认模型仍由模型列表行内「设为默认」维护；`cfgState / readConfigDraft / cfgIsDirty` 均不再包含 `default_model`，保存 payload 只提交 `preload_models, lazy_load, max_resident, idle_unload_s, memory_guard, local_models, allow_model_switch`。后端 `PUT /admin/api/settings` 是**部分更新**（只校验并写入传入 key），不传 `default_model` 时原值保持不变；同时消除了此前 `forward_pistachio`（独立正向进程）可选为默认的隐患。
+
+**交互与状态**：
+- `syncConfigDirty()`：只有存在改动才启用 `#mdSave`、卡片加 `.dirty`、保存条切到橙色「有未保存的修改…」；`#mdReloadSettings` 还原并 `force` 重绘。
+- 保存成功后先用保存成功的值更新本地 `state.data.models.settings` 基线再 `loadPage()`（否则后端把 `['none']` 归一成 `[]` 后签名不变不重绘，draft 与 saved 恒不等，保存条收不起来）；并 `blur` 卡内焦点（点击保存后焦点停在 `#mdSave` 上，`renderConfig` 会因「焦点在卡内」跳过重绘，导致「当前生效」摘要不更新）。
+- 保存条仅在卡片进入视口（`.md-cfg.in-view`，IntersectionObserver）时 `position: sticky; bottom: 0`；≤1080px 摘要与按钮换行、按钮通栏，避免吸底条过高遮挡内容。新增 `teardown()` 在切页时断开 observer。
+- switch 状态字在 `change` 时同步；`#mdIdle` 在 `input` 时更新 hint 与 dirty。
+
+**样式（`admin.css`）**：删除旧 `.cfg-group / .cfg-grid(-2/-3) / .cfg-field* / .cfg-tip`；新增 `.cfg-func(-head/-no/-title/-sub)`、`.cfg-preload-top`、`.cfg-seg(-btn)`、`.cfg-model-list`（2 列）/`.cfg-model`/`.wl-tag(.ready/.loading/.failed)`/`.wl-side`、`.cfg-avail`、`.cfg-res-grid`/`.cfg-policy-grid`/`.cfg-cell`/`.cfg-label`/`.cfg-range`/`.cfg-ctl`、`.cfg-switch-row`（隐藏原生 input + `.track` 34×20 轨道 + 状态字 `margin-left:auto`）、`.cfg-switch-state`；保留 `.cfg-foot*`、`.md-cfg.dirty`、`.cfg-hint/.cfg-empty`。`cfg-hint` 上方新增 `#mdPreloadHint` 随勾选状态显隐（`.hidden,[hidden]{display:none!important}`）。
+
+#### 26.4 验证（Chrome 无头 + CDP / `127.0.0.1:8001` / 1440×900 与 1000×800；`PUT /admin/api/settings` 用 Fetch 拦截记录回执 + 让随后的 `GET /admin/api/models` 回显新 settings，**真实后端配置未改动**）
+
+| 项 | 结果 |
+| --- | --- |
+| 全站零间距扫描（12 页 + docs 3 tab + settings 各 tab，测所有上下相邻元素 gap<6px） | 修复点全部达标：用量 `.btn-row→.stats-strip` **16px**、运行日志 `#lgLevels→#lgRows` **10px**、账号 `btn-row→copy-box` **8px**、接入指南 3 张 `.group` 内子项间距均 **8px**、接口文档模型清单各行 **6px**、`.grid.c2` 与后续 `.card` **16px**（原 0）；剩余 <6px 仅图表刻度 4px、card-title→card-sub 3px、st-tile 4/5px 与 log-row/st-item 分隔线（预期内） |
+| 配置卡结构 | 四个功能区标题依次 `启动时预加载 / 常驻与资源 / 调用策略 / 本机可调用模型`；无 `#mdDefault`、配置卡内无任何 `<select>` |
+| 初始态 | 分段 active=`pick`，勾选 `["pistachio"]`，`#mdSave.disabled=true` |
+| 分段切换 | `all` → active=all、dirty、按钮启用、文案含「全部已安装」；`none` → 无 `#mdPreload`、文案含「不自动加载」；切回 `pick` → 自动回填 `pistachio`、dirty=false、按钮禁用 |
+| 取消勾选与回勾 | 取消 pistachio → `#mdPreloadHint` 可见且含「尚未选择模型」、dirty；回勾 → 提示隐藏、dirty=false、按钮禁用 |
+| 还原为当前配置 | 点击后回到 `["pistachio"]`、dirty=false、按钮禁用 |
+| 空闲卸载 / 开关状态字 | `#mdIdle=120` → hint 含「120 秒」、dirty；`#mdGuard/#mdLazy/#mdAllowSwitch` 切换 → 状态字 `宽松 / 自动加载 / 仅默认` |
+| 白名单 | 勾选 uspto50k → 摘要「已选 1 个」；取消 → 「未设置 · 留空时后端默认允许全部模型」 |
+| 保存 payload | `{"preload_models":["pistachio"],"lazy_load":true,"max_resident":3,"idle_unload_s":120,"memory_guard":false,"local_models":["pistachio"],"allow_model_switch":false}`；keys 恰为 7 个，**不含 `default_model`** |
+| 保存后状态 | 模拟后端回显 → `dirty=false`、`#mdSave.disabled=true`、「当前生效」摘要与保存值一致 |
+| sticky 保存条 | 滚到卡中段：`in-view=true`、`position=sticky`、`footBottom=851 ≤ vh=900`、不越出卡片 |
+| 宽度 1000（侧栏展开） | `scrollWidth=1000=innerWidth`、无越界元素、配置卡宽 760；`.cfg-res-grid` 2 列、`.cfg-policy-grid` 2 列、模型列表 2 列；吸底条摘要与按钮换行（按钮通栏）无遮挡 |
+| 切页往返 | models → overview → models：配置卡与保存按钮正常、无异常；`teardown()` 断开 observer |
+| 控制台 | `exceptions: 0`、无 console error |
+| 真实后端配置 | 验证后仍为 `preload=["pistachio"], default="pistachio", max=3, idle=0, lazy=false, guard=true, switch=true, local=[]`（测试期间未写入） |
+
+#### 26.5 变更文件
+- `app/admin_ui/admin.css`（全站间距规则；配置卡样式整段重写；≤1080px 吸底条适配）
+- `app/admin_ui/pages/models.js`（整文件重写：四区功能布局、分段预加载、删除默认模型字段、开关状态字、`#mdPreloadHint`、保存基线更新与焦点释放、`teardown()`）
+- `app/admin_ui/pages/docs.js`（模型清单 `group` → `group doc-model`）
+- `app/admin_ui/index.html`（`admin.css` 与 `core/app.js` 版本 `v=0.5.7`）
+- `docs/installer-fixes-2026-12-27.md`（本节）
+- 生效方式：刷新管理后台页面即可（静态资源 `no-store`）；后端未改动、无需重启服务。
+
+### §27 第 4 区「本机可调用模型」摘要条重做 + 懒加载说明与真实行为对齐（v0.5.8）
+
+**需求原文**：第八轮用户附图两张（红框分别框住第 4 区 `.wl-summary` 的空态「未设置 留空时后端默认允许全部模型」与已选态「已选 1 个 仅所选模型对本地调用方开放」），要求「这里 ui 优化」；并同时提出了一组关于懒加载 / 空闲卸载 / 共享算力上报 / 本地直连的设计问题（答复见对话，不涉代码改动）。
+
+#### 27.1 问题
+1. 旧摘要行只有「pill + 一句话」，与下面独立的 `.cfg-avail` 虚线块重复（摘要说“允许全部/仅所选”，底部又说“实际可调用（登记 ∩ 已加载）”），信息分两处、语义层级弱。
+2. ③ 懒加载 hint 写「开启后作业请求未加载的模型会自动加载再执行；同步推理请求与关闭时均直接报错」，与后端真实行为不一致。
+
+#### 27.2 改动
+- `app/admin_ui/pages/models.js`
+  - 新增 `wlSummaryMainHtml(n)` / `wlSummaryHtml(n, available)`：第 4 区顶部改为**生效状态条** `.wl-status`（左侧 3px 色条：橙色=不限制 / 主色=白名单模式；标题「不限制模型范围 / 白名单模式」+ 状态标签「未设置白名单 / 已选 N 个」；下行一句语义说明；右侧虚线分隔的「实际可调用」+ 绿色 chip 或「无」）。`#mdAvail` 并入状态条右侧成为 `#mdLocalSummary` 的子节点，`.cfg-avail` 独立块与 `.wl-quick` 废弃、样式删除。
+  - `localModelsHtml(st, keys, models)` 去掉尾随 `.cfg-avail`；`availHtml(available)` 改为「标签 + `.wl-chip` 列表 / 无」。
+  - `refreshWhitelistUi(data)` 内同步改成语义标题 + 标签 + 说明 + 右侧 `#mdAvail` 重建。
+  - ③ 懒加载 switch 文案与 hint 改为真实行为：开关「懒加载：作业执行前模型未就绪时自动加载」；hint「仅作用于已入队的作业（执行前模型被卸载或进程失效时自动重新加载）。本地 API 请求在入队前就会校验模型是否已加载，未加载时直接返回 403 / 503，不会自动加载——请先加载模型或改用异步作业。」（title 同步改）。
+- `app/admin_ui/admin.css`：删除 `.wl-summary` / `.wl-quick` / `.cfg-avail`；新增 `.wl-status`（含 `.empty` / `.set` 左边框色）、`.wl-status-main/-title/-tag/-desc/-eff`、`.wl-eff-label`、`.wl-chip`（绿色 chip）、`.wl-eff-none`；`max-width: 720px` 时右侧「实际可调用」换行到说明下方（上虚线、去左虚线）。
+- `app/admin_ui/index.html`：`admin.css` / `app.js` 版本 `v=0.5.8`。
+- 后端未改动、未重启；真实配置仍为 `lazy_load=false / idle_unload_s=0 / max_resident=3 / memory_guard=true / preload=["pistachio"] / local_models=[] / allow_model_switch=true / default_model="pistachio"`。
+
+#### 27.3 验证（无头 Chrome + CDP，1440×900 与 1000×800、640 宽）
+| 断言 | 结果 |
+|---|---|
+| 空态状态条 | `wl-status empty`，标题「不限制模型范围 · 未设置白名单」，说明含「所有已安装」，左侧橙色 `rgb(201,122,12)`、白底，合并「实际可调用 无」 |
+| 已选态状态条 | `wl-status set`，标题「白名单模式 · 已选 1 个」，说明「仅勾选的 1 个模型对本地调用方开放…」，勾选后卡 `dirty=true`、保存按钮启用 |
+| 取消勾选 | 回到 `empty` 文案 |
+| 实际可调用 chip | 拦截 `/admin/api/models` 令 `available_models=["pistachio"]` 后，右侧显示绿色 `pistachio` chip（`sameRow=true`） |
+| 1000 宽 | `scrollW=1000=innerW`、状态条不溢出、左右同排（main 547px / eff 93px） |
+| 640 宽 | 无横向溢出，「实际可调用」换行到说明下方（`effBelow=true`） |
+| 懒加载 hint | 含「入队前」「403」 |
+| 控制台 | `consoleErrors=0`，12 项断言全过 |
+
+#### 27.4 设计问题答复要点（代码事实）
+- 懒加载：`JobManager.submit()` → `access.resolve_model()` 在入队前用 `local_models()`（登记 ∩ 已安装 ∩ `state=="ready"` ∩ `worker_health` 0.8s）硬拦截，未加载直接 403 `MODEL_NOT_READY` / 无就绪模型 503 `NO_READY_MODEL`，**不会自动加载**；`_execute()` 的 `lazy_load` 分支仅对「提交时 ready、执行前被卸载/淘汰/进程失效」的竞态与 community 任务可达。同步请求 `_run_sync` 最长等 420s（search `min(time_limit,600)+420`）后 504 `TIMEOUT` 并 cancel；上层 Node 直连 `device.service.runDirect` 默认 `timeoutMs=120000`（min 5000 / max 600000），即 120s 先断为「推理服务请求超时」。
+- 空闲卸载：`_monitor_loop` 每 10 tick（≈10s）调 `_idle_sweep()`，`idle_s=int(runtime_config.get("idle_unload_s") or 0) <= 0` 直接返回；受害者 = `ready ∧ inflight==0 ∧ 非 default_model ∧ last_used_at 非空 ∧ now-last_used_at>idle_s`；`unload()` 里 `inflight>0` 抛 409 `MODEL_BUSY`。默认模型永不空闲卸载。仓内无任何 `_idle_sweep`/空闲卸载测试（grep 仅命中 `model_manager.py`），且当前真实配置 `idle_unload_s=0`，该路径从未启用过。卸载后再请求：不在 `local_models()` → 403，**不会自动回载**（`forward`/`use_forward_filter` 经 `ensure_forward_ready()` 每 5s 轮询至多 120s 自动加载除外）。
+- 上报机制：`provider_agent.registered_models()` = 登记（空则硬件推荐）∩ 已安装 ∩ `can_run_idle` ∩ `state=="ready"`；`_heartbeat_loop` 未注册先 `POST /provider/register`（`registration_payload`），之后每 `_HEARTBEAT_INTERVAL_S=10s` `POST /provider/heartbeat`（同 payload + `accepting_jobs`/`idle_only`/`load`/`current_job`/`stats`）；`_claim_loop` `POST /provider/claim {models, max_wait_s:20}` 长轮询 20s（timeout 30s），拿到任务 `jobs.submit(source="community")`；`accepting_jobs()` 受 `max_concurrency`（1–4 默认 1）、`idle_only`（`local_busy()`：模型加载中 或 `jobs.has_local_work()`）约束；本地任务到达时 `JobManager.submit` 把运行中 community 作业标 `preempted=True` 并经 `preempt_hook → report` 线程 `POST /provider/jobs/{id}/release` 回队。上报/心跳/接单均为后台出站线程，**不增加本地请求延迟**；但每次本地 API 调用 `resolve_model → local_models()` 会对每个 ready 槽做 `worker_health(port, timeout=0.8)` HTTP 探活（最多 4 次），是本地请求的潜在额外毫秒级耗时。社区任务与本地任务共享同一 `jobq-<model>` 单消费者队列（`_ModelQueue`：`predict` 高优、本地优先于社区）。
+- 本地直连建议（待确认后可实施，本轮未改后端）：A. 同步路径快失败（`resolve_model` 对 `lazy_load=true` 的异步作业放行，由 `_execute` 加载）；B. 未加载模型走 `POST /v1/jobs`（或统一入口 `POST /` `action=jobs`）+ `GET /v1/jobs/{id}` 轮询 / `GET /v1/jobs/{id}/events` SSE；C. 常驻默认模型（preload 含 default、`idle_unload_s=0`）或 `max_resident` 按显存规划；D. 上层直连 `timeoutMs` 与网关 `wait_s` 对齐（直连改为异步作业 + 轮询）；E. `local_models()` 健康探测加短 TTL 缓存。
+
+---
+
+### §28 第九轮：全站去服务器地址 · 接口文档重排 · 苹果式账号中心 · 算力共享重设计 · 账号与反馈拆分（v0.5.9 / 后端 0.3.7）
+
+**需求原文**：「把精力放在 ui 设计和交互上，而不是文字上」；任务中心来源下拉三个值「都是啥意思」；接入指南 / 接口文档顶部地址条与请求参数模式按钮「ui 不协调」；「这个界面重新设计，参考苹果设置的账号中心，只设置检查更新按钮，地址不要显示出来，登录后要显示登录者的基本信息」；「这一段 ui 重新设计，后台地址不要显示」；「账号与反馈里面。报错应该主动上报，反馈是反馈应该分开，感觉和账号和功能这些相关。上报地址不应该显示出来，**任何地方都不应该显示服务器地址**。」
+
+#### 28.1 后端（已重启，`/admin/api/service/restart` 5s 恢复）
+- `app/services/diagnostics.py`：新增 `report_async / report_feedback / status`；`event_log` error/critical 与 Python `ERROR+` 日志自动上报；`job_manager._fail` 非预期错误码记 error；`main.py` 500 处理器去掉登录门控；同一错误指纹去重只报一次；`/admin/api/feedback` 返回 `{ok, enabled, presence_enabled, device_code, reason, pending, node_id, version}`，**不再返回任何 endpoint/URL**；`PUT /admin/api/feedback {enabled|presence_enabled}` 两个开关分开。
+- `app/services/provider_agent.py`：`scrub_hosts()` 对全部外发文本与日志脱敏；`cloud_sync.public_host()` 只回主机名（`server`/`cloud_server` 均为 `103.236.82.211`，`recent` 中不再出现 `http://…:5005`）。
+- `app/services/api_docs.py` / `admin.py`：`/admin/api/access` 的 `base_url/endpoint_url/v1_url` 返回 `{base_url}` 占位，`snippets.*` 与 `docs.cli_notes` 统一 `{base_url}`；`/admin/api/settings/boot` 的 `endpoint` 改为 `{host, source, updated_at, ok}`（仅主机名）。
+- `app/services/boot_config.py`：`HOST` 字段描述改为「默认仅本机可访问；对外提供服务请置于 TLS 反向代理之后」（原描述含 `127.0.0.1`，已去除）。
+- 兼容保留：`/cloud/endpoint/refresh` 等旧接口仍在，但前端已无入口。
+
+#### 28.2 前端（`v=0.5.9`，静态资源 `no-store`，刷新即生效）
+- **全站不显示地址**：`core/util.js` 新增 `fillBaseUrl()`（展示用占位符 `{base_url}`，复制时替换为 `location.origin`）；`core/app.js` 的 `copy-endpoint / copy-access-curl / copy-code / data-doc-copy` 全部走注入；`index.html` 移除 `#sideBase`（侧栏不再显示地址）。
+- **任务中心来源**：`core/ui.js` 新增 `SOURCE_LABEL / SOURCE_HINT / sourceLabel / sourcePill`；`pages/jobs.js` 下拉改为 `全部来源 / 同步调用 / 异步作业 / 社区任务`，表格与详情同用中文 pill；`pages/usage.js` 最近请求与「按来源」同步中文化。
+- **接入指南**（`core/ui.js` `accessGuideHtml`）：第 ① 步 `POST /` 胶囊 + 复制按钮；② API Key 改 `.access-keys` 纵向列表（名称 + 掩码），不再横向挤压；③ 可用模型改 `.access-models` 多 pill 换行；第 ④ 步最小示例保留 `{base_url}` 占位，复制时注入。
+- **接口文档**（`pages/docs.js` 重写）：顶部地址条移除，改为 `#docHead .doc-entry`（标题 + 复制 cURL）；请求参数的模式按钮改为分段控件 `.doc-modes / .doc-mode-btn`（单步预测 / 多步搜索* / 可行性评分 / 正向预测），下方 `.doc-mode-hint` 单行说明当前模式；`displayCode()` 把代码块中的地址收起为 `/`；各 tab（模型清单 / 响应 / 端点 / 错误码 / 示例 / CLI）全部去地址；所有复制按钮为 `data-doc-copy`，复制时注入 `location.origin`。
+- **账号与同步**（`pages/account.js` 重写，参考苹果设置账号中心）：
+  - 未登录：居中头像 +「未登录云端账号」+ 两个状态 pill + 主按钮「登录云端账号」+ 版本号；下方 4 行列表（本地推理 / 云端记录 / 本机设备码 · 复制 / 共享算力）；**无检查更新按钮、无任何服务器地址**。
+  - 已登录：头像（优先云端头像，否则首字母）+ 昵称 + `邮箱 · UID` + 自动同步/最近同步/版本 pill；**唯一主按钮「检查更新」**（`checkUpdate(true)`，无更新 toast「当前已是最新版本 v0.3.7」，有更新弹更新弹窗）；列表：自动同步开关 + 立即同步 / 积分总余额·累计贡献·在线共享节点·本机节点 / 设备码·归属状态·我的设备·设备管理 / 节点 ID·绑定方式·云端节点 / 最近算力贡献表 / 退出登录。
+- **算力共享**（`pages/provider.js` 重写）：删除「后台服务器」stat、「后台地址跟随云端地址」开关、「后台服务器地址」输入框与 `bindFollowToggle()`；4 个 stat 改为 连接状态 / 本机节点（已注册 N / 在线·离线 pill）/ 最近心跳·接单 / 今日社区任务；配置卡 `.pv-form` 两列三块：接入（启用共享算力开关 + 托管令牌）、节点（节点名 / 仅空闲时接单 / 最大并发）、共享的模型（`.check-pill` 多选）；保存不再提交 `provider_server`，保存前固定 `POST /admin/api/cloud/server/follow {enabled:true}`；新增 `cleanMsg()` 把消息中的 URL / IP 折叠为「后台服务」。
+- **系统设置 → 账号与反馈**（`pages/settings.js`）：拆为 5 张卡——账号与云端（自动获取 pill + 本机版本，无地址；登录/账号中心 + 检查更新按钮）、异常自动上报（`enabled` / `presence_enabled` 两个开关走 `PUT /admin/api/feedback` + 设备码复制 + 节点标识 + 待发送条数，无上报地址）、问题反馈（手动 `POST /admin/api/feedback/report`）、管理后台密码、更多设置；应用设置 tab 隐藏重复的 `AUTO_REPORT / ANON_PRESENCE` 开关；`#refreshEndpoint` 与 `endpointCard` 移除；`#copyDeviceCode` 统一走 `copyText()`（修复 Win 非安全上下文复制失败）。
+- **运行日志**（`pages/logs.js`）：新增 `safeMsg()`，把历史事件里的 `http://…:5005` 等折叠为「后台服务」；`.log-row .grow` 允许断行，480 宽不再横向溢出。
+- **样式**（`admin.css`，900+ 行）：新增 `.endpoint-chip`、`.access-keys / .access-key / .access-models`、`.doc-entry / .doc-modes / .doc-mode-btn / .doc-mode-hint`、`.ac-profile / .ac-avatar / .ac-name / .ac-mail / .ac-tags / .ac-actions / .ac-list / .ac-row / .ac-num / .ac-signout`、`.pv-form / .pv-sec / .pv-switch-row / .check-pill`、`.fb-toggles / .st-item*`；响应式 900px / 760px 两档；`.btn .ico` 13~15px、按钮文字统一包 `<span>` 保证图标与文字间距（含 settings / docs / account / provider / ui / app / models / users / logs / install）。
+- 一并修复：图标包裹改造中 4 处字符串漏引号（`core/ui.js` ×2、`pages/docs.js`、`pages/settings.js`）导致模块解析失败、整页停在「加载中…」的问题。
+
+#### 28.3 验证（后端重启后 + 无头 Chrome + CDP）
+| 断言 | 结果 |
+|---|---|
+| 后端 `/admin/api/feedback` | 无 endpoint/URL；`enabled=true presence_enabled=true`，`device_code=RS-26C9-1818-7F78` |
+| `/admin/api/provider` | `server=cloud_server=103.236.82.211`（主机名）；`recent` 最新「共享算力已连接（节点 qirly）」无 URL |
+| `/admin/api/access` | `base_url=endpoint_url=v1_url={base_url}`；`curl_infer` 以 `curl -X POST {base_url}/ \` 开头 |
+| `/admin/api/settings/boot` | `endpoint={host,source,updated_at,ok}`；HOST 描述不含 `127.0.0.1` |
+| 页面文本脱敏（1440 / 1000 / 480，overview·usage·jobs·models·account·provider·docs 各 tab·settings 各 tab·logs·access） | 全部 `forbidden=[]`（无 `127.0.0.1 / 103.236 / http(s):// / :5005 / :8001`） |
+| 复制注入 | `copy-endpoint` → `http://127.0.0.1:8001/` +「接口地址已复制」；`copy-access-curl`、`docs copy curl_infer` → `curl -X POST http://127.0.0.1:8001/ …` +「示例已复制」 |
+| 检查更新 | settings 账号与反馈 `#stCheckUpdate` → toast「当前已是最新版本 v0.3.7」；mock 登录态账号中心主按钮为「检查更新」 |
+| 自动上报开关 | 关闭 → `PUT /feedback enabled=false` 且 `/feedback` 返回 `false`；再开 → 恢复 `true` |
+| 应用设置 tab | 不再出现 `AUTO_REPORT / ANON_PRESENCE` 字段 |
+| 设备码复制 | toast「设备码已复制」 |
+| 来源下拉 | `[]=全部来源, sync=同步调用, api=异步作业, community=社区任务` |
+| 文档模式分段 | 4 个按钮（单步预测/多步搜索*/可行性评分/正向预测），切换后正文变化 `true` |
+| 布局溢出（1440/1000/480 全页 + 登录态 mock 账号中心） | `doc=false`，`bad=[]`；`access@1000` 旧溢出（`.group 268>229`）已消除 |
+| 控制台 / 运行时错误 | 0（第一轮、第二轮、mock 登录态三套脚本均 `[]`） |
+
+验证脚本与临时截图位于 `scripts/tmp_cdp_verify.mjs`、`scripts/tmp_cdp_r9b.mjs`、`scripts/tmp_cdp_r9c.mjs` 与 `tmp/r9/`，验证后已清理。
+
+---
+
+### §29 第十轮：默认模型空闲卸载 · 懒加载/空闲卸载强绑定 · 共享算力节点令牌与主动轮询 · 结果用后丢弃与超时过期（v0.6.0 / 后端 0.3.8）
+
+**需求原文**：「默认模型也要支持空闲卸载，如果开启的话，空闲卸载和懒加载应该绑定，空闲卸载必须开懒加载。然后共享算力是不是可以不使用key直接排队使用模型（或者使用自生产key），只有本地直连需要key，全部使用轮询机制吧，本地或者云端，暴漏的api是给本地使用的，共享算力是主动请求和主动上报结果，结果被使用后就应该丢弃，如果超过时间及时过期。上报已经在运行的模型和支持懒加载启动的模型。懒加载关闭又没模型就不能使用，直接报错。放通异步懒加载。」
+
+#### 29.1 本地后端（`model-backend`，重启后生效；`VERSION="0.3.8"`）
+
+- **默认模型参与空闲卸载**（`app/services/model_manager.py` `_idle_sweep`）：移除 `s.spec.key != self._default_model()` 排除；受害者条件 = `ready ∧ inflight==0 ∧ last_used_at 非空 ∧ now-last_used_at > idle_s`。另加防御：`lazy_load` 未开时直接 return（即使 `idle_unload_s>0` 也不卸载）。
+  - 实测：`PUT /admin/api/settings {"idle_unload_s":12}`（自动带上 `lazy_load=true`）→ `POST /admin/api/models/pistachio/load` 就绪约 90s 后，约 16s 被自动卸载为 `unloaded`（默认模型 `pistachio` 同样参与）。
+- **空闲卸载 ↔ 懒加载强绑定**（`app/services/runtime_config.py` `set()` + `app/api/routes/admin.py` `put_settings`）：
+  - `idle_unload_s > 0` → 自动 `lazy_load=True`；`lazy_load=False` → `idle_unload_s` 归零；
+  - 前端 `pages/models.js` 同步联动：关闭懒加载时 `#mdIdle` 归零并禁用 + hint 说明依赖关系；输入 `idle>0` 自动勾选 `#mdLazy`；`#mdIdleHint` 提示「空闲超过 N 秒后自动卸载（默认模型同样适用）」。
+- **可用模型与懒加载语义**（`app/services/access.py`）：
+  - 新增 `lazy_enabled() / lazy_models() / callable_models()`；`lazy_models()` = 懒加载开启 ∧ 已登记 ∩ 已安装 ∩ `can_run_idle` ∧ 当前未 ready ∧ **无 queued/running 作业**（避免同一模型重复排队/加载）；
+  - `resolve_model()`：懒加载开启 → 请求已安装且可运行模型放通（执行前自动加载）；懒加载关闭 → 只允许 ready 模型，未启动模型 403 `MODEL_NOT_READY`；**没有任何可用模型时直接 503 `NO_READY_MODEL`**（文案区分「懒加载已关闭且当前没有已加载模型……请在管理后台加载模型或开启懒加载」/「懒加载已开启但没有已安装且可运行模型」）；`detail` 带 `available_models / lazy_models / lazy_load / assigned_model`；
+  - `available_public()`（`GET /v1/models/available`）新增 `lazy_models / callable_models`，`details[].lazy_loadable=true/false`；`/admin/api/models` 新增 `lazy_models / lazy_load`；`/admin/api/docs` 新增 `lazy_load / idle_unload_s / available_models / lazy_models / callable_models`，`models[].lazy_loadable / can_run_idle`。
+  - 实测：`lazy_load=false` 且全部 unloaded 时 `/v1/models/available` → `models:[], lazy_models:[], callable_models:[], details[].lazy_loadable=false`；同步 `action=infer` 与异步 `action=jobs` 均 `503 NO_READY_MODEL`；`PUT {"lazy_load":true}` 后 `lazy_models/callable_models=['uspto50k','pistachio','uspto_full','forward_pistachio']`。
+- **放通异步懒加载**（`app/services/job_manager.py`）：
+  - `submit()` 本地分支注释与行为：懒加载开启时 `resolve_model` 放通未启动但可运行模型，`_execute()` 里 `if not is_ready(model)` → `lazy_load` 为真则 `manager.load(model)` 等待就绪后执行；`feasibility`/`search(use_forward_filter)` 再 `ensure_forward_ready()`；
+  - 占位顺序：先不加锁 acquire，作业进入 queued/running 后（对 `lazy_models()` 可见）加载完成再 `acquire`，`finally` 仅在 `acquired` 时 `release/touch`；避免加载期被空闲卸载或重复加载；
+  - 新增 `_EXPECTED_FAIL_CODES`（`MODEL_NOT_READY / NO_READY_MODEL / FORWARD_NOT_READY / MODEL_BUSY / BAD_REQUEST / MISSING_* / UNKNOWN_MODEL …`）：属于用户/环境错误的失败只记 `warn`、不误报为服务故障；`_run_sync` 异常 detail 补 `lazy_models`。
+  - 实测：`PUT {"lazy_load":true}` 后对 unloaded 的 `uspto50k` `POST /` `action=jobs` → `200 {ok:true, job_id, status:"queued"}`；作业触发「需加载模型（懒加载）」并拉起 worker 直至 ready（uspto50k 40.3s / pistachio 92.5s）；重复提交同模型（已有 queued/running 作业）按 `lazy_models()` 语义返回 403 并列出其余「可按需加载」模型。
+- **共享算力节点上报运行中 / 可懒加载模型**（`app/services/provider_agent.py`）：
+  - `registered_models()` = 登记（空则硬件推荐）∩ 已安装 ∩ `can_run_idle` ∩（`state=="ready"` 或 `lazy_load` 开启且 `state in (unloaded, failed, None)`）；
+  - 新增 `running_models() / lazy_models()`（懒加载关闭时 `lazy_models=[]`）；`/admin/api/provider` 与 `registration_payload()/heartbeat_payload()` 新增 `running_models / lazy_load_models / lazy_load_enabled / registered_models / shared_models`；`models[]` 每项新增 `running / lazy_load` 布尔；
+  - 令牌：`provider_token` 只能由云端登录流程自动签发（`nsk_` 账号托管 / 未登录 `nsk_anon_` 匿名算力），`put_settings` 忽略任何手动提交的 `provider_token`（记一条 warn 事件）；`public_settings()` 只返回 `provider_token_set` 布尔，不返回掩码；`/admin/api/provider` 返回 `provider_bound / provider_anonymous / provider_bound_mode`，不再返回 `provider_token_masked/server URL`；错误/连接记录经 `scrub_hosts()` 折叠为「后台服务」。
+  - 实测：`/admin/api/provider` 加载后 `running_models=['pistachio']`、卸载后 `[]`；`lazy_load_models=['uspto_full','uspto50k']`（运行中模型不重复计入）；`lazy_load_enabled=true`；`online=true, provider_bound=true, provider_bound_mode="managed"`；当前登录态下真实节点仍连生产云（`103.236.82.211:5005` 仅在内部，不在 UI 展示）。
+- **接口文档地址脱敏修复**（`app/services/api_docs.py` `get_docs`）：`build_docs("{base_url}", ...)` 不再传 `_base_url(request)`，`/admin/api/docs` 的 `base_url/endpoint_url/v1_url` 与全部 snippets 均为占位符；前端 `pages/docs.js` 展示为当前访问来源（`POST http://127.0.0.1:8001/` 胶囊）并在复制时注入，页面文本不含云端主机/端口。
+- **前端其它**：`pages/provider.js` 新增 `.pv-model-split` 两行「运行中 / 可懒加载（或懒加载已关闭）」与「免本地 API Key / 用后丢弃 / 超时过期」说明；`pages/docs.js` 头部 pill 增加 `懒加载：开/关` 与 `空闲卸载 Ns`，`kv` 行新增「模型可用性 / 共享算力」；`core/ui.js` 模型表行显示「可懒加载」标记；`index.html` 资源版本 `v=0.6.0`；`app/config.py` `VERSION="0.3.8"`。
+
+#### 29.2 云端后端（`backend`，真实 MySQL 验证；直接调用 service 层，未启动 3000/5005 HTTP 服务）
+
+- **新增 `src/app/retrosyn/services/result.service.js`**（社区结果生命周期）：
+  - `ttlMs()`：`RETROSIN_COMMUNITY_RESULT_TTL_S`（默认 3600s；`<=0` 不过期）；
+  - `describe()/hasResult()/isSaved()/paramsOf()/finishedMs()/expireIfNeeded()/sweepExpiredResults()`；
+  - 过期不新增 DB 列：用 `finishedAt + paramsJson.saveResult + resultJson 是否为空` 推断；`expireIfNeeded(row)` 仅对 `provider==='community'` 生效，过期时置 `resultJson=null`、写 `errorCode='RETROSIN_RESULT_EXPIRED'`、`rev+1` 并 save。
+  - `sweepExpiredResults({batchSize})` 查 `provider:'community', status:'done', resultJson != null, finishedAt < cutoff`，**attributes 必须含 `provider/errorCode/errorText/paramsJson/rev`**（否则 `expireIfNeeded` 读不到 `provider` 提前返回）；单条失败不阻塞整批。
+- **`src/app/retrosyn/services/job.service.js`**：
+  - 新增 `parseMaybeJson / normalizeJsonFields / withResultState / cleanJob`：兼容 MySQL 把 Sequelize `JSON` 列建成 `longtext`（读回是字符串）—— `resultJson/paramsJson/progressJson` 输出前统一还原为对象；`cleanJob()` 列表/提交剔除 `resultJson` 并附 `resultState/resultExpired/resultExpiresAt/resultSaved`；
+  - `get()`：社区作业先 `expireIfNeeded`；`deliverable = describe(row).state==='available' && row.resultJson != null`；**未显式保存**：本次响应返回 `resultJson`（`resultDiscarded=true`）并立刻落库清空 `resultJson=null`、`rev+1`，后续 `get` 返回 `resultState='none'`；**显式保存**（提交 `saveResult/save_result` 或 `POST /jobs/:id/save` `saveResult()`）：`resultDiscarded=false`、多次可读，但仍受 TTL 约束；
+  - 非社区 `persist` 改用 `resultState.paramsOf(row).saveResult`（原 `row.paramsJson?.saveResult` 对字符串恒 false）；
+  - `submit()` 社区分支 `row.paramsJson = { ...payload, saveResult }`（不再强制 `saveResult:true` —— 用完即弃是默认行为）；兼容 `save_result`；返回附 `withResultState`；
+  - `saveResult()`：`parseMaybeJson(row.resultJson)` + `paramsOf(row)` 写入，返回归一化快照。
+- **`src/app/retrosyn/services/provider.service.js`**：
+  - 新增 `modelListsFromPayload(payload, fallback)`：汇总 `registered_models / shared_models / running_models / lazy_load_models / models`，并向后兼容旧节点（`models[].running/lazy_load`）；`shared_models` 并入运行中 + 可懒加载模型，`claim` 按 `shared_modelsOf(row)` 过滤 `params.model || params.params?.model`；
+  - `register()`：**匿名节点**（`anonymous=true, owner_user_id=NULL`）可注册（旧版要求必须已有托管令牌），`deviceCode` 校验；`heartbeat()` 有模型字段时更新四类列表与 `lazy_load_enabled`；
+  - `result()`：匿名/未绑定节点不计积分、不写 `creditLog`、不触发冷却；`writeLedger()` 匿名节点返回 `null`；
+  - `claim()` 内顺带 `resultService.sweepExpiredResults({batchSize:50})`（领取路径惰性清理）；
+  - `contribution()` 只统计 `anonymous:false` 的节点。
+- **定时任务**：`src/app/retrosyn/scheduler/community-result-expire.js`（约定目录自动发现，导出 `{ run(_app, taskConfig) }`）；`src/framework/lifecycle/scheduler/index.js` `DEFAULT_CONFIG.tasks['retrosyn-community-result-expire'] = { enabled:true, intervalHours:1, batchSize:500 }`；实测 `run({}, {batchSize:10})` → `{scanned:0, cleared:0, ttlMs:3600000}`。
+- **数据库迁移（out-of-band 已应用，未写 `sequelize_meta`）**：
+  - `20261227000001-create-node-report`、`20261227000002-anonymous-node-presence`（`retrosyn_provider.anonymous` 列 + 放开 `owner_user_id NOT NULL` + 索引）、`20261227000003-device-code-and-dedupe`、`20261227000004-user-model-devices`；通过 `mod.up({ queryInterface, Sequelize })` 逐个执行均成功。迁移本身幂等，后续 `npm run migrate` 会再跑一遍并登记，无副作用。
+- **云端前端**（`frontend`）：`src/api/retrosyn.ts` `JobRecord` 增加 `resultState/resultExpired/resultSaved/resultDiscarded/resultExpiresAt`；`RouteSearchPanel.vue` 与 `RouteDetailView.vue` 在 `status==='done' && resultExpired` 且无结果时提示「本次结果已超过保留时间并被清除，请重新搜索」；`vue-tsc -b` 通过。
+
+#### 29.3 验证结果
+
+| 断言 / 场景 | 结果 |
+|---|---|
+| `PUT settings {"idle_unload_s":30}` | 返回 `lazy_load=true, idle_unload_s=30`；`PUT {"lazy_load":false}` → `lazy_load=false, idle_unload_s=0`；`PUT {"idle_unload_s":12}` → 自动开懒加载 |
+| 懒加载关 + 无 ready 模型 | `/v1/models/available` → `models=[] lazy_models=[] callable_models=[] details[].lazy_loadable=false`；同步/异步均 `503 NO_READY_MODEL`（文案含「懒加载已关闭且当前没有已加载」） |
+| 懒加载开 | `/v1/models/available` → `lazy_models=callable_models=['uspto50k','pistachio','uspto_full','forward_pistachio']`；`action=jobs` 对 `uspto50k` → `200 queued`；作业命令「需加载模型（懒加载）」→ worker ready（uspto50k 40.3s / pistachio 92.5s） |
+| pending 作业保护 | 同模型已有 queued/running 作业时不在 `lazy_models`，重复提交 403（列出其余可按需加载模型） |
+| 默认模型空闲卸载 | `idle_unload_s=12` → `pistachio` ready 约 16s 后 `unloaded`（默认模型参与 ✓）；已恢复 `lazy_load=false / idle_unload_s=0` |
+| `/admin/api/provider` | 加载后 `running_models=['pistachio']`、卸载后 `[]`；`lazy_load_models=['uspto_full','uspto50k']`、`lazy_load_enabled=true`；`provider_bound=true mode=managed`；无 URL/令牌掩码 |
+| `/admin/api/docs` | `version=0.3.8`；`auth.note/auth.provider_note`、`available/lazy/callable_models`、`models[].lazy_loadable`；JSON 中 URL 数 0 |
+| 云端 e2e（真实 MySQL，`scripts/_e2e/provider_result_e2e.mjs`） | **32/32 PASS**：register/heartbeat 保留并更新 `running_models/lazy_load_models/lazy_load_enabled`、`shared_models` 并入懒加载模型；claim 下发 `{smiles,model}`；result 落库；`list` 不含 `resultJson` 且 `resultState=available`；`get#1` 返回结果且 `resultDiscarded=true` 并清库、`get#2` `resultState=none`；`saveResult` 多次 `get` 仍可读（`resultSaved=true`）；过期 `get` `resultExpired=true`、清库、`errorCode=RETROSIN_RESULT_EXPIRED`；`sweep` `{scanned:2, cleared:2}` 对未读与已保存超期结果均清理；claim 可领 `uspto_full` 懒加载作业、不领不支持模型作业。测试后 `check_clean.mjs` 确认 `retrosyn_job/retrosyn_provider` 残留 0 条 |
+| 云端调度任务 | `community-result-expire.js` 导出 `{run}`；`run({}, {batchSize:10})` → `{scanned:0, cleared:0, ttlMs:3600000}`；DEFAULT_CONFIG 已注册 |
+| 云端前端类型检查 | `vue-tsc -b` exit 0 |
+| 无头 Chrome + CDP（`data/_e2e/cdp_r10.mjs`，1440/1000/480） | **19/19 PASS**：未弹登录框；`#mdLazy/#mdIdle` 联动 4 项 + 提示含依赖关系；`#mdAvail` 列表含 `· 懒加载`；共享算力页 `.pv-model-split`「运行中 无 / 可懒加载 pistachio·uspto_full·uspto50k」+ 说明含 API Key/丢弃/过期；接口文档头部 pill `懒加载：开`、含「模型可用性 / 共享算力」、不含云端主机；模型清单 tab 显示懒加载标记；1440/1000/480 无横向溢出；运行时错误 0 |
+
+**已知环境问题（非本轮改动引入）**：本地推理执行阶段 `loky.process_executor.TerminatedWorkerError`（栈顶 `core/retrochimera/inference/smiles_transformer.py:236 executor.map(canonicalize_smiles_clear_map, ...)`，`get_reusable_executor(max_workers=..., timeout=300)`；`data/logs/worker-uspto50k.log`、`worker-pistachio.log`），模型懒加载本身可拉到 ready，但子进程规范化阶段被终止；已就绪模型上直接同步 infer 同样 503 同错误。本轮未改动 `core/` 推理代码。
+
+**取舍与说明**：
+- 共享算力不用本地 API Key：节点凭云端签发/托管节点令牌（`nsk_…` 账号托管 / `nsk_anon_…` 匿名，拿到匿名令牌的节点不归属账号、不计积分），由节点主动轮询 `claim/heartbeat` 并主动上报 `progress/result/fail/release`；本地直连 `/v1` 仍按 `api_key_required` 强制 API Key。
+- 「结果用后丢弃」默认开启（未勾选保存时首次读取即清库）；显式保存（`saveResult` / `POST /jobs/:id/save`）仍受 TTL 约束；TTL 默认 3600s，可用 `RETROSIN_COMMUNITY_RESULT_TTL_S` 调整（`<=0` 不过期）。
+- 不新增 DB 列做过期标记，改用 `finishedAt + saveResult + resultJson` 推断；若后续需要精确过期时间或「已过期」独立状态，需补迁移。
+- 云端 4 个迁移已实际应用到 MySQL 但未登记 `sequelize_meta`（幂等，可重跑）。
+- 云端 HTTP 服务未启动（3000/5005），本轮云端验证直接走 service 层 + 真实 MySQL；本地 8001 运行中并已重启验证；本地配置恢复为会话初始 `lazy_load=false / idle_unload_s=0`。
+- 验证脚本与临时数据 `data/_e2e/`、`scripts/_e2e/` 验证后已清理。
+
+---
+
+### §30 第十一轮：登录自动签发（404 静默降级）· 上报常开不可配 · 管理后台查看问题反馈 · 节点名系统分配 + 并发封顶 · 社区派单策略 · 设置去重与 ①②③④ 编号 · 内存与泄漏审查（v0.6.1 / 后端 0.3.9）
+
+#### 30.1 需求（用户原文要点）
+
+1. 账号页黄色报错条 `Route POST:/api/retrosyn/v1/my-devices/register not found` 处理掉；「节点 ID：尚未自动签发」→ 登录即自动签发好。
+2. 「自动上报异常」「匿名存在上报」两开关默认开启、不给配置（不可关闭）。
+3. 问题反馈要在管理后台（`C:/Users/22701/Desktop/nodeServers/scaffold` 的应用管理 → 具体应用 → 自己的设置页）可查看。
+4. 节点名称撤销自定义（系统分配）；社区任务并发设上限，防止有人接特别多不执行耽误时间。
+5. 只给派 `pistachio` 运行中模型；懒加载模型轻易不派任务（除非无算力可用）；正向模型要注册；社区任务领到其他模型先查内存够不够、起不来怎么办；跑完没有同模型后续任务要卸载防占用。
+6. 「共享的模型」与「本机可调用模型」白名单设置重复 → 去重，不要这种重复配置。
+7. 模型服务配置区 ①②③④ 编号圆圈 UI 重做。
+8. 确保没有额外的内存占用和内存泄漏。
+
+#### 30.2 本地后端（`E:/retrosyn/model-backend`，`VERSION="0.3.9"`，`index.html` 资源 `?v=0.6.1`）
+
+- **404 静默降级 / 登录自动签发**（`app/services/cloud_sync.py`）：新增 `_is_missing_route(code, body)`（code==404 且 message 含 `not found`）；`ensure_node_token` / `register_local_device` / `sync_now` 的 `/my-devices*` 遇旧云端 404 不再写入 `cloud:last_error`（旧云端未部署 `/my-devices`、`/node/*`，必须静默兼容，不靠改云端消除当前 404）；`adopt_tokens`（登录）无论是否开启共享都登记设备并签发节点 ID；`_once()` 每 60s 调 `ensure_signed_in_node()`；`put_settings` 已登录时补签。账号页文案改为「登录后自动签发 / 签发中…」。
+- **上报常开不可配**（`app/services/diagnostics.py`）：`enabled()/presence_enabled()` 恒 `True`，`set_enabled/set_presence_enabled` 为空操作，`status()` 增 `locked: True`；`report_feedback` 不受开关限制；设置页移除两开关，仅展示「已开启 / 系统固定不可关闭」。
+- **node_name 只读 + 并发封顶**（`app/services/runtime_config.py`、`app/api/routes/admin.py`）：`node_name` 从 `EDITABLE` 移出、`get("node_name")` 恒返回 `system_node_name()`（主机名）；`put_settings` 先过滤 `node_name`（兼容旧前端提交，记 info 日志但不报未知项，也不接受自定义）；`provider_max_concurrency` 在 `_validate_setting` 之前先收敛 `max(1, min(PROVIDER_MAX_CONCURRENCY_CAP=2, n))`（提交 4 返回 ok 且生效值为 2，不再 400）；`_SCHEMA_META["node_name"]` 标 `readonly: True`、并发 desc 改为「1 ~ 2」。
+- **派单策略与模型列表**（`app/services/provider_agent.py`）：新增 `_model_lists()`（2s TTL 缓存，`reload()` 清空；候选 = 后台 `provider_models`（空则 `hardware.recommendations().recommended_models`）+ 强制追加 `catalog.FORWARD_MODEL.key`，解决「正向模型为什么没有注册」）；`registered/running/lazy` 统一由此产出；`registration_payload()`/`snapshot()`/`_claim_loop` 复用；`claim` 请求带 `models / running_models / lazy_load_models / max_wait_s`。
+- **失败码分类对齐云端重试语义**：`_RETRIable_CODES`（`WORKER_UNAVAILABLE/MODEL_LOAD_FAILED/MODEL_NOT_READY/MODEL_NOT_REGISTERED/MODEL_BUSY/MAX_RESIDENT/INSUFFICIENT_MEMORY/WORKER_BAD_RESPONSE/WORKER_OOM/DEVICE_ERROR/INFER_TIMEOUT`）与 `_DETERMINISTIC_CODES`（`BAD_REQUEST/INVALID_TASK/INVALID_SMILES/RESTRICTED/UNKNOWN_MODEL/MODEL_KIND_MISMATCH`）；`_handle_claim` 失败分支透传 `error_code/retriable`；`_failure_payload` 将本地码映射为云端 `RETROSIN_*` 码（`INSUFFICIENT_MEMORY→RETROSIN_INSUFFICIENT_MEMORY` 等）。
+- **社区任务资源与卸载**（`app/services/job_manager.py`、`model_manager.py`、`hardware.py`）：`submit` 社区分支先校验模型可运行性；`_execute` 加载前 `hardware.assert_can_load`（不足抛 503 `INSUFFICIENT_MEMORY`）并按社区来源透传失败码；`finally` 调 `_maybe_unload_after_community`（跑完后无同模型后续任务则卸载防占用）；`load` 前 `_evict_if_needed` + `_guard_resources`（`memory_guard` 余量）。
+- **内存 / 泄漏审查**：`JobManager.prune()` 对 `community` 已完成作业按「早于今日零点」或「超出 `COMMUNITY_KEEP_MAX=200`」回收，并把 `_ModelQueue.purge(job)` 移出 `self._lock`（避免与 `_cond` 锁顺序问题）；新增 `_comm_day/_comm_stats` 计数代替扫描对象，`community_stats_today()` 纳入 queued/running 的 pending；`diagnostics._recent` 节流表 256/512 上限淘汰；`diagnostics.flush_pending` 遇旧云端 404（`_post_to` 识别 `HTTPError` → `reason="unsupported"`）直接 `unlink()` 待发文件，避免无限重试占磁盘；`cloud_sync._once` 每 60s 调 `flush_pending(limit=3)`；`provider_agent._model_lists()` 2s 缓存避免心跳/claim/snapshot 反复跑 `hardware.recommendations()`。
+- **设置去重与 ①②③④ UI**（`app/admin_ui/pages/models.js`、`admin.css`）：删除整块 `localModelsHtml` 与白名单 UI/事件（`data-localmodel`、`data-wl-add`、`cfgState.local_models`、`savedSummaryHtml` 白名单片段、`syncLazyIdleUi` 旧文案）；编号改 `.cfg-step-no`（22px 主色实心圆、白色 600 字重、tabular-nums、阴影），1/2/3/4 全部使用；`.cfg-func-head` gap 10px；新增 `.pv-field-value`；清理「白名单」残留文案。
+- **版本**：`app/config.py VERSION="0.3.9"`；`app/admin_ui/index.html` CSS 与 `core/app.js` 查询串 `?v=0.6.0 → ?v=0.6.1`（无缓存刷新）。
+
+#### 30.3 云端后端（`E:/retrosyn/backend`，**未部署，生产 5005 仍旧版本**）
+
+- `src/app/retrosyn/services/provider.service.js`：新增 `MAX_CONCURRENCY_CAP = 2`；`claim` 节点并发判定 `active >= min(2, maxConcurrency)` → `NODE_BUSY`；候选查询按创建时间倒序取 60 条后 `reverse()`；排序改为「运行中模型任务优先（`running_models` 含 wanted 或未指定模型）」，懒加载任务仅兜底且需 `hasOnlineRunningModel(excludeProviderId, modelKey)` 为 false（新增导出函数，排除自己，遍历在线共享且心跳新鲜的节点 `modelsJson.running_models`）；`RETRIABLE_ERROR_CODES` 追加 `RETROSIN_INSUFFICIENT_MEMORY / RETROSIN_MODEL_LOAD_FAILED / MODEL_LOAD_FAILED / INSUFFICIENT_MEMORY / WORKER_OOM / WORKER_UNAVAILABLE`，`isRetriableFailure` 确定性列表移除 `MODEL_NOT_READY`。
+- `src/api/retrosyn/v1/contribution.js`：`PATCH /provider-nodes/:id` 的 `maxConcurrency` 收敛 `Math.max(1, Math.min(2, n))`；`POST /provider-nodes` 的 `name` 加注释（兼容旧客户端默认名）。
+- `src/app/retrosyn/services/device.service.js`：`updateDevice` 的 `maxConcurrency` 收敛到 `providerService.MAX_CONCURRENCY_CAP`。
+- `src/api/retrosyn/v1/node-report.js`：新增 `EXTRA_KEYS = ['source','node_name','model','model_state','job_kind','page']` 与 `sanitizeExtras()`（白名单、单值 ≤200）；`safeDiagnostics` 落库 `extras`，`GET /node/reports` 返回 `extras`。
+- **新增** `src/api/admin/v1/retrosyn-feedback.js`：`GET /api/admin/v1/retrosyn/feedback`（`kind` 可逗号多选 feedback/error/crash、`device_code` LIKE/精确、`keyword` message LIKE、`limit ≤100`、`offset`；返回 `item/total/limit/offset/counts{feedback,error,crash}/generated_at`）与 `GET /api/admin/v1/retrosyn/feedback/:id`；权限 `hasRetrosynAdminRead`（`getPermissions(userId,'retrosyn')` + `isWildcardMatch` 判 `retrosyn:admin:read`，deny 优先）；只读，不返回 `ip_hash`；错误用 `reply.result.badRequest/notFound`，`withFail` 包裹。
+
+#### 30.4 通用管理后台（`C:/Users/22701/Desktop/nodeServers/scaffold`）
+
+- `app-panels/retrosyn/api.ts`：新增 `RetrosynFeedbackItem/RetrosynFeedbackList` 类型与 `fetchRetrosynFeedback({kind, deviceCode, keyword, limit, offset})` → `GET ${BASE}/feedback`。
+- `app-panels/retrosyn/Console.vue`：`SECTIONS` 新增 `{ key: 'feedback', label: '问题反馈' }`；新增 `loadFeedback()`（进入/切到该分区自动加载，30s 刷新已含）、筛选分段（问题反馈/异常/崩溃/全部 带计数）、设备码（支持前几位）与关键词搜索、表格（时间/类型/内容含 `extras.source`、`node_name`/设备码/版本+平台/展开）、展开行（堆栈 `<pre class="rs-pre">`、最近错误列表、附加信息 kv）；样式 `.rs-seg/.rs-feedback-filters/.rs-feedback-detail/.rs-detail-*/.rs-detail-kv/.rs-small`。
+
+#### 30.5 验证结果
+
+| 断言 / 场景 | 结果 |
+|---|---|
+| 本地重启后 `/v1/health` | `version 0.3.9`、`status ok` |
+| `PUT /admin/api/settings {"node_name":"hack-name","provider_max_concurrency":4}` | `ok:true`，`changed:["provider_max_concurrency"]`，生效 `2`，`node_name` 仍 `qirly`（主机名） |
+| `GET /admin/api/settings` | `settings.node_name="qirly"`、`provider_max_concurrency=2`、`provider_enabled=true`、`schema.node_name.readonly=true`、`hostname="QIRLY"` |
+| `GET /admin/api/cloud/status` | `logged_in:true`、`node_public_id="prv_a5795da7a4114db2"`、`node_name="qirly"`、`provider_bound:true`、`last_error:""`、`my_devices:[]`（报错条消失、节点 ID 已签发） |
+| `GET /admin/api/feedback` 与 `PUT {"enabled":false,"presence_enabled":false}` | 两次均 `enabled:true/presence_enabled:true/locked:true`；`pending:0`、`device_code:"RS-26C9-1818-7F78"`、`version:"0.3.9"` |
+| `data/reports/` 待发队列 | 旧云端 404 触发 `unsupported` → `unlink()`，现已清空（此前 6 条 → 0 条） |
+| 无头 Chrome + CDP（1440/1000，`?page=` 逐页） | **全部通过**：账号页无 `Route POST|not found|尚未自动签发` 文案、显示 `prv_…` 节点 ID、已登录；系统设置「账号与反馈」标签有「自动上报/已开启/系统固定不可关闭」文案、`checkbox` 数 `0`、无横向溢出（1440/1000 均 0px）；算力共享页 `#cfgNodeName` 不存在、显示「节点名称 系统分配 qirly 由系统统一分配（主机名），不支持自定义」+「社区任务并发上限 上限 2」；模型页无「白名单」字样、`.cfg-step-no` = `["1","2","3","4"]`、计算样式 `22×22 / border-radius 50% / 主色 rgb(79,110,247) / #fff`；运行时异常与 console error 数 `0` |
+| 本地静态检查 | `python -m compileall -q app` 通过；`node --check` 覆盖 `models.js`、`core/app.js` 通过 |
+| 云端静态检查 | `provider.service.js`、`contribution.js`、`device.service.js`、`node-report.js`、`retrosyn-feedback.js` `node --check` 全通过 |
+| scaffold 静态检查 | `npx vue-tsc --noEmit` exit 0；`check:sfc / check:color / check:table / check:tokens / check:accent / check:styles` 全通过 |
+
+#### 30.6 说明与遗留
+
+- **旧云端兼容**：生产 `http://103.236.82.211:5005` 仍是旧版本（无 `/my-devices*`、`/node/*`），本轮本地对该类 404 全部静默降级（`_is_missing_route`、`flush_pending` 的 `unsupported` 丢弃），控制台不再出现黄色报错条；待 `E:/retrosyn/backend` 部署后 `my-devices` 登记、`node/report` 上报、`/admin/v1/retrosyn/feedback` 查看才完整生效。
+- **云端未运行时验证**：本轮未启动 3000/5005 HTTP 服务，`claim` 新派单策略与 `/admin/v1/retrosyn/feedback` 以静态检查 + 代码走查为准；下一轮部署时需用真实 MySQL 回归一次 `claim` 优先级（运行中优先、懒加载需 `hasOnlineRunningModel=false`）与反馈列表。
+- **未改动既有推理链路**：`core/` 下 `TerminatedWorkerError`（loky 子进程）问题属上一轮已知环境问题，本轮未触碰；模型懒加载/卸载逻辑保持上一轮语义。
+- **验证脚本已清理**：`data/_e2e/cdp_r11.mjs`、`cdp_r11b.mjs` 用完即删。

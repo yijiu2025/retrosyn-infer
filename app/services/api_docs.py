@@ -296,14 +296,14 @@ MODE_META: List[Dict[str, Any]] = [
 ]
 
 UNIFIED_ACTIONS: List[Dict[str, str]] = [
-    {"action": "infer（默认，可省略）", "auth": "是", "desc": "统一推理：mode 选择 predict / search / feasibility / forward，返回统一信封"},
+    {"action": "infer（默认，可省略）", "auth": "是", "desc": "统一推理：mode 选择 predict / search / feasibility / forward，返回统一信封；懒加载开启时可按需自动加载模型"},
     {"action": "predict / search / feasibility / forward", "auth": "是", "desc": "action 直接指定推理模式，等价于 infer + mode，返回统一信封"},
-    {"action": "models/available", "auth": "是", "desc": "当前可直接调用的已就绪模型列表（推理前先查询）"},
-    {"action": "models", "auth": "是", "desc": "已登记模型目录、安装状态、加载状态与预估资源"},
+    {"action": "models/available", "auth": "是", "desc": "当前可调用模型（已就绪 models + 懒加载开启时可按需加载的 lazy_models）与默认模型（推理前先查询）"},
+    {"action": "models", "auth": "是", "desc": "已登记模型目录、安装状态、加载状态、预估资源与可懒加载标记"},
     {"action": "hardware", "auth": "是", "desc": "CPU / GPU / 内存实时信息与逐模型硬件推荐"},
     {"action": "health", "auth": "否（最小）", "desc": "未鉴权仅返回存活信息；带 Key 或本机请求返回模型池、队列与运行时间"},
     {"action": "me", "auth": "是", "desc": "当前 API Key 归属、配额与今日用量"},
-    {"action": "jobs", "auth": "是", "desc": "提交异步作业，返回 job_id"},
+    {"action": "jobs", "auth": "是", "desc": "提交异步作业，返回 job_id；懒加载开启时支持未加载模型（入队后自动加载再执行）"},
     {"action": "job", "auth": "是", "desc": "按 job_id 查询作业状态、进度、结果、错误"},
     {"action": "job/events", "auth": "是", "desc": "按 job_id 建立 SSE 进度流（snapshot/progress/log/done/failed/cancelled），支持 Last-Event-ID"},
     {"action": "job/cancel", "auth": "是", "desc": "按 job_id 取消排队或运行中的作业"},
@@ -313,17 +313,30 @@ UNIFIED_ACTIONS: List[Dict[str, str]] = [
 ]
 
 ERROR_CODES: List[Dict[str, str]] = [
-    {"code": "401 UNAUTHORIZED", "desc": "缺少或无效 API Key"},
+    {"code": "401 UNAUTHORIZED", "desc": "缺少或无效 API Key（本地直连 /v1 必须携带；共享算力节点用节点令牌，见认证说明）"},
     {"code": "403 KEY_DISABLED", "desc": "API Key 已停用"},
     {"code": "429 QUOTA_EXCEEDED", "desc": "该 Key 今日配额已用尽"},
     {"code": "429 RATE_LIMITED / CONCURRENCY_LIMITED", "desc": "单 Key 每分钟频率或并发作业数超限"},
     {"code": "400 BAD_MODE / BAD_PARAM / MISSING_SMILES", "desc": "参数不合法或缺少必填项"},
     {"code": "400 MODEL_KIND_MISMATCH", "desc": "正向/逆向模型用错模式"},
-    {"code": "409 MODEL_NOT_READY", "desc": "请求了未就绪模型；先调用 action=models/available 选择可用模型"},
+    {"code": "403 MODEL_NOT_READY", "desc": "模型未启动且不满足懒加载条件：懒加载关闭，或该模型未安装 / 硬件不可运行 / 有同模型作业正在执行"},
+    {"code": "403 MODEL_SWITCH_DISABLED", "desc": "未开启「允许调用方按 model 参数选择模型」时指定了非默认模型"},
+    {"code": "503 NO_READY_MODEL", "desc": "当前没有任何可调用模型（懒加载关闭且无已加载模型，或所有已安装模型均不可运行）"},
+    {"code": "503 FORWARD_NOT_READY", "desc": "独立正向模型未就绪（懒加载关闭且未加载）"},
+    {"code": "503 MODEL_LOAD_FAILED", "desc": "懒加载时模型启动失败或超时"},
     {"code": "422 VALIDATION_ERROR", "desc": "请求体结构不符合校验规则"},
     {"code": "503 JOB_FAILED / RETROSIN_INFER_UNAVAILABLE", "desc": "作业执行失败或上游不可达"},
     {"code": "504 TIMEOUT", "desc": "同步请求等待超时，作业已取消"},
 ]
+
+AUTH_NOTE = (
+    "本地直连 POST /v1/* 必须携带 API Key（Authorization: Bearer <API Key> 或 X-API-Key）；"
+    "可在管理后台「Key 管理中心」创建/停用 Key 并查看按 Key 用量。"
+    "共享算力节点不是用户调用方：节点用自签发节点令牌（nsk_ / 匿名 nsk_anon_，由云端登录流程或匿名节点接口签发）"
+    "主动轮询 /api/retrosyn/v1/provider/* 领取任务、上报进度与结果，不需要本地 API Key，也不占用 Key 配额；"
+    "与云端账号相关凭据一律通过主动登录获取，不在本地填写。"
+)
+
 
 
 def _params_for(mode: str) -> List[Dict[str, Any]]:
@@ -377,6 +390,8 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
                 "modes": ["predict", "search"] if is_reverse else ["forward", "feasibility"],
                 "cli_supported": is_reverse,
                 "can_run_now": bool(hw.get("can_run_now")),
+                "can_run_idle": bool(hw.get("can_run_idle")),
+                "lazy_loadable": bool(hw.get("can_run_idle")) and st.get("state") != "ready" and st.get("state") not in ("loading", "failed", "unloading"),
                 "hardware_reason": hw.get("reason", ""),
                 "recommended": spec.key == rec.get("recommended_primary"),
             }
@@ -416,10 +431,16 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
             "required": bool(runtime_config.get("api_key_required")),
             "header": "Authorization: Bearer <API Key>",
             "alt_header": "X-API-Key: <API Key>",
-            "note": "可在管理后台「Key 管理中心」创建/停用 Key 并查看按 Key 用量；与云端服务器通信所需的凭据一律通过主动登录获取",
+            "note": AUTH_NOTE,
+            "provider_note": "共享算力节点使用自签发节点令牌（nsk_ / 匿名 nsk_anon_），经 /api/retrosyn/v1/provider/register|heartbeat|claim|jobs/:id/progress|result|fail|release 主动轮询与上报，不需要本地 API Key",
         },
         "default_model": default,
         "allow_model_switch": access_policy.allow_switch(),
+        "lazy_load": access_policy.lazy_enabled(),
+        "idle_unload_s": int(runtime_config.get("idle_unload_s") or 0),
+        "available_models": access_policy.local_models(),
+        "lazy_models": access_policy.lazy_models(),
+        "callable_models": access_policy.callable_models(),
         "device": rec["device"],
         "models": models,
         "modes": modes,
@@ -454,7 +475,8 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
         "error_codes": ERROR_CODES,
         "upstream_param_map": UPSTREAM_PARAM_MAP,
         "cli_notes": [
-            "所有 preset 共用同一个 POST " + base_url + " 接口（action=infer），同一个常驻 worker 进程与同一份已加载模型，无需启动/卸载任何东西，秒级出结果。",
+            # 界面不展示服务器地址：文档里的接口处统一用占位符，客户端复制时再替换为当前地址
+            "所有 preset 共用同一个 POST {base_url}/ 接口（action=infer），同一个常驻 worker 进程与同一份已加载模型，无需启动/卸载任何东西，秒级出结果。",
             "preset=fast（默认）与上游 core/retrochimera/cli/run_search.py 等价：retro_star + constant（ConstantNodeEvaluator(0.0)）+ prevent_repeat_mol_in_trees=true，底层同为 RetroStarSearch.run_from_mol + iter_routes_time_order。",
             "preset=balanced 使用 complexity 启发式；broad 切 BFS；verified 在 fast 基础上启用独立正向模型过滤。也可直接用 algorithm / value_fn / and_node_cost_fn_class / limit_iterations 等细粒度参数覆盖预设。",
             "preset=mcts 对应上游 SearchAlgorithmClass.mcts（MolSetMCTS + MolSetGraph）：节点是「待分解分子集合」，反应挂在有向边上，按 P-UCB 逐条模拟展开；路线提取已适配 MolSetGraph，沿 root→叶的边依次还原反应步骤。",
@@ -468,7 +490,7 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
 
 
 def get_docs(request) -> Dict[str, Any]:
-    from app.api.routes.admin import _base_url, access
+    from app.api.routes.admin import access
 
-    base = _base_url(request)
-    return build_docs(base, access(request).get("snippets") or {})
+    # 不返回任何真实服务器地址：统一用占位符，前端展示/复制时再按当前访问来源注入
+    return build_docs("{base_url}", access(request).get("snippets") or {})

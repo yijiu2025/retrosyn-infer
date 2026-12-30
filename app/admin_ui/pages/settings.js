@@ -1,284 +1,24 @@
-/* 系统设置：运行环境 / 模型权重 / 应用设置 / 账号与反馈
+/* 系统设置：运行环境 / 应用设置 / 账号与反馈（模型权重安装已独立为「安装模型」页）
  *
- * 加载策略：进入页面先画出标签页与骨架屏（或上次缓存），7 个接口并发拉取、
+ * 加载策略：进入页面先画出标签页与骨架屏（或上次缓存），多个接口并发拉取、
  * 谁先返回就先更新自己的区块，不再等最慢的一个接口一起渲染。
  */
-import { $, esc, num, fmtBytes, toast, icon, openModal, closeModal, setModalCloseHook, hashStr, isWindowsClient } from '../core/util.js';
+import { $, esc, num, toast, icon, openModal, closeModal, hashStr, isWindowsClient, copyText } from '../core/util.js';
 import { api, setToken } from '../core/api.js';
 import { state, renderIfChanged } from '../core/state.js';
+import { checkUpdate, showUpdateModal } from '../core/update.js';
 
 const ST_TABS = [
   ['env', '运行环境'],
-  ['weights', '模型权重'],
   ['app', '应用设置'],
   ['account', '账号与反馈'],
 ];
 
 const GROUPS = [
   ['basic', '基础与目录', '端口、模型目录等，修改后需重启'],
-  ['security', '接入与安全', '限流、文档与上报开关，保存即生效'],
+  ['security', '接入与安全', '限流与接入保护，保存即生效'],
   ['models', '模型与资源', '子进程与缓存参数，默认即可'],
 ];
-
-/* ---------- 模型权重：在线下载 / 选择 zip 导入 ---------- */
-const MD_PHASE = {
-  preparing: '准备中', probing: '探测下载源', downloading: '下载中', verifying: '校验 MD5',
-  extracting: '解压中', done: '完成', error: '失败', cancelled: '已取消'
-};
-const mdDlUi = {
-  timer: null, impTimer: null, models: [], modelsDir: '',
-  impPath: '', impKey: '', impTarget: '', impBusy: false,
-  impCheck: null, impChecking: false, impCheckedSig: '', impCheckErr: '',
-  impMsg: '', impMsgClass: 'err-text',
-  last: null, impLast: null
-};
-
-function mdModels() {
-  const raw = mdDlUi.models || (mdDlUi.impLast && mdDlUi.impLast.models) || [];
-  return Array.isArray(raw) ? raw : Object.values(raw || {});
-}
-function mdDlSnapshot() {
-  return mdDlUi.last || ((state.data.settings || {}).modelDownload) || {};
-}
-function mdImpSnapshot() {
-  return mdDlUi.impLast || ((state.data.settings || {}).modelImport) || {};
-}
-
-function mdRowsHtml() {
-  const dl = mdDlSnapshot(), im = mdImpSnapshot();
-  const dlBusy = !!dl.running, imBusy = !!im.running || !!mdDlUi.impBusy;
-  const models = mdModels();
-  if (!models.length) {
-    return '<div class="st-skel"></div><div class="st-skel"></div><div class="st-skel"></div>';
-  }
-  return models.map(m => {
-    const st = m.installed
-      ? '<span class="pill green">已安装</span>'
-      : '<span class="pill" style="background:var(--orange-bg);color:var(--orange)">未安装</span>';
-    const size = m.zip_bytes ? '压缩包约 ' + fmtBytes(m.zip_bytes) : '';
-    const installing = dl.running && dl.key === m.key;
-    const importing = im.running && (im.key === m.key);
-    const busyAll = dlBusy || imBusy;
-    return '<div class="st-item">' +
-      '<div class="st-item-main">' +
-        '<div class="st-item-title">' + esc(m.label) + ' ' + st +
-          (m.kind === 'forward' ? ' <span class="pill purple">独立正向</span>' : '') + '</div>' +
-        '<div class="st-item-sub"><span class="mono">' + esc(m.key) + '</span> · ' + esc(m.dirname || '') +
-          (size ? ' · ' + esc(size) : '') + '</div>' +
-      '</div>' +
-      '<div class="st-item-actions">' +
-        '<button class="btn sm' + (m.installed ? '' : ' primary') + '" data-md-dl="' + esc(m.key) + '"' +
-          ((busyAll || installing || importing) ? ' disabled' : '') + '>' +
-          (installing ? '下载中…' : (m.installed ? '重新下载' : '在线下载')) + '</button>' +
-        '<button class="btn sm" data-md-imp="' + esc(m.key) + '"' + (busyAll ? ' disabled' : '') + '>' +
-          (importing ? '导入中…' : '选择 zip 安装') + '</button>' +
-      '</div></div>';
-  }).join('');
-}
-
-/* 导入任务状态 banner（精简：只在运行/完成/失败/取消时显示一行关键信息） */
-function mdImportStatusHtml() {
-  const im = mdImpSnapshot();
-  if (im.running) {
-    const pct = Math.max(1, Math.min(100, num(im.percent)));
-    const logs = (im.logs || []).slice(-5);
-    return '<div class="banner info" style="display:block;margin:12px 0 0">' +
-      '<div class="row-between"><span>正在导入：<b>' + esc(im.label || im.key || '模型') + '</b></span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
-      '<div style="margin:8px 0"><progress value="' + pct + '" max="100"></progress></div>' +
-      '<div class="small">' + esc(im.detail || '处理中…') + '</div>' +
-      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:90px">' + esc(logs.join('\n')) + '</pre>' : '') +
-      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdImpCancel">取消导入</button></div></div>';
-  }
-  if (im.result === 'ok') {
-    return '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:12px 0 0">' +
-      '导入完成：<span class="mono">' + esc(im.target || im.dirname || '') + '</span></div>';
-  }
-  if (im.result === 'failed') {
-    return '<div class="banner err" style="display:block;margin:12px 0 0">导入失败：' + esc(im.error || im.detail || '未知错误') + '</div>';
-  }
-  if (im.result === 'cancelled') {
-    return '<div class="banner warn" style="display:block;margin:12px 0 0">已取消导入</div>';
-  }
-  return '';
-}
-
-function mdStatusHtml() {
-  const dl = mdDlSnapshot();
-  let html = '';
-  if (dl.running) {
-    const pct = Math.max(1, Math.min(100, num(dl.percent)));
-    const logs = (dl.logs || []).slice(-6);
-    html += '<div class="banner info" style="display:block;margin:12px 0 0">' +
-      '<div class="row-between"><span>正在下载 <b>' + esc(dl.label || dl.key || '模型') + '</b> · ' +
-      esc(MD_PHASE[dl.phase] || dl.phase || '处理中') + '</span><span class="pill blue">' + pct.toFixed(1) + '%</span></div>' +
-      '<div style="margin:8px 0"><progress value="' + pct + '" max="100"></progress></div>' +
-      '<div class="small">' + esc(dl.detail || '') + '</div>' +
-      (logs.length ? '<pre class="docspre" style="margin-top:8px;max-height:110px">' + esc(logs.join('\n')) + '</pre>' : '') +
-      '<div class="btn-row" style="margin-top:8px"><button class="btn sm danger" id="mdDlCancel">取消下载</button>' +
-      '<span class="small muted">取消后已下载分片保留，下次自动续传。</span></div></div>';
-  } else if (dl.result === 'ok' || dl.result === 'skipped') {
-    html += '<div class="banner info" style="display:block;background:var(--green-bg);color:#0f6b48;margin:12px 0 0">' +
-      (dl.result === 'skipped' ? '模型 ' + esc(dl.key || '') + ' 已安装，无需重复下载。'
-        : '模型 ' + esc(dl.label || dl.key || '') + ' 下载并安装完成：' + esc(dl.detail || '') + '。可到「模型管理」加载。') + '</div>';
-  } else if (dl.result === 'failed') {
-    html += '<div class="banner err" style="display:block;margin:12px 0 0"><div style="white-space:pre-wrap;word-break:break-word">下载失败：' +
-      esc(dl.error || dl.detail || '未知错误') + '</div></div>';
-  } else if (dl.result === 'cancelled') {
-    html += '<div class="banner warn" style="display:block;margin:12px 0 0">已取消下载，分片已保留，可随时重试续传。</div>';
-  }
-  html += mdImportStatusHtml();
-  return html;
-}
-
-/* 导入面板：选完 zip 后显示文件路径 + 校验信息（逐项通过/未通过）+「上传」按钮；
-   面板下方显示模型安装路径；不显示输入框/下拉/开关等多余控件 */
-function mdImpFormHtml() {
-  const im = mdImpSnapshot();
-  const running = !!im.running;
-  const key = mdDlUi.impKey || '';
-  const target = mdDlUi.impTarget || (im && im.target) || ''
-    || (key && key !== 'auto' && mdDlUi.modelsDir
-      ? mdZipTargetPath(key)
-      : '');
-  const path = mdDlUi.impPath || '';
-  const checking = !!mdDlUi.impBusy && !!path && !running;
-  const hasFile = !!path && !running;
-  const msg = mdDlUi.impMsg || mdDlUi.impCheckErr || '';
-  if (!target && !msg && !running && !hasFile) return '';
-  let html = '<div class="st-panel">';
-  if (hasFile) {
-    html += '<div class="st-panel-title">' + (checking ? '正在校验模型压缩包' : '模型压缩包校验') + '</div>';
-    html += '<div class="st-kv" style="margin-top:8px"><span class="k">压缩包</span><span class="v mono">' + esc(path) + '</span></div>';
-    html += mdImportCheckHtml(mdDlUi.impCheck, checking);
-    html += '<div class="btn-row" style="margin-top:10px">' +
-      '<button class="btn primary sm" id="mdZipGo"' + (mdDlUi.impBusy ? ' disabled' : '') + '>' +
-      (mdDlUi.impBusy ? '校验中…' : '上传') + '</button></div>';
-  } else if (running) {
-    html += '<div class="st-panel-title">正在导入模型</div>';
-  }
-  if (msg) html += '<div class="small ' + esc(mdDlUi.impMsgClass || 'err-text') + '" style="margin-top:8px">' + esc(msg) + '</div>';
-  if (target) html += '<div class="st-kv" style="margin-top:8px"><span class="k">安装路径</span><span class="v mono">' + esc(target) + '</span></div>';
-  html += '</div>';
-  return html;
-}
-
-function paintMdDlUi(force) {
-  const rows = $('#mdRows');
-  if (rows) {
-    const html = mdRowsHtml();
-    const sig = hashStr(html);
-    if (force || rows.dataset.sig !== sig) { rows.innerHTML = html; rows.dataset.sig = sig; }
-  }
-  const st = $('#mdDlStatus');
-  if (st) {
-    const html = mdStatusHtml();
-    const sig = hashStr(html);
-    if (force || st.dataset.sig !== sig) { st.innerHTML = html; st.dataset.sig = sig; }
-  }
-  const form = $('#mdZipFormWrap');
-  if (form) {
-    const html = mdImpFormHtml();
-    const sig = hashStr(html);
-    if (force || form.dataset.sig !== sig) { form.innerHTML = html; form.dataset.sig = sig; }
-  }
-}
-
-function stopMdDlPoll() {
-  if (mdDlUi.timer) { clearTimeout(mdDlUi.timer); mdDlUi.timer = null; }
-}
-function stopMdImpPoll() {
-  if (mdDlUi.impTimer) { clearTimeout(mdDlUi.impTimer); mdDlUi.impTimer = null; }
-}
-
-function startMdDlPoll() {
-  stopMdDlPoll();
-  let fails = 0;
-  const tick = async () => {
-    mdDlUi.timer = null;
-    let st = null;
-    try {
-      st = await api('/admin/api/models/download/status');
-      fails = 0;
-    } catch (err) {
-      fails += 1;
-      if (fails > 30) return;
-      mdDlUi.timer = setTimeout(tick, 1500);
-      return;
-    }
-    if (!st) return;
-    mdDlUi.last = st;
-    if (st.models) mdDlUi.models = st.models;
-    if (st.models_dir) mdDlUi.modelsDir = st.models_dir;
-    if (state.page === 'settings') paintMdDlUi(false);
-    if (st.running) { mdDlUi.timer = setTimeout(tick, 1000); return; }
-    if (st.result === 'ok') {
-      toast('模型 ' + (st.label || st.key || '') + ' 下载安装完成', 'ok');
-      state.sig.settings = '';
-      await load();
-    } else if (st.result === 'failed') {
-      toast('模型下载失败：' + (st.error || '未知错误'), 'error');
-      state.sig.settings = '';
-      await load();
-    } else if (st.result === 'cancelled') {
-      toast('已取消模型下载，分片已保留', 'warn');
-      state.sig.settings = '';
-      await load();
-    } else if (st.result === 'skipped') {
-      toast('模型已安装，无需重复下载', 'ok');
-      state.sig.settings = '';
-      await load();
-    }
-  };
-  mdDlUi.timer = setTimeout(tick, 600);
-}
-
-function startMdImpPoll() {
-  stopMdImpPoll();
-  let fails = 0;
-  const tick = async () => {
-    mdDlUi.impTimer = null;
-    let st = null;
-    try {
-      st = await api('/admin/api/models/import/status');
-      fails = 0;
-    } catch (err) {
-      fails += 1;
-      if (fails > 30) return;
-      mdDlUi.impTimer = setTimeout(tick, 1500);
-      return;
-    }
-    if (!st) return;
-    mdDlUi.impLast = st;
-    if (st.models) mdDlUi.models = st.models;
-    if (st.models_dir) mdDlUi.modelsDir = st.models_dir;
-    if (state.page === 'settings') paintMdDlUi(false);
-    if (st.running) { mdDlUi.impTimer = setTimeout(tick, 1000); return; }
-    mdDlUi.impBusy = false;
-    if (st.result === 'ok') {
-      mdDlUi.impMsg = '';
-      mdDlUi.impPath = '';
-      mdDlUi.impCheck = null;
-      mdDlUi.impCheckedSig = '';
-      mdDlUi.impCheckErr = '';
-      toast('模型 ' + (st.label || st.key || '') + ' 导入完成', 'ok');
-      state.sig.settings = '';
-      await load();
-    } else if (st.result === 'failed') {
-      mdDlUi.impMsg = '导入失败：' + (st.error || '未知错误');
-      mdDlUi.impMsgClass = 'err-text';
-      toast('导入失败：' + (st.error || '未知错误'), 'error');
-      state.sig.settings = '';
-      await load();
-    } else if (st.result === 'cancelled') {
-      mdDlUi.impMsg = '已取消导入';
-      mdDlUi.impMsgClass = 'muted';
-      toast('已取消导入', 'warn');
-      state.sig.settings = '';
-      await load();
-    }
-  };
-  mdDlUi.impTimer = setTimeout(tick, 600);
-}
 
 /* ---------- 渐进加载 ---------- */
 let loadBatch = 0;
@@ -292,11 +32,12 @@ function ensureShell() {
   // #stRoot 已不在文档中；若再用模块级 rootBound 判重会跳过绑定，
   // 回来后所有按钮（选择文件 / 保存 / 标签切换…）都无响应。
   const root = $('#stRoot');
-  root.addEventListener('change', e => {
+  root.addEventListener('change', async e => {
     const el = e.target;
     if (el.matches('[data-boot][data-type="bool"]')) {
       const span = el.parentElement.querySelector('.switch-text');
       if (span) span.textContent = el.checked ? '开启' : '关闭';
+      return;
     }
   });
   root.addEventListener('input', e => {
@@ -331,7 +72,7 @@ function setWindowsFlag(data, environment) {
 }
 
 function releaseSkeleton() {
-  ['#mdRows', '#mdDlStatus', '#mdZipFormWrap', '#gpuPkgPanelWrap', '#gpuPkgStatus', '#envInstalling', '#torchCheckBox'].forEach(sel => {
+  ['#gpuPkgPanelWrap', '#gpuPkgStatus', '#envInstalling', '#torchCheckBox'].forEach(sel => {
     const el = $(sel);
     if (el) el.dataset.sig = '';
   });
@@ -403,27 +144,7 @@ export async function load() {
     })
     .catch(() => {});
 
-  const pMdlImp = api('/admin/api/models/import/status')
-    .then(st => {
-      mdDlUi.impLast = st;
-      if (st && st.models) mdDlUi.models = st.models;
-      if (st && st.models_dir) mdDlUi.modelsDir = st.models_dir;
-      if (st && st.running) { mdDlUi.impBusy = false; startMdImpPoll(); }
-      done({ modelImport: st });
-    })
-    .catch(() => {});
-
-  const pMdlDl = api('/admin/api/models/download/status')
-    .then(st => {
-      mdDlUi.last = st;
-      if (st && st.models) mdDlUi.models = st.models;
-      if (st && st.models_dir) mdDlUi.modelsDir = st.models_dir;
-      if (st && st.running) startMdDlPoll();
-      done({ modelDownload: st });
-    })
-    .catch(() => {});
-
-  await Promise.allSettled([pBoot, pFeedback, pEnv, pEnvInstall, pGpuPkg, pMdlImp, pMdlDl]);
+  await Promise.allSettled([pBoot, pFeedback, pEnv, pEnvInstall, pGpuPkg]);
   if (live()) {
     cur._loading = false;
     delete cur._envError;
@@ -841,224 +562,10 @@ function showIssuedTokens(issued) {
   const rows = Object.entries(issued).map(([name, value]) =>
     '<div class="field"><label>' + esc((state.data.settings?.values?.[name] || {}).label || name) + '</label>' +
     '<div class="key-reveal"><div class="grow"><code>' + esc(value) + '</code></div>' +
-    '<button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '复制</button></div>' +
+    '<button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '<span>复制</span></button></div>' +
     '<div class="small muted"><code>' + esc(name) + '</code> · 仅展示这一次，请立即保存到主后端对应配置</div></div>').join('');
   state._revealedKey = Object.values(issued)[0] || '';
   openModal('新令牌已生成（仅显示一次）', rows, '<button class="btn primary" data-modal-close>已保存</button>');
-}
-
-/* 模型 zip 导入：点「选择 zip 安装」直接弹原生文件选择框 → 先展示校验信息（与旧版一致）→
-   点「上传」才开始导入（已安装时先弹二次确认覆盖窗）；面板下方显示模型安装路径 */
-function mdZipTargetPath(key, dirname) {
-  const m = mdModels().find(x => x.key === key) || {};
-  const dn = dirname || m.dirname || key || '';
-  if (!dn || dn === 'auto') return '';
-  const base = String(mdDlUi.modelsDir || '').replace(/[\\/]+$/, '');
-  return base ? base + '/' + dn : dn;
-}
-
-/* 校验结果对应的输入签名：路径/型号/是否已安装（由预检结果决定）变化即视为过期 */
-function mdImpCheckSig() {
-  const chk = mdDlUi.impCheck;
-  return [mdDlUi.impPath || '', mdDlUi.impKey || 'auto', String(mdDlUi.impTarget || ''),
-    (chk && chk.ok) ? '1' : '0', (chk && chk.installed) ? '1' : '0'].join('|');
-}
-
-/* 校验信息（逐项 通过/未通过 + 问题 + 提示），沿用旧版渲染样式 */
-function mdImportCheckHtml(chk, checking) {
-  if (checking) {
-    return '<div class="st-progress" style="margin-top:8px"><span class="muted">正在校验压缩包（结构、models.json、权重文件、磁盘余量）…</span></div>';
-  }
-  if (!chk) return '';
-  const checks = Array.isArray(chk.checks) ? chk.checks : [];
-  const problems = Array.isArray(chk.problems) ? chk.problems : [];
-  const warnings = Array.isArray(chk.warnings) ? chk.warnings : [];
-  if (!checks.length && !problems.length && !warnings.length) return '';
-  let html = '<div class="st-progress" style="margin-top:8px">';
-  html += '<div class="torch-check-list">' + checks.map(c =>
-    '<div class="torch-check-row"><span class="pill ' + (c.ok ? 'green' : 'red') + '">' +
-    (c.ok ? '通过' : '未通过') + '</span><span class="' + (c.ok ? '' : 'err-text') + '">' + esc(c.name || '') +
-    (c.detail ? '：' + esc(c.detail) : '') + '</span></div>').join('') + '</div>';
-  if (problems.length) {
-    html += '<div class="err-text torch-check-msg">' + problems.map(p => '<div>• ' + esc(p) + '</div>').join('') + '</div>';
-  }
-  if (warnings.length) {
-    html += '<div class="muted torch-check-msg">' + warnings.map(w => '<div>• ' + esc(w) + '</div>').join('') + '</div>';
-  }
-  html += '</div>';
-  return html;
-}
-
-function mdConfirmForceImport(path, key, label, target) {
-  return new Promise(resolve => {
-    let decided = false;
-    openModal('覆盖已安装模型',
-      '<p>模型 <b>' + esc(label || key || '') + '</b> 已安装，是否覆盖重装？</p>' +
-      '<div class="small muted" style="margin-top:6px">安装路径：<span class="mono">' + esc(target || '—') +
-      '</span></div><div class="small muted" style="margin-top:4px">覆盖会替换现有模型目录；解压并校验通过后才替换，失败会保留原目录。</div>',
-      '<button class="btn" data-modal-close id="mdImpForceNo">取消</button>' +
-      '<button class="btn primary" data-modal-close id="mdImpForceYes">覆盖重装</button>');
-    // 先绑定按钮再挂钩子：点「覆盖重装」会触发 data-modal-close → closeModal → hook，
-    // finish(true) 必须在 closeModal 之前先把 decided 置位（见 app.js 冒泡顺序），否则 hook 会先 resolve(false)。
-    const finish = v => { if (decided) return; decided = true; setModalCloseHook(null); resolve(v); };
-    const yes = $('#mdImpForceYes');
-    if (yes) yes.addEventListener('click', () => finish(true));
-    setModalCloseHook(() => finish(false));
-  });
-}
-
-async function mdPickZipFor(key) {
-  if (mdDlUi.impBusy) return;
-  if (!isWindowsClient()) { toast('当前系统不支持原生文件选择', 'warn'); return; }
-  key = String(key || '').trim();
-  if (!/^[A-Za-z0-9_-]{1,40}$/.test(key)) key = '';
-  if (mdModels().some(m => m.key === key) && mdDlUi.modelsDir) mdDlUi.impTarget = mdZipTargetPath(key);
-  mdDlUi.impBusy = true;
-  mdDlUi.impPath = '';
-  mdDlUi.impMsg = '';
-  mdDlUi.impMsgClass = 'err-text';
-  mdDlUi.impCheck = null;
-  mdDlUi.impCheckedSig = '';
-  mdDlUi.impCheckErr = '';
-  if (state.page === 'settings') paintMdDlUi(true);
-  try {
-    const out = await api('/admin/api/pick-file', {
-      method: 'POST', timeoutMs: 240000,
-      body: { initial: '', title: '选择模型压缩包（.zip）', filter: '模型压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*' }
-    });
-    if (!out || !out.path) {
-      if (out && out.ok === false && !out.cancelled) toast('文件选择不可用：' + (out.reason || '未知错误'), 'error');
-      return;
-    }
-    const path = String(out.path);
-    mdDlUi.impPath = path;
-    mdDlUi.impKey = key || 'auto';
-    mdDlUi.impBusy = false;
-    mdDlUi.impMsg = '';
-    if (state.page === 'settings') paintMdDlUi(true);
-    // 只做预检并展示校验信息，不自动导入
-    await mdRunCheck();
-  } catch (err) {
-    mdDlUi.impMsg = '文件选择失败：' + (err.message || err);
-    mdDlUi.impMsgClass = 'err-text';
-    toast(mdDlUi.impMsg, 'error');
-  } finally {
-    mdDlUi.impBusy = false;
-    if (state.page === 'settings') paintMdDlUi(true);
-  }
-}
-
-/* 选完文件后的只读预检（固定严格 MD5 + 内容结构 + 磁盘余量 + 是否已安装），只展示不导入 */
-async function mdRunCheck() {
-  const path = mdDlUi.impPath;
-  if (!path) return null;
-  mdDlUi.impCheck = null;
-  mdDlUi.impCheckedSig = '';
-  mdDlUi.impCheckErr = '';
-  mdDlUi.impMsg = '';
-  mdDlUi.impBusy = true;
-  if (state.page === 'settings') paintMdDlUi(true);
-  let chk = null;
-  try {
-    chk = await api('/admin/api/models/import/check', {
-      method: 'POST', timeoutMs: 600000,
-      body: { path, key: mdDlUi.impKey || 'auto', force: false }
-    });
-  } catch (err) {
-    mdDlUi.impBusy = false;
-    mdDlUi.impCheckErr = '校验失败：' + (err.message || err);
-    toast(mdDlUi.impCheckErr, 'error');
-    if (state.page === 'settings') paintMdDlUi(true);
-    return null;
-  }
-  mdDlUi.impBusy = false;
-  mdDlUi.impCheck = chk || { ok: false, checks: [], problems: [], warnings: [] };
-  const detectedKey = chk && chk.key && chk.key !== 'auto' ? String(chk.key) : '';
-  if (detectedKey) mdDlUi.impKey = detectedKey;
-  mdDlUi.impTarget = (chk && chk.target) ? String(chk.target)
-    : mdZipTargetPath(mdDlUi.impKey, chk && chk.dirname);
-  mdDlUi.impCheckedSig = mdImpCheckSig();
-  if (!chk || !chk.ok) {
-    const probs = Array.isArray(chk && chk.problems) ? chk.problems : [];
-    // 已安装（ALREADY_INSTALLED）属于正常状态：校验信息照常展示，点「上传」时再弹覆盖确认，不报错
-    const already = !!(chk && (chk.code === 'ALREADY_INSTALLED' || chk.installed));
-    if (probs.length && !already) toast('模型压缩包校验未通过：' + probs[0], 'error');
-  }
-  if (state.page === 'settings') paintMdDlUi(true);
-  return chk;
-}
-
-/* 点「上传」：用最新预检结果决定直接导入（已安装需二次确认覆盖）；校验过期则先重新校验 */
-async function mdUploadZip() {
-  if (mdDlUi.impBusy) return;
-  const path = mdDlUi.impPath;
-  if (!path) return;
-  mdDlUi.impBusy = true;
-  if (state.page === 'settings') paintMdDlUi(true);
-  try {
-    const sig = mdImpCheckSig();
-    if (!mdDlUi.impCheck || mdDlUi.impCheckedSig !== sig || mdDlUi.impCheckErr) {
-      const again = await mdRunCheck();
-      if (!again) return;
-    }
-    const chk = mdDlUi.impCheck;
-    if (!chk) return;
-    const key = (chk.key && chk.key !== 'auto') ? String(chk.key) : (mdDlUi.impKey || 'auto');
-    if (chk.ok) {
-      await mdStartImport(path, key, false);
-      return;
-    }
-    if (chk.code === 'ALREADY_INSTALLED' || chk.installed) {
-      const cKey = String(chk.key || key || '');
-      if (!mdDlUi.impTarget) mdDlUi.impTarget = mdZipTargetPath(cKey, chk.dirname);
-      mdDlUi.impBusy = false;
-      if (state.page === 'settings') paintMdDlUi(true);
-      const yes = await mdConfirmForceImport(path, cKey, String(chk.label || ''), mdDlUi.impTarget);
-      if (!yes) {
-        mdDlUi.impMsg = '已取消覆盖';
-        mdDlUi.impMsgClass = 'muted';
-        toast('已取消导入', 'warn');
-        if (state.page === 'settings') paintMdDlUi(true);
-        return;
-      }
-      await mdStartImport(path, cKey || 'auto', true);
-      return;
-    }
-    const probs = Array.isArray(chk.problems) ? chk.problems : [];
-    toast('模型压缩包校验未通过：' + (probs[0] || '请查看校验信息'), 'error');
-  } finally {
-    mdDlUi.impBusy = false;
-    if (state.page === 'settings') paintMdDlUi(true);
-  }
-}
-
-/* 启动后台导入（force=true 仅在覆盖确认窗确认后传入）；成功返回 true */
-async function mdStartImport(path, key, force) {
-  try {
-    const out = await api('/admin/api/models/import', {
-      method: 'POST', timeoutMs: 600000,
-      body: { path, key: key || 'auto', force: !!force }
-    });
-    mdDlUi.impLast = out;
-    mdDlUi.impTarget = out.target || mdDlUi.impTarget;
-    mdDlUi.impMsg = '';
-    mdDlUi.impMsgClass = 'err-text';
-    mdDlUi.impPath = '';
-    mdDlUi.impKey = '';
-    mdDlUi.impCheck = null;
-    mdDlUi.impCheckedSig = '';
-    mdDlUi.impCheckErr = '';
-    toast('已开始导入模型 ' + (out.label || out.key || ''), 'ok');
-    if (state.page === 'settings') paintMdDlUi(true);
-    startMdImpPoll();
-    return true;
-  } catch (err) {
-    mdDlUi.impMsg = '导入失败：' + (err.message || err);
-    mdDlUi.impMsgClass = 'err-text';
-    toast(mdDlUi.impMsg, 'error');
-    if (state.page === 'settings') paintMdDlUi(true);
-    return false;
-  }
 }
 
 async function onRootClick(e) {
@@ -1075,61 +582,6 @@ async function onRootClick(e) {
   if (e.target.closest('#stReload')) {
     state.sig.settings = '';
     await load();
-    return;
-  }
-  /* ---- 模型权重：在线下载 ---- */
-  const dlBtn = e.target.closest('[data-md-dl]');
-  if (dlBtn) {
-    if (dlBtn.disabled) return;
-    const key = dlBtn.getAttribute('data-md-dl');
-    const m = mdModels().find(x => x.key === key) || {};
-    if (m.installed && !confirm('模型 ' + (m.label || key) + ' 已安装。重新在线下载会覆盖现有目录（临时目录校验通过后才替换），继续？')) return;
-    dlBtn.disabled = true;
-    try {
-      await api('/admin/api/models/download', { method: 'POST', body: { key, force: !!m.installed } });
-      toast('已开始在线下载 ' + (m.label || key), 'ok');
-      mdDlUi.last = { ...(mdDlUi.last || {}), running: true, key, label: m.label || key, phase: 'preparing',
-        percent: 0, detail: '正在准备下载…', logs: [], result: '', error: '' };
-      paintMdDlUi(true);
-      startMdDlPoll();
-    } catch (err) {
-      toast(err.message, 'error');
-      dlBtn.disabled = false;
-    }
-    return;
-  }
-  if (e.target.closest('#mdDlCancel')) {
-    const btn = e.target.closest('#mdDlCancel');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      await api('/admin/api/models/download/cancel', { method: 'POST', body: {} });
-      toast('正在取消下载，已下载分片会保留', 'warn');
-    } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
-    return;
-  }
-  /* ---- 模型权重：选择 zip 导入 ---- */
-  const impBtn = e.target.closest('[data-md-imp]');
-  if (impBtn) {
-    if (impBtn.disabled) return;
-    await mdPickZipFor(impBtn.getAttribute('data-md-imp'));
-    return;
-  }
-  if (e.target.closest('#mdImpCancel')) {
-    const btn = e.target.closest('#mdImpCancel');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      await api('/admin/api/models/import/cancel', { method: 'POST', body: {} });
-      toast('正在取消导入并清理临时文件…', 'warn');
-    } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
-    return;
-  }
-  /* ---- 模型权重：点「上传」才开始导入 ---- */
-  const zipGo = e.target.closest('#mdZipGo');
-  if (zipGo) {
-    if (zipGo.disabled) return;
-    await mdUploadZip();
     return;
   }
   /* ---- GPU 安装包（离线） ---- */
@@ -1336,35 +788,22 @@ async function onRootClick(e) {
     } catch (err) { toast(err.message, 'error'); }
     return;
   }
-  if (e.target.closest('#refreshEndpoint')) {
-    const btn = e.target.closest('#refreshEndpoint');
+  if (e.target.closest('#stCheckUpdate')) {
+    const btn = e.target.closest('#stCheckUpdate');
     if (btn.disabled) return;
     btn.disabled = true;
     try {
-      await api('/admin/api/cloud/endpoint/refresh', { method: 'POST', body: {} });
-      toast('已刷新云端服务地址', 'ok');
-      state.sig.settings = '';
-      await load();
-    } catch (err) { toast(err.message, 'error'); }
-    finally { btn.disabled = false; }
+      const info = await checkUpdate(true);
+      if (!info) { toast('检查更新失败，请稍后重试', 'error'); return; }
+      if (info.update_available) showUpdateModal(info);
+      else toast('当前已是最新版本' + (info.current ? ' v' + info.current : ''), 'ok');
+    } finally { btn.disabled = false; }
     return;
   }
   if (e.target.closest('#copyDeviceCode')) {
     const code = ((state.data.settings || {}).feedback || {}).device_code || '';
     if (!code) { toast('设备码尚未生成', 'error'); return; }
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(code);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = code;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-      toast('设备码已复制', 'ok');
-    } catch (err) { toast('复制失败，请手动选择设备码', 'error'); }
+    copyText(code, '设备码已复制');
     return;
   }
   if (e.target.closest('#fbSend')) {
@@ -1411,7 +850,7 @@ function stLoadErrorHtml(err, extra) {
 /* ---------- 标签 1：运行环境 ---------- */
 function envTabHtml(s) {
   if (s._bootError && !s.environment && !s.values) {
-    return stLoadErrorHtml(s._bootError, '请确认本机模型服务仍在运行（127.0.0.1:8001）');
+    return stLoadErrorHtml(s._bootError, '请确认本机模型服务仍在运行');
   }
   const env = s.environment;
   if (!env) {
@@ -1559,8 +998,8 @@ function envTabHtml(s) {
     '<div id="gpuPkgPanelWrap">' + (gpuPkgUi.open ? gpuPkgPanelHtml(!!gpuPkgRunning) : '') + '</div>' +
     '<div id="gpuPkgStatus">' + gpuPkgStatusHtml(gpuPkgUi.last) + '</div>' +
     (env.install_log ? '<div class="st-note">安装日志：<span class="mono">' + esc(env.install_log) + '</span></div>' : '') +
-    '<div class="st-link-row"><div><b>模型权重</b><div class="st-hint" style="margin-top:2px">在线下载或用 zip 导入模型权重，安装后在模型管理加载</div></div>' +
-      '<button class="btn sm" data-st-tab="weights">管理模型权重 ' + icon('arrow') + '</button></div>' +
+    '<div class="st-link-row"><div><b>安装模型</b><div class="st-hint" style="margin-top:2px">在线下载或用 zip 导入模型权重，安装后在模型管理加载</div></div>' +
+      '<button class="btn sm" data-nav="install">前往安装模型 ' + icon('arrow') + '</button></div>' +
     '<div class="st-section-title">本机路径</div>' +
     '<div class="st-kv">' +
       '<span class="k">中文路径</span><span class="v">' + esc(aliasText(paths.root_alias)) + ' · UTF-8 模式 ' + (env.utf8_mode ? '已开启' : '子进程已开启') + '</span>' +
@@ -1573,21 +1012,7 @@ function envTabHtml(s) {
     '</div>';
 }
 
-/* ---------- 标签 2：模型权重 ---------- */
-function weightsTabHtml() {
-  return '<div class="card st-card">' +
-    '<div class="st-hero">' +
-      '<div class="st-hero-main"><div class="st-hero-title">模型权重</div>' +
-        '<div class="st-hero-sub">权重体积较大（0.2～4.4 GB），不会随安装自动下载。逐模型在线下载或选择官方 zip 离线导入，装好后到「模型管理」加载。</div></div>' +
-      '<button class="btn sm ghost" data-nav="models">前往模型管理 ' + icon('arrow') + '</button>' +
-    '</div>' +
-    '<div class="st-list" id="mdRows" style="margin-top:14px"></div>' +
-    '<div id="mdDlStatus"></div>' +
-    '<div id="mdZipFormWrap"></div>' +
-    '</div>';
-}
-
-/* ---------- 标签 3：应用设置 ---------- */
+/* ---------- 标签 2：应用设置 ---------- */
 function appTabHtml(s) {
   const values = s.values || {};
   if (s._bootError && !Object.keys(values).length) return stLoadErrorHtml(s._bootError);
@@ -1598,7 +1023,8 @@ function appTabHtml(s) {
       ? '<button class="btn sm primary" id="restartService">立即重启服务</button>'
       : '<span class="small">请关闭后重新双击 <code>start.bat</code> / <code>start.sh</code></span>') + '</div>';
   const groups = GROUPS.map(([group, title, sub]) => {
-    const fields = Object.entries(values).filter(([, meta]) => meta.group === group)
+    // 异常上报 / 存在上报开关统一放在「账号与反馈」页，这里不重复展示
+    const fields = Object.entries(values).filter(([name, meta]) => meta.group === group)
       .map(([name, meta]) => fieldHtml(name, meta)).join('');
     if (!fields) return '';
     return '<div class="st-group">' +
@@ -1611,56 +1037,61 @@ function appTabHtml(s) {
     '<button class="btn primary" id="saveBoot">保存设置</button></div></div>';
 }
 
-/* ---------- 标签 4：账号与反馈 ---------- */
+/* ---------- 标签 3：账号与反馈（云端连接、异常自动上报、手动反馈分开） ---------- */
 function accountTabHtml(s) {
   const ep = s.endpoint || {};
   const fb = s.feedback || {};
   const pf = s.platform || {};
   const devCode = fb.device_code || '—';
   if (!s.endpoint && !s.feedback && !s.version) return stSkeletonHtml('正在读取账号与反馈信息…');
-  let srcText = ep.source || '—';
-  if (String(srcText).startsWith('http')) {
-    try { srcText = new URL(srcText).host; } catch (e) { /* 保留原值 */ }
-  } else if (srcText === 'local_cache') {
-    srcText = '本地缓存';
-  }
-  const endpointCard = '<div class="card st-card">' +
-    '<div class="st-hero">' +
-      '<div class="st-hero-main"><div class="st-hero-title">云端服务地址 ' +
-        (ep.ok ? '<span class="pill green">自动获取</span>' : '<span class="pill orange">使用缓存</span>') + '</div>' +
-        '<div class="st-hero-sub">来自固定 GitHub <code>endpoint.json</code>（GitHub Pages / raw / jsDelivr 多源回退）；服务器换地址后本机自动跟随。</div></div>' +
-      '<div class="st-actions" style="margin-top:0"><button class="btn sm" id="refreshEndpoint">' + icon('refresh') + '立即刷新</button></div>' +
-    '</div>' +
+  const cloud = state.cloud || {};
+  const autoSource = ep.source === 'auto' || ep.source === undefined;
+  const cloudCard = '<div class="card st-card">' +
+    '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">账号与云端 ' +
+      (cloud.logged_in ? '<span class="pill green">已登录</span>' : '<span class="pill orange">仅本地模式</span>') + '</div>' +
+      '<div class="st-hero-sub">' + (cloud.logged_in ? '云端同步已开启，算力贡献与积分自动记入当前账号。' : '登录后云端同步算力贡献与积分，本地推理不受影响。') + '</div></div>' +
+      '<div class="st-actions" style="margin-top:0">' +
+        (cloud.logged_in
+          ? '<button class="btn sm" data-nav="account">账号中心 ' + icon('arrow') + '</button>'
+          : '<button class="btn sm primary" data-global="cloud-login">' + icon('cloud') + '<span>登录云端账号</span></button>') +
+        '<button class="btn sm" id="stCheckUpdate">' + icon('refresh') + '<span>检查更新</span></button></div></div>' +
     '<div class="st-subcard"><div class="st-kv">' +
-      '<span class="k">当前地址</span><span class="v row"><span class="mono">' + esc(ep.api_base || '—') + '</span></span>' +
-      '<span class="k">配置来源</span><span class="v">' + esc(srcText) + '</span>' +
-      '<span class="k">配置更新</span><span class="v">' + esc(ep.updated_at || '—') + '</span>' +
+      '<span class="k">云端配置</span><span class="v row"><span class="pill ' + (autoSource ? 'green' : 'orange') + '">' + (autoSource ? '自动获取' : '本地缓存') + '</span>' +
+        '<span class="small muted">更新于 ' + esc(ep.updated_at || '—') + '</span></span>' +
       '<span class="k">本机版本</span><span class="v">v' + esc(s.version || '—') + ' · ' + esc(pf.os || '—') + ' · Python ' + esc(pf.python || '—') + ' · ' + num(pf.cpu_count) + ' 核</span>' +
     '</div></div></div>';
+
+  const autoCard = '<div class="card st-card">' +
+    '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">自动上报 ' +
+      '<span class="pill green">默认开启</span></div>' +
+      '<div class="st-hero-sub">异常自动上报与匿名存在上报默认始终开启（系统固定，不可关闭），用于定位问题与统计节点存在。</div></div></div>' +
+    '<div class="st-list">' +
+      '<div class="st-item"><div class="st-item-main"><div class="st-item-title">自动上报异常</div>' +
+        '<div class="st-item-sub">出现报错时自动脱敏上报，同一错误只报一次；令牌/密码/邮箱/用户目录均已脱敏</div></div>' +
+        '<span class="pill green">已开启</span></div>' +
+      '<div class="st-item"><div class="st-item-main"><div class="st-item-title">匿名存在上报</div>' +
+        '<div class="st-item-sub">只报节点存在与是否提供算力，不含用户记录与积分</div></div>' +
+        '<span class="pill green">已开启</span></div>' +
+    '</div>' +
+    '<div class="st-subcard"><div class="st-kv">' +
+      '<span class="k">设备码</span><span class="v row"><span class="mono">' + esc(devCode) + '</span>' +
+        '<button class="btn sm" id="copyDeviceCode">' + icon('copy') + '<span>复制</span></button></span>' +
+      '<span class="k">节点标识</span><span class="v mono">' + esc(fb.node_id || '—') + '</span>' +
+      '<span class="k">待发送</span><span class="v">' + num(fb.pending) + ' 条</span>' +
+    '</div></div>' +
+    '</div>';
+
+  const feedbackCard = '<div class="card st-card">' +
+    '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">问题反馈</div>' +
+    '<div class="st-hero-sub">手动提交问题或建议，附带脱敏后的运行环境与最近错误日志。</div></div></div>' +
+    '<div class="st-msg"><div class="field"><label for="fbMessage">问题描述</label>' +
+    '<textarea id="fbMessage" rows="3" placeholder="描述遇到的问题或建议…"></textarea></div>' +
+    '<div class="btn-row"><button class="btn primary sm" id="fbSend">提交反馈</button></div></div></div>';
 
   const adminCard = '<div class="card st-card">' +
     '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">管理后台密码</div>' +
     '<div class="st-hero-sub">修改后旧会话立即失效，其它标签页需重新输入新密码。</div></div>' +
     '<div class="st-actions" style="margin-top:0"><button class="btn sm" id="changeAdminPwd">修改密码</button></div></div></div>';
-
-  const feedbackCard = '<div class="card st-card">' +
-    '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">问题反馈 ' +
-      (fb.enabled ? '<span class="pill green">已开启</span>' : '<span class="pill">已关闭</span>') + '</div>' +
-    '<div class="st-hero-sub">提交时自动附带脱敏运行环境与最近错误日志，匿名即可，无需登录云端账号。</div></div></div>' +
-    '<div class="st-msg"><div class="field"><label for="fbMessage">问题描述</label>' +
-    '<textarea id="fbMessage" rows="3" placeholder="例如：加载模型时提示内存不足，或某次请求报错…"></textarea></div>' +
-    '<div class="btn-row"><button class="btn primary sm" id="fbSend">提交反馈</button>' +
-    '<span class="st-hint">同一设备同一错误只上报一次</span></div></div>' +
-    '<div class="st-section-title">诊断信息</div>' +
-    '<div class="st-kv">' +
-      '<span class="k">设备码</span><span class="v row"><span class="mono">' + esc(devCode) + '</span>' +
-        '<button class="btn sm" id="copyDeviceCode">' + icon('copy') + '复制</button></span>' +
-      '<span class="k">节点标识</span><span class="v mono">' + esc(fb.node_id || '—') + '</span>' +
-      '<span class="k">上报地址</span><span class="v mono">' + esc(fb.endpoint || '—') + '</span>' +
-      '<span class="k">存在上报</span><span class="v">' + (fb.presence_enabled ? '已开启（仅节点计数）' : '已关闭') + '</span>' +
-      '<span class="k">待发送</span><span class="v">' + num(fb.pending) + ' 条</span>' +
-    '</div>' +
-    '<div class="st-note">把设备码发给开发者即可检索该设备日志；上报开关可在「应用设置 → 接入与安全」调整。</div></div>';
 
   const runtimeCard = '<div class="card st-card">' +
     '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">更多设置</div>' +
@@ -1671,7 +1102,7 @@ function accountTabHtml(s) {
       '<button class="btn sm ghost" data-nav="users">Key 管理 ' + icon('arrow') + '</button>' +
     '</div></div></div>';
 
-  return endpointCard + adminCard + feedbackCard + runtimeCard;
+  return cloudCard + autoCard + feedbackCard + adminCard + runtimeCard;
 }
 
 /* ---------- 渲染入口 ---------- */
@@ -1686,8 +1117,7 @@ export function paint(data, force = false) {
     if (tabsEl.dataset.sig !== sig) { tabsEl.innerHTML = html; tabsEl.dataset.sig = sig; }
   }
   let bodyHtml = '';
-  if (state.settingsTab === 'weights') bodyHtml = weightsTabHtml();
-  else if (state.settingsTab === 'app') bodyHtml = appTabHtml(s);
+  if (state.settingsTab === 'app') bodyHtml = appTabHtml(s);
   else if (state.settingsTab === 'account') bodyHtml = accountTabHtml(s);
   else bodyHtml = envTabHtml(s);
   const bodyEl = $('#stBody');
@@ -1716,7 +1146,6 @@ export function paint(data, force = false) {
       if (box.dataset.sig !== bsig) { box.innerHTML = html; box.dataset.sig = bsig; }
     }
   }
-  if ($('#mdRows')) paintMdDlUi(true);
   const envInstall = (s.environment || {}).install || {};
   if (envInstall.running) pollEnvInstall();
 }

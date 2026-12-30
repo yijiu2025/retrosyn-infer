@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -30,16 +31,36 @@ _CLAIM_WAIT_S = 20.0
 _BACKOFF_STEPS = (5.0, 10.0, 20.0, 40.0, 60.0)
 _MAX_FAILS = 5
 
-# 基础设施类故障可回队；任务参数/受限结构/模型未就绪等确定性错误直接终止
+# 管理后台界面不展示任何服务器地址：连接记录/日志里的 URL 一律替换为可读名称
+_URL_RE = re.compile(r"https?://[^\s，。；;）)，、\"'<>]+")
+_HOST_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+
+
+def scrub_hosts(text: Any) -> str:
+    """把文本里的服务器地址替换成「后台服务」，保留其余内容可读。"""
+    out = str(text or "")
+    if not out:
+        return out
+    out = _URL_RE.sub("后台服务", out)
+    out = _HOST_RE.sub("后台服务", out)
+    return out.replace("后台服务后台服务", "后台服务")
+
+# 基础设施 / 节点能力类故障可回队（云端会换节点重派，最多 MAX_ATTEMPTS 次）；
+# 任务参数/受限结构等确定性错误直接终止，不再浪费其他节点。
 _RETRIABLE_CODES = {
     "WORKER_UNAVAILABLE",
     "MODEL_LOAD_FAILED",
+    "MODEL_NOT_READY",
+    "MODEL_NOT_REGISTERED",
+    "MODEL_BUSY",
+    "MAX_RESIDENT",
+    "INSUFFICIENT_MEMORY",
     "WORKER_BAD_RESPONSE",
     "WORKER_OOM",
     "DEVICE_ERROR",
     "INFER_TIMEOUT",
 }
-_DETERMINISTIC_CODES = {"BAD_REQUEST", "MODEL_NOT_READY", "INVALID_TASK", "INVALID_SMILES", "RESTRICTED"}
+_DETERMINISTIC_CODES = {"BAD_REQUEST", "INVALID_TASK", "INVALID_SMILES", "RESTRICTED", "UNKNOWN_MODEL", "MODEL_KIND_MISMATCH"}
 _TRANSIENT_HINTS = ("oom", "out of memory", "memory", "terminated", "cuda", "device", "gpu", "timeout", "connection", "网络", "内存", "设备")
 
 
@@ -80,20 +101,23 @@ class ProviderAgent:
         self._fingerprints: Dict[str, str] = {}
 
         self.preempt_hook_installed = False
+        self._ml_cache: Optional[Tuple[Any, float, Dict[str, Any]]] = None
 
     # ------------------------------------------------------------------ 事件记录
     def _note(self, kind: str, message: str) -> None:
-        entry = {"ts": time.time(), "type": kind, "message": message[:300]}
+        clean = scrub_hosts(message)
+        entry = {"ts": time.time(), "type": kind, "message": clean[:300]}
         with self._lock:
             self.recent.append(entry)
             if len(self.recent) > 40:
                 self.recent = self.recent[-40:]
         if kind in ("error", "warn"):
-            event_log.log_event("warn" if kind == "warn" else "error", "provider", message[:400])
+            event_log.log_event("warn" if kind == "warn" else "error", "provider", clean[:400])
 
     def _log_transition(self, level: str, message: str) -> None:
-        self._note(level, message)
-        event_log.log_event(level if level in ("info", "warn", "error") else "info", "provider", message)
+        clean = scrub_hosts(message)
+        self._note(level, clean)
+        event_log.log_event(level if level in ("info", "warn", "error") else "info", "provider", clean)
 
     # ------------------------------------------------------------------ 配置读取
     def _cfg(self) -> Dict[str, Any]:
@@ -156,6 +180,7 @@ class ProviderAgent:
     def reload(self) -> Dict[str, Any]:
         """按当前配置（重新）建立连接；后台保存配置后调用。"""
         cfg = self._cfg()
+        self._ml_cache = None
         with self._lock:
             self._generation += 1
             gen = self._generation
@@ -175,7 +200,7 @@ class ProviderAgent:
                 self.message = "已启用共享算力，但未填写后台服务器地址"
             elif cfg["enabled"] and not cfg["token"]:
                 self.status = "unconfigured"
-                self.message = "已填写服务器地址，但缺少 Provider Token（请向后台申请后填入）"
+                self.message = "尚未签发节点凭证：正在自动申请（未登录为匿名算力，登录后计入账号积分）"
             elif not cfg["enabled"]:
                 self.status = "disabled"
                 self.message = "未启用共享算力（本地自用模式）"
@@ -259,7 +284,7 @@ class ProviderAgent:
             if exc.code == 404:
                 return "unsupported", 404, body, "后台暂未开放算力节点接口（/api/retrosyn/v1/provider/* 返回 404）"
             if exc.code in (401, 403):
-                return "unauthorized", exc.code, body, msg or "Provider Token 无效或无权限"
+                return "unauthorized", exc.code, body, msg or "节点凭证无效或无权限（重新登录或重新开启共享会自动重新签发）"
             return "error", exc.code, body, msg or f"后台返回 HTTP {exc.code}"
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
@@ -278,6 +303,10 @@ class ProviderAgent:
             self.status = kind
             self.last_error = message
             self.message = f"{message}（{int(self.backoff_s)} 秒后重试）"
+            if kind == "offline" and self._fails >= _MAX_FAILS:
+                # http(s) 失败时宿主名称会拼在 reason 里（urllib 已替换为主机名，仍兜底清洗）
+                self.last_error = scrub_hosts(self.last_error)
+                self.message = scrub_hosts(self.message)
             self._registered = False if kind in ("unsupported", "unauthorized") else self._registered
         if prev != kind or self._fails <= 1:
             level = "warn" if kind in ("unsupported", "unauthorized") else "error"
@@ -296,31 +325,69 @@ class ProviderAgent:
             elif not self.message or changed:
                 self.message = "已连接后台，共享算力就绪"
         if changed:
-            self._log_transition("info", f"共享算力已连接：{self.server}（节点 {self.node_name}）")
+            self._log_transition("info", f"共享算力已连接（节点 {self.node_name}）")
 
     # ------------------------------------------------------------------ 状态计算
     def _slots(self) -> List[Dict[str, Any]]:
         return model_manager.manager.status_list()
 
-    def registered_models(self) -> List[str]:
-        """本节点**注册上报**的模型：后台登记 ∩ 已安装 ∩ 已加载就绪 ∩ 硬件可运行。
+    def _model_lists(self) -> Dict[str, Any]:
+        """一次计算三类模型清单（注册 / 运行中 / 可懒加载），带 2 秒短缓存。
 
-        社区任务按上报模型派发，本地 JobManager 只执行已就绪的模型（不会自动加载），
-        因此只上报 state == 'ready' 的模型，避免派到未加载模型后立刻失败回队。
+        - running：已加载就绪，社区任务可直接执行（派单优先）；
+        - lazy：懒加载开启时未就绪但支持按需自动加载的模型（仅作兜底，不轻易派单）；
+        - registered = running + lazy。
+        候选 = 后台登记的 provider_models（为空时用硬件推荐逆合成模型）+ 独立正向模型；
+        正向模型不参与逆合成排序，之前漏掉导致「正向模型没有注册」，这里显式补入。
         """
         cfg = self._cfg()
         mgr = model_manager.manager
+        lazy_ok = bool(runtime_config.get("lazy_load"))
         states = {s.spec.key: s.state for s in mgr.slots.values()}
+        sig = (tuple(cfg["models"]), lazy_ok, tuple(sorted(states.items())))
+        now = time.time()
+        cached = getattr(self, "_ml_cache", None)
+        if cached and cached[0] == sig and now - cached[1] < 2.0:
+            return cached[2]
         rec = hardware.recommendations(state_by_key=states)
         by_key = {it["key"]: it for it in rec["models"]}
-        wanted = [k for k in cfg["models"] if k in catalog.BY_KEY]
-        candidates = wanted if wanted else rec["recommended_models"]
-        return [
-            k for k in candidates
-            if by_key.get(k, {}).get("installed")
-            and by_key[k]["can_run_idle"]
-            and states.get(k) == "ready"
-        ]
+        wanted = [k for k in cfg["models"] if catalog.get_spec(k) is not None]
+        candidates = list(wanted) if wanted else list(rec["recommended_models"])
+        if catalog.FORWARD_MODEL.key not in candidates:
+            candidates.append(catalog.FORWARD_MODEL.key)
+        running: List[str] = []
+        lazy: List[str] = []
+        for k in candidates:
+            item = by_key.get(k, {})
+            if not (item.get("installed") and item.get("can_run_idle")):
+                continue
+            state = states.get(k)
+            if state == "ready":
+                running.append(k)
+            elif lazy_ok and state in ("unloaded", "failed", None, "loading"):
+                lazy.append(k)
+        data = {
+            "registered": running + lazy,
+            "running": running,
+            "lazy": lazy,
+            "recommendations": rec,
+            "states": states,
+            "by_key": by_key,
+        }
+        self._ml_cache = (sig, now, data)
+        return data
+
+    def registered_models(self) -> List[str]:
+        """本节点**注册上报**的模型：运行中 + 支持懒加载启动（与云端调度口径一致）。"""
+        return list(self._model_lists()["registered"])
+
+    def running_models(self) -> List[str]:
+        """当前已加载就绪、可直接执行社区任务的模型（派单优先）。"""
+        return list(self._model_lists()["running"])
+
+    def lazy_models(self) -> List[str]:
+        """支持懒加载启动的模型（懒加载开启时：可运行且当前未就绪，仅作派单兜底）。"""
+        return list(self._model_lists()["lazy"])
 
     def share_models(self) -> List[str]:
         """上报与接单使用的注册模型列表（与 `registered_models()` 单一来源）。"""
@@ -329,11 +396,15 @@ class ProviderAgent:
     def registration_payload(self) -> Dict[str, Any]:
         """注册 / 心跳携带的模型与设备能力信息，供服务端按情况配置调用。"""
         cfg = self._cfg()
-        mgr = model_manager.manager
-        states = {s.spec.key: s.state for s in mgr.slots.values()}
-        rec = hardware.recommendations(state_by_key=states)
-        by_key = {it["key"]: it for it in rec["models"]}
-        keys = self.registered_models()
+        lists = self._model_lists()
+        states = lists["states"]
+        rec = lists["recommendations"]
+        by_key = lists["by_key"]
+        keys = list(lists["registered"])
+        running = list(lists["running"])
+        lazy = list(lists["lazy"])
+        running_set = set(running)
+        lazy_set = set(lazy)
         default = mgr.default_model()
         models = [
             {
@@ -341,6 +412,8 @@ class ProviderAgent:
                 "label": by_key[k]["label"],
                 "state": states.get(k, "unloaded"),
                 "default": k == default,
+                "running": k in running_set,
+                "lazy_load": k in lazy_set,
                 "tier": by_key[k]["tier"],
                 "est_ram_gb": by_key[k]["est_ram_gb"],
                 "est_vram_gb": by_key[k]["est_vram_gb"],
@@ -362,6 +435,9 @@ class ProviderAgent:
             "protocol_version": PROTOCOL_VERSION,
             "models": models,
             "registered_models": keys,
+            "running_models": running,
+            "lazy_load_models": lazy,
+            "lazy_load_enabled": bool(runtime_config.get("lazy_load")),
             "shared_models": keys,
             "hardware": {
                 "cpu_cores": dev["cpu"]["cores"],
@@ -485,13 +561,20 @@ class ProviderAgent:
                 if not self._sleep(gen, 1.2):
                     return
                 continue
-            models = self.share_models()
+            lists = self._model_lists()
+            models = list(lists["registered"])
             if not models:
                 if not self._sleep(gen, 2.0):
                     return
                 continue
+            claim_payload = {
+                "models": models,
+                "running_models": list(lists["running"]),
+                "lazy_load_models": list(lists["lazy"]),
+                "max_wait_s": int(_CLAIM_WAIT_S),
+            }
             kind, _code, data, msg = self._request(
-                "POST", "/provider/claim", {"models": models, "max_wait_s": int(_CLAIM_WAIT_S)}, timeout=_CLAIM_WAIT_S + 10.0
+                "POST", "/provider/claim", claim_payload, timeout=_CLAIM_WAIT_S + 10.0
             )
             if kind == "ok":
                 with self._lock:
@@ -537,12 +620,16 @@ class ProviderAgent:
                 lease_id=lease_id,
             )
         except AppError as exc:
-            self._note("warn", f"社区任务 {pjob_id[:8]} 无法执行：{exc.message}")
-            self._report_fail_direct(pjob_id, lease_id, exc.message, fingerprint)
+            code = str(exc.code or "INVALID_TASK")
+            retriable = code in _RETRIABLE_CODES and code not in _DETERMINISTIC_CODES
+            self._note("warn", f"社区任务 {pjob_id[:8]} 无法执行（{code}）：{exc.message}")
+            self._report_fail_direct(pjob_id, lease_id, exc.message, fingerprint, error_code=code, retriable=retriable)
             return
         except Exception as exc:  # noqa: BLE001
             self._note("error", f"社区任务 {pjob_id[:8]} 入队失败：{exc}")
-            self._report_fail_direct(pjob_id, lease_id, str(exc), fingerprint)
+            self._report_fail_direct(
+                pjob_id, lease_id, str(exc), fingerprint, error_code="DEVICE_ERROR", retriable=True
+            )
             return
         with self._lock:
             self.active[pjob_id] = j
@@ -551,7 +638,17 @@ class ProviderAgent:
             self._result_attempts.pop(pjob_id, None)
         self._note("info", f"接到社区任务 {pjob_id[:8]}（{kind} · {j.model}）")
 
-    def _report_fail_direct(self, pjob_id: str, lease_id: str, message: str, fingerprint: str = "") -> None:
+    def _report_fail_direct(
+        self,
+        pjob_id: str,
+        lease_id: str,
+        message: str,
+        fingerprint: str = "",
+        *,
+        error_code: str = "INVALID_TASK",
+        retriable: bool = False,
+    ) -> None:
+        """入队前失败直接上报：节点资源/能力不足按可重试处理（云端换节点重派），任务本身错误不回队。"""
         threading.Thread(
             target=self._request,
             args=("POST", f"/provider/jobs/{pjob_id}/fail"),
@@ -559,8 +656,8 @@ class ProviderAgent:
                 "payload": {
                     "lease_id": lease_id,
                     "error": message[:500],
-                    "error_code": "INVALID_TASK",
-                    "retriable": False,
+                    "error_code": error_code or "INVALID_TASK",
+                    "retriable": bool(retriable),
                     "task_fingerprint": fingerprint,
                 },
                 "timeout": 8.0,
@@ -578,10 +675,22 @@ class ProviderAgent:
         )
         if code in _DETERMINISTIC_CODES:
             retriable = False
+        # 云端成功回队的错误码以 RETROSIN_* 为准；节点本地码（INSUFFICIENT_MEMORY / MODEL_LOAD_FAILED 等）
+        # 映射为云端可识别的 RETROSIN_*，避免云端按「未知错误」保守终止而不是换节点重派。
+        cloud_codes = {
+            "INSUFFICIENT_MEMORY": "RETROSIN_INSUFFICIENT_MEMORY",
+            "MODEL_LOAD_FAILED": "RETROSIN_MODEL_LOAD_FAILED",
+            "WORKER_OOM": "RETROSIN_WORKER_OOM",
+            "INFER_TIMEOUT": "RETROSIN_INFER_TIMEOUT",
+            "DEVICE_ERROR": "RETROSIN_DEVICE_ERROR",
+        }
+        out_code = code or ("RETROSIN_DEVICE_ERROR" if retriable else "RETROSIN_INVALID_TASK")
+        if retriable and out_code in cloud_codes:
+            out_code = cloud_codes[out_code]
         return {
             "lease_id": lease_id,
             "error": text[:500] or "执行失败",
-            "error_code": code or ("RETROSIN_DEVICE_ERROR" if retriable else "RETROSIN_INVALID_TASK"),
+            "error_code": out_code,
             "retriable": retriable,
             "task_fingerprint": fingerprint,
         }
@@ -712,6 +821,7 @@ class ProviderAgent:
         from app.services import job_manager as jm_mod
 
         cfg = self._cfg()
+        lists = self._model_lists()
         with self._lock:
             active = []
             for pjob_id, job in self.active.items():
@@ -736,9 +846,12 @@ class ProviderAgent:
                 "token_set": bool(cfg["token"]),
                 "idle_only": cfg["idle_only"],
                 "max_concurrency": cfg["max_concurrency"],
-                "models": self.share_models(),
-                "registered_models": self.registered_models(),
-                "recommended_models": hardware.recommendations()["recommended_models"],
+                "models": list(lists["registered"]),
+                "registered_models": list(lists["registered"]),
+                "running_models": list(lists["running"]),
+                "lazy_load_models": list(lists["lazy"]),
+                "lazy_load_enabled": bool(runtime_config.get("lazy_load")),
+                "recommended_models": lists["recommendations"]["recommended_models"],
                 "online": self.status == "online" and self._registered,
                 "accepting": self.accepting_jobs(),
                 "registered_at": self.registered_at,

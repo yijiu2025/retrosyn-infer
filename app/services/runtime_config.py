@@ -48,7 +48,6 @@ EDITABLE = {
     "provider_idle_only",
     "provider_models",
     "provider_max_concurrency",
-    "node_name",
 }
 
 
@@ -108,25 +107,47 @@ def _invalidate() -> None:
         _kv_cache["at"] = 0.0
 
 
+#: 节点名称由系统统一分配（主机名），不提供自定义入口
+NODE_NAME_MAX = 64
+
+
+def system_node_name() -> str:
+    try:
+        name = (socket.gethostname() or "").strip()
+    except Exception:  # noqa: BLE001
+        name = ""
+    return (name or "本机算力节点")[:NODE_NAME_MAX]
+
+
 def get(key: str) -> Any:
-    default = _env_default(key)
+    # 节点名称固定为系统分配值：历史自定义值一律忽略（不读、不写、不展示自定义名）
+    if key == "node_name":
+        return system_node_name()
     if key not in SCHEMA:
-        return default
+        return None
+    default = _env_default(key)
     stored = _stored_all().get("cfg:" + key)
     if stored is None:
-        if key == "node_name" and not default:
-            return socket.gethostname()
         return default
-    value = _coerce(key, stored)
-    if key == "node_name" and not value:
-        return socket.gethostname()
-    return value
+    return _coerce(key, stored)
+
+
+#: 社区任务并发硬上限：单节点最多同时持有 2 个社区任务，避免大量接单占着不执行
+PROVIDER_MAX_CONCURRENCY_CAP = 2
 
 
 def set(key: str, value: Any) -> Any:  # noqa: A001
     if key not in EDITABLE:
         raise KeyError(key)
     coerced = _coerce(key, value)
+    if key == "provider_max_concurrency":
+        coerced = max(1, min(PROVIDER_MAX_CONCURRENCY_CAP, int(coerced or 1)))
+    # 空闲卸载与懒加载强绑定：开启空闲卸载（>0）必须同时开启懒加载；
+    # 关闭懒加载时自动关闭空闲卸载（否则卸载后无法再被自动加载）。
+    if key == "idle_unload_s" and int(coerced or 0) > 0:
+        store.kv_set("cfg:lazy_load", True)
+    elif key == "lazy_load" and not bool(coerced):
+        store.kv_set("cfg:idle_unload_s", 0)
     store.kv_set("cfg:" + key, coerced)
     _invalidate()
     return coerced
@@ -169,15 +190,9 @@ def parse_preload(value: Any) -> List[str]:
 
 
 def public_settings() -> Dict[str, Any]:
-    """后台展示用（token 掩码）。"""
+    """后台展示用：节点令牌属于登录态内部凭据，只返回「是否已绑定」布尔值，
+    不返回令牌本身、也不返回任何掩码片段。"""
     data = all_values()
-    token = data.get("provider_token") or ""
-    if token:
-        data["provider_token_masked"] = token[:4] + "…" + token[-4:] if len(token) > 8 else "已设置"
-        data["provider_token_set"] = True
-    else:
-        data["provider_token_masked"] = ""
-        data["provider_token_set"] = False
-    data.pop("provider_token", None)
+    data["provider_token_set"] = bool(str(data.pop("provider_token", "") or ""))
     data["env_overrides"] = env_overrides()
     return data

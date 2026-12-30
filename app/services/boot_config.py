@@ -18,7 +18,7 @@ from app.services import store
 # (key, label, group, type, default, restart_required, description, secret)
 # key 为短名，落库为 `rs:<key>`；对应环境变量兼容名为 `RETROSIN_<key>`（仅供子进程透传，不要求用户设置）。
 SCHEMA: List[tuple] = [
-    ("HOST", "监听地址", "basic", "str", "127.0.0.1", True, "本机 / 内网默认 127.0.0.1；公网请置于 TLS 反代后", False),
+    ("HOST", "监听地址", "basic", "str", "127.0.0.1", True, "默认仅本机可访问；对外提供服务请置于 TLS 反向代理之后", False),
     ("PORT", "服务端口", "basic", "int", 8001, True, "网关与本机管理后台端口（1~65535）", False),
     ("MODELS_DIR", "模型权重目录", "basic", "dir", "", True, "留空使用单文件夹内 models/；支持中文路径", False),
     ("WORKER_PORT_BASE", "Worker 端口起点", "basic", "int", 8110, True, "模型 worker 实际占用为「起点 +1 ~ +4」", False),
@@ -28,8 +28,6 @@ SCHEMA: List[tuple] = [
     ("PUBLIC_HEALTH_DETAIL", "公开详细健康信息", "security", "bool", False, False, "关闭时未鉴权仅返回最小存活信息", False),
     ("KEY_RATE_PER_MIN", "单 Key 每分钟请求上限", "security", "int", 600, False, "按 Key 防刷限速（1~60000）", False),
     ("KEY_MAX_CONCURRENT", "单 Key 并发上限", "security", "int", 4, False, "同一 Key 同时执行的请求数（1~64）", False),
-    ("AUTO_REPORT", "异常与 Bug 自动上报", "security", "bool", True, False, "仅脱敏上报异常明细；关闭后停止一切异常明细上报", False),
-    ("ANON_PRESENCE", "匿名节点存在上报", "security", "bool", True, False, "只上报「有这样一个节点」与是否提供算力，不含用户记录与积分", False),
     ("KEEP_CLI_GRAPHS", "保留 CLI 图文件", "models", "bool", False, False, "默认不落盘，统计随响应返回", False),
     ("CLI_RESULTS_TTL_S", "临时结果保留秒数", "models", "int", 86400, False, "CLI 等价模式结果自动清理时间（60~604800 秒）", False),
     ("USAGE_TTL_DAYS", "用量明细保留天数", "models", "int", 30, False, "模型侧只提供算力，不长期积累用户记录", False),
@@ -179,14 +177,15 @@ def set_values(payload: Dict[str, Any]) -> Dict[str, Any]:
         if store.kv_get(legacy, None) is not None:
             store.kv_delete(legacy)
     config.reload_boot()
-    if "AUTO_REPORT" in normalized:
-        from app.services import diagnostics
+    if "MODELS_DIR" in changed:
+        # 模型权重目录变了：安装状态 / 目录大小缓存（按 key 缓存 30s）必须立刻失效，
+        # 否则切目录后状态接口会短暂沿用旧目录的结果
+        try:
+            from app.services import catalog
 
-        diagnostics.set_enabled(_read_raw("AUTO_REPORT").lower() in ("1", "true", "yes", "on"))
-    if "ANON_PRESENCE" in normalized:
-        from app.services import diagnostics
-
-        diagnostics.set_presence_enabled(_read_raw("ANON_PRESENCE").lower() in ("1", "true", "yes", "on"))
+            catalog.invalidate_caches()
+        except Exception:  # noqa: BLE001
+            pass
     from app.services import runtime_config
 
     runtime_config._invalidate()
