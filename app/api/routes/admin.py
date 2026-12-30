@@ -855,9 +855,14 @@ def cloud_adopt_token(body: Dict[str, Any]) -> dict:
             device_id=str(data.get("device_id") or ""),
         )
     except ValueError as exc:
+        event_log.log_event("warn", "cloud", f"云端登录失败（服务器地址无效）：{exc}")
         raise AppError(str(exc), 400, "INVALID_SERVER") from exc
     except RuntimeError as exc:
+        event_log.log_event("warn", "cloud", f"云端登录失败：{exc}")
         raise AppError(str(exc), 401, "CLOUD_LOGIN_FAILED") from exc
+    except Exception as exc:
+        event_log.log_event("error", "cloud", f"云端登录异常：{type(exc).__name__}: {exc}")
+        raise
 
 
 @router.post("/cloud/sync")

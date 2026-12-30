@@ -69,7 +69,8 @@ function openCloudLogin() {
           expires_in: payload.expiresIn || payload.expires_in || 0,
           session_token: sessionToken,
           user_agent: navigator.userAgent || '',
-          server: (state.cloud && state.cloud.server) || ''
+          server: (state.cloud && state.cloud.server) || '',
+          client: 'model-service'
         }
       });
       state.cloud = out; updateCloudTopbar();

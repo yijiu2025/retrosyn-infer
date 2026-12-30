@@ -33,6 +33,8 @@ from app.services import endpoint_discovery, event_log, runtime_config, store
 
 DEFAULT_SERVER = "http://103.236.82.211:5005"
 CLIENT_ID = "retrosyn"
+# 登录来源标记：随所有出站请求发送，云端 bind-session 据此区分网页端与本地模型服务登录
+LOGIN_CLIENT = "model-service"
 SYNC_INTERVAL_S = 60.0
 
 _K = {
@@ -163,7 +165,7 @@ def _request(
     headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     url = normalize_server(base or server()) + path
-    req_headers: Dict[str, str] = {"Accept": "application/json"}
+    req_headers: Dict[str, str] = {"Accept": "application/json", "X-RetroSyn-Client": LOGIN_CLIENT}
     if headers:
         req_headers.update(headers)
     try:
@@ -301,6 +303,9 @@ def _bind_session(session_token: str, base: str, ua: str = "", device_id: str = 
         headers["User-Agent"] = ua
     if device_id:
         headers["x-device-id"] = device_id
+    # 登录来源显式标记：云端 bind-session 据此把本次登录记为「本地模型服务登录」，
+    # 与网页端登录（web）区分开；设备码头同时保留（云端也用它兜底识别与设备归属）。
+    headers["X-RetroSyn-Client"] = LOGIN_CLIENT
     try:
         from app.services import diagnostics
         headers.update(diagnostics.device_headers())

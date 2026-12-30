@@ -258,6 +258,9 @@ def create_app() -> FastAPI:
         headers["host"] = parsed.netloc
         headers["origin"] = base
         headers["referer"] = base + "/auth/"
+        # 来源标记：本地模型服务内嵌登录页发出的请求（含 oauth21 登录失败等）由云端记为
+        # model-service，管理后台登录日志据此与网页端区分；调用方自带时不覆盖。
+        headers.setdefault("x-retrosyn-client", cloud_sync.LOGIN_CLIENT)
         body = await request.body()
         try:
             async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
