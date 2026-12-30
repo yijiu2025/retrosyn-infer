@@ -405,7 +405,8 @@ class ProviderAgent:
         lazy = list(lists["lazy"])
         running_set = set(running)
         lazy_set = set(lazy)
-        default = mgr.default_model()
+        # v0.3.10 重构时误删了局部的 mgr 赋值，导致注册/心跳线程首次调用即 NameError 退出
+        default = model_manager.manager.default_model()
         models = [
             {
                 "key": k,
