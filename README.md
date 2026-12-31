@@ -122,14 +122,21 @@ Linux / macOS 共用同一份 `start.sh`（bash），教程里的所有命令两
 
 ### 2.2 Docker 部署（容器镜像）
 
-GitHub Actions 自动构建 CPU 镜像并发布到 GitHub Container Registry（[`.github/workflows/docker.yml`](.github/workflows/docker.yml)），仓库根目录提供 `Dockerfile` 与 `docker-compose.yml`，完整说明（环境变量、离线权重、远程访问、本地构建、故障排查）见 [`docs/DOCKER.md`](docs/DOCKER.md)。
+GitHub Actions 自动构建 CPU 镜像并**同时发布到 GitHub Container Registry 与 Docker Hub**（[`.github/workflows/docker.yml`](.github/workflows/docker.yml)，双库匿名可拉）：
+
+| 仓库 | 镜像 |
+| --- | --- |
+| Docker Hub | `docker.io/qirly/retrosyn-infer:latest`（`main`）/ `:vX.Y.Z`（tag）/ `:sha-<短提交>` |
+| GitHub Container Registry | `ghcr.io/yijiu2025/retrosyn-infer:latest`（同上标签） |
+
+仓库根目录提供 `Dockerfile` 与 `docker-compose.yml`，完整说明（环境变量、离线权重、远程访问、本地构建、故障排查）见 [`docs/DOCKER.md`](docs/DOCKER.md)。
 
 ```bash
 # 方式一：docker run（首次启动自动下载 uspto50k 权重约 272 MB）
 docker run -d --name retrosyn-infer -p 8001:8001 \
   -v retrosyn-models:/app/models -v retrosyn-data:/app/data \
   --restart unless-stopped \
-  ghcr.io/yijiu2025/retrosyn-infer:latest
+  docker.io/qirly/retrosyn-infer:latest   # 也可 ghcr.io/yijiu2025/retrosyn-infer:latest
 
 # 方式二：仓库根目录 docker compose
 docker compose pull && docker compose up -d
@@ -724,7 +731,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 一样，都是 `./start.sh`（同一份 bash 脚本；Windows 用 `start.bat`）。`./start.sh` 自动选运行方式：macOS 桌面 → 菜单栏后台 + 图标（`--tray`）；Linux 桌面 → 后台 + 系统托盘图标（`--tray`）并自动开一次浏览器；Linux 服务器 / SSH → 后台且**不自动打开浏览器**（`--background --no-open`），只打印地址和远程访问方法；容器 → 前台运行、监听 `0.0.0.0`、日志直出 `docker logs`（`--foreground`）。远程访问默认只监听 `127.0.0.1`：推荐 `ssh -L 8001:127.0.0.1:8001 用户@服务器IP` 后本地打开 `http://127.0.0.1:8001/admin`；或 `./start.sh --host=0.0.0.0 --background` 后访问 `http://服务器IP:8001/admin`。停止后台服务 `kill $(cat data/launcher.pid)`。
 
 **Q7e：怎么用 Docker 部署？镜像在哪？**
-镜像由 GitHub Actions 构建并推送到 `ghcr.io/yijiu2025/retrosyn-infer`（`latest` / 版本 tag / `sha-<提交>`）。`docker run -d -p 8001:8001 -v retrosyn-models:/app/models -v retrosyn-data:/app/data ghcr.io/yijiu2025/retrosyn-infer:latest`，或仓库根目录 `docker compose up -d`。容器内自动前台运行、监听 `0.0.0.0`、不弹浏览器、首次启动自动下载 `uspto50k` 权重；完整说明见 2.2 与 [`docs/DOCKER.md`](docs/DOCKER.md)。
+镜像由 GitHub Actions 构建并**同时推送到 Docker Hub 与 GHCR**：`docker.io/qirly/retrosyn-infer` 与 `ghcr.io/yijiu2025/retrosyn-infer`（都是 `latest` / 版本 tag / `sha-<提交>`，均公开匿名可拉）。例如 `docker run -d -p 8001:8001 -v retrosyn-models:/app/models -v retrosyn-data:/app/data docker.io/qirly/retrosyn-infer:latest`，或仓库根目录 `docker compose up -d`。容器内自动前台运行、监听 `0.0.0.0`、不弹浏览器、首次启动自动下载 `uspto50k` 权重；完整说明见 2.2 与 [`docs/DOCKER.md`](docs/DOCKER.md)。
 
 **Q8：本机已装 CPU 版，换 GPU 版要重新下载多少？**
 只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「系统设置 → 运行环境」一键换装，不用重装整个环境。不能联网时用「系统设置 → 运行环境 → 导入 GPU 安装包（离线）」，提供 5 个 cp310 wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、torch_scatter/torch_sparse/torch_cluster +pt22cu121）即可，见 8.1。
@@ -760,8 +767,8 @@ python scripts/bootstrap.py --rehearse --port 18081
 ```
 retrosyn-infer/
 ├─ start.bat / start.sh     # Windows / Linux 启动脚本（缺环境时自动拉起在线安装）
-├─ Dockerfile / docker-compose.yml / docker/entrypoint.sh  # Docker 镜像与容器入口（镜像发布到 ghcr.io）
-├─ .github/workflows/docker.yml  # GitHub Actions：构建并推送镜像到 GHCR
+├─ Dockerfile / docker-compose.yml / docker/entrypoint.sh  # Docker 镜像与容器入口（镜像双推到 Docker Hub + ghcr.io）
+├─ .github/workflows/docker.yml  # GitHub Actions：构建并推送镜像到 GHCR 与 Docker Hub（docker.io/qirly/retrosyn-infer）
 ├─ scripts/
 │  ├─ bootstrap.py          # 在线安装器（纯标准库：便携 Python + 依赖 + GPU/CPU 换装 + 演练）
 │  ├─ bootstrap.ps1 / bootstrap-web.ps1 / install-page.html  # Windows 安装确认页与引导

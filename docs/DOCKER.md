@@ -2,26 +2,33 @@
 
 本文档覆盖三种容器部署方式，命令均以 `retrosyn-infer` 为服务名、`8001` 为网关端口：
 
-1. **使用 GitHub Container Registry（ghcr.io）镜像**（推荐，镜像由 GitHub Actions 自动构建）
+1. **使用 GitHub Container Registry（ghcr.io）或 Docker Hub（docker.io/qirly）镜像**（推荐，镜像由 GitHub Actions 自动构建，双库同步）
 2. **本地构建镜像**
 3. **在通用 Linux 容器内直接运行 `./start.sh` 自动安装部署**（不依赖预构建镜像）
 
 ## 1. 镜像来源与自动构建
 
-仓库已配置 [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)：推送到 `main`、推送版本 tag（`v*`）或在 Actions 页面手动触发时，自动构建 `linux/amd64` 镜像并推送到 GitHub Container Registry：
+仓库已配置 [`.github/workflows/docker.yml`](../.github/workflows/docker.yml)：推送到 `main`、推送版本 tag（`v*`）或在 Actions 页面手动触发时，自动构建 `linux/amd64` 镜像，**同时推送到 GitHub Container Registry 与 Docker Hub**：
 
-| 标签 | 说明 |
-| --- | --- |
-| `ghcr.io/yijiu2025/retrosyn-infer:latest` | `main` 分支最新构建 |
-| `ghcr.io/yijiu2025/retrosyn-infer:vX.Y.Z` | 版本 tag 对应镜像 |
-| `ghcr.io/yijiu2025/retrosyn-infer:sha-<短提交>` | 每次构建的提交快照 |
+| 仓库 | 镜像 | 标签 |
+| --- | --- | --- |
+| GitHub Container Registry | `ghcr.io/yijiu2025/retrosyn-infer` | `latest`（main）/ `vX.Y.Z`（tag）/ `sha-<短提交>` |
+| Docker Hub | `docker.io/qirly/retrosyn-infer` | `latest`（main）/ `vX.Y.Z`（tag）/ `sha-<短提交>` |
+
+- 两个库都是 **public**，匿名字典可直接 `docker pull`（Docker Hub 无需登录）。
+- Docker Hub 推送用仓库 secrets `DOCKERHUB_USERNAME`（`qirly`）/ `DOCKERHUB_TOKEN`（与 `oauth-web` 的 `docker-publish.yml` 同一账号）；GHCR 用 `secrets.GITHUB_TOKEN`，无需额外配置。
+- 已发布版本示例：`docker.io/qirly/retrosyn-infer:latest`（首次构建 2027-01-01，≈518 MB）。
 
 镜像基于 `python:3.10-slim-bookworm`，构建时已预装全部依赖（PyTorch 2.2.2 CPU、PyG 扩展、RDKit、FastAPI 等，版本取自 `scripts/bootstrap.py` 的同一份依赖清单），容器启动无需再在线安装。
 
-首次拉取公开镜像（GHCR 公开包匿名可拉；若仓库为私有，先 `docker login ghcr.io`）：
+首次拉取公开镜像（两个库均匿名可拉）：
 
 ```bash
+# GitHub Container Registry
 docker pull ghcr.io/yijiu2025/retrosyn-infer:latest
+
+# Docker Hub（国内网络通常更快）
+docker pull docker.io/qirly/retrosyn-infer:latest
 ```
 
 ## 2. 快速开始
@@ -35,6 +42,7 @@ docker run -d --name retrosyn-infer \
   -v retrosyn-data:/app/data \
   --restart unless-stopped \
   ghcr.io/yijiu2025/retrosyn-infer:latest
+# 也可把镜像换成 docker.io/qirly/retrosyn-infer:latest
 
 # 查看启动日志与健康状态
 docker logs -f retrosyn-infer
