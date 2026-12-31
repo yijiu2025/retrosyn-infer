@@ -34,3 +34,6 @@ venv/
 /node_modules/
 /docs/.vitepress/cache/
 /docs/.vitepress/dist/
+
+# 本地助手产物
+/.workbuddy/
