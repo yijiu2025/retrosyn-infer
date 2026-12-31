@@ -2376,8 +2376,9 @@ CDP 脚本 `E:/retrosyn/.tmp/cdp_update.mjs`、截图 `upd_*.png`、临时 profi
 
 ### 34.5 说明与遗留
 
-- 前端 `?v=0.6.7`；后端 `VERSION="0.3.13"` 未升版；`runtime_config` 新配置项已加但需发版生效（本轮未发版，发版版本号待确认）。
-- 云端 `provider.service.js` / `admin-overview.service.js` 改动**尚未 commit/push**（push 到 main 会触发 webhook 自动部署生产，需确认后再推）。
+- 已于 2026-12-31 发版 **v0.3.14**：`model-backend` 提交 `d9b1653`（前端 `?v=0.6.8`、`VERSION="0.3.14"`，tag `v0.3.14` 已推）；便携包 `RetroSyn-Node-0.3.14.zip` 1032714 字节，sha256 `d1d695ac801ab8ddd714c7ff1509136af29e1ef88357d1a306e34488185d5ee5`；`endpoint.json` release 段已更新（`bce79ee`，GitHub Pages 与 raw 均已是 0.3.14）。
+- 云端 `provider.service.js` / `admin-overview.service.js` 已提交 `2c6b0da` 并推送 main；首次 webhook 投递因 GitHub→服务器超时（500）丢失，重新投递后自动部署成功（`DEPLOY_OK 2c6b0da…`），生产 `/v1/health/ready` ok。
+- 本机网关已重启到 0.3.14；`/admin/api/update/check?force=1` 返回 `latest=0.3.14` 且 `update_available=false`（notes/sha256/size/mirrors 齐全），provider `online`、`busy=false`、`busy_state=open`。
 - 本地网关重启后模型池全部 `unloaded`（配置 `provider_models=[]`、`lazy_load=false`）；本次验证后未加载任何模型，未产生推理。
 - 测试脚本与 CDP 截图工具均为临时产物，验证后已删除（`.tmp/e2e_local_queue.py`、`.tmp/cdp_*.mjs`、`.tmp/shots/`、`.tmp/chrome-prof/`、`.tmp/sched_test.mjs`）。
 - 卸载宽限窗口 `RETROSIN_PROVIDER_UNLOAD_GRACE_S` 默认 20s：共享在线时社区任务结束后延迟卸载，期间来了新任务会取消卸载；若需立即释放可设 0（本轮模拟测试用 0 验证）。
