@@ -1,5 +1,11 @@
 # RetroSyn 模型服务（retrosyn-infer）
 
+[![Docker](https://github.com/yijiu2025/retrosyn-infer/actions/workflows/docker.yml/badge.svg)](https://github.com/yijiu2025/retrosyn-infer/actions/workflows/docker.yml)
+[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Docker Pulls](https://img.shields.io/docker/pulls/qirly/retrosyn-infer)](https://hub.docker.com/r/qirly/retrosyn-infer)
+[![image](https://img.shields.io/badge/image-docker.io%2Fqirly%2Fretrosyn--infer-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/qirly/retrosyn-infer)
+
 RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.env`、零环境变量配置，从 GitHub 拉取后双击脚本即可在线装好运行环境与依赖。
 
 - 逆合成单步预测、多步路线搜索、正向可行性、独立正向预测、RDKit 化学工具
@@ -28,6 +34,10 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 11. [常见问题 FAQ](#11-常见问题-faq)
 12. [目录结构与配置](#12-目录结构与配置)
 13. [English (English README)](#13-english-english-readme)
+14. [赞助支持与公众号](#14-赞助支持与公众号)
+15. [相关项目](#15-相关项目)
+16. [参与贡献 / 报告问题](#16-参与贡献--报告问题)
+17. [许可证](#17-许可证)
 
 ---
 
@@ -932,3 +942,95 @@ The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). Wit
 There is no `.env` and no user-facing environment variables. All settings live in the admin UI and are stored in `data/infer.sqlite3` (table `kv`): listen address/port (default `127.0.0.1:8001`), models directory, worker port base, rule workers, public docs toggle, key rate/concurrency limits, anonymous reporting toggles, default model, preload list, lazy load, `max_resident`, memory guard, model switch permission, provider (sharing) settings.
 
 > Version note: service version is **0.3.15** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).
+
+#### 8. Docker images
+
+GitHub Actions builds the CPU image and publishes it to **both** registries on every push to `main` / `v*` tags (`docker.yml`):
+
+| Registry | Image |
+| --- | --- |
+| Docker Hub | `docker.io/qirly/retrosyn-infer:latest` / `:vX.Y.Z` / `:sha-<short>` |
+| GitHub Container Registry | `ghcr.io/yijiu2025/retrosyn-infer:latest` / `:vX.Y.Z` / `:sha-<short>` |
+
+Both are public and pull anonymously; full guide in [docs/DOCKER.md](docs/DOCKER.md).
+
+#### 9. Sponsorship
+
+If this project helps you, feel free to buy the author a coffee (or open the [sponsorship page](https://yijiu2025.github.io/CoreFlow/payment.html) — same codes, easier to zoom on a phone):
+
+| WeChat Pay (scan to transfer) | Alipay |
+| --- | --- |
+| <img src=".github/assets/sponsor-wechat.png" width="180" alt="WeChat Pay"> | <img src=".github/assets/sponsor-alipay.png" width="180" alt="Alipay"> |
+
+Every contribution is remembered.
+
+##### Follow the official account "柒染靓月"
+
+| | |
+| --- | --- |
+| <img src=".github/assets/sponsor-official-account.jpg" width="150" alt="Official account QR"> | Updates and technical write-ups for RetroSyn (retrosyn-infer, retrosyn-backend, retrosyn-web), CoreFlow and skinsuite are published here first — scan to follow so you don't miss new releases and features. Beyond sponsoring, **following is the most direct form of support**. |
+
+#### 10. Related projects
+
+| Project | Role | Description |
+| --- | --- | --- |
+| [retrosyn](https://github.com/yijiu2025/retrosyn) | Root repo / updates | `endpoint.json` update channel, deployment scripts, project docs |
+| [retrosyn-backend](https://github.com/yijiu2025/retrosyn-backend) | Cloud backend | Fastify backend: accounts, device nodes, compute scheduling, result write-back compatibility |
+| [retrosyn-web](https://github.com/yijiu2025/retrosyn-web) | Frontend | Vue 3 + Tauri 2 retrosynthesis workbench |
+| [CoreFlow](https://github.com/yijiu2025/CoreFlow) | Admin / SSO framework | Framework behind the admin console and accounts |
+
+#### 11. Contributing / Support / License
+
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Code of Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Security policy: [SECURITY.md](SECURITY.md)
+- Accessibility: [ACCESSIBILITY.md](ACCESSIBILITY.md)
+- Support: [SUPPORT.md](SUPPORT.md)
+- License: [MIT](LICENSE)
+
+---
+
+## 14. 赞助支持与公众号
+
+如果这个项目帮到了你，欢迎请作者喝杯咖啡（也可以直接打开[赞助页](https://yijiu2025.github.io/CoreFlow/payment.html)，手机上更好放大）：
+
+| 微信收款码（扫码直接转账） | 支付宝 |
+| --- | --- |
+| <img src=".github/assets/sponsor-wechat.png" width="180" alt="微信收款码"> | <img src=".github/assets/sponsor-alipay.png" width="180" alt="支付宝收款码"> |
+
+收到的每一笔都会记在心里。
+
+### 关注公众号「柒染靓月」
+
+| | |
+| --- | --- |
+| <img src=".github/assets/sponsor-official-account.jpg" width="150" alt="公众号二维码"> | RetroSyn 逆合成系列（retrosyn-infer 模型服务、retrosyn-backend 云端、retrosyn-web 前端）、CoreFlow 框架、skinsuite 主题库等开源项目的**更新动态与技术分享**都会第一时间发布在公众号——扫码关注，新版本、新特性不再错过。赞助之外，**关注就是最直接的支持**。 |
+
+---
+
+## 15. 相关项目
+
+| 项目 | 定位 | 说明 |
+| --- | --- | --- |
+| [retrosyn](https://github.com/yijiu2025/retrosyn) | 根仓库 / 更新分发 | 总仓库：`endpoint.json` 更新分发、部署脚本、项目文档与 `model-backend/` 所在的 monorepo 根 |
+| [retrosyn-backend](https://github.com/yijiu2025/retrosyn-backend) | 云端后端 | Fastify 后端：账号、设备节点注册、算力调度与结果回写兼容 |
+| [retrosyn-web](https://github.com/yijiu2025/retrosyn-web) | 前端 | Vue 3 + Tauri 2 的有机合成逆合成工作台（本地离线 + 远程分析） |
+| [CoreFlow](https://github.com/yijiu2025/CoreFlow) | 管理后台 / SSO 框架 | 本项目管理后台与账号体系所用框架 |
+
+---
+
+## 16. 参与贡献 / 报告问题
+
+- **贡献指南**：[CONTRIBUTING.md](CONTRIBUTING.md)（本地开发、验证清单、提交与 PR 流程）
+- **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **安全策略**：[SECURITY.md](SECURITY.md)（漏洞请走 [私密报告](https://github.com/yijiu2025/retrosyn-infer/security/advisories/new)，勿开公开 Issue）
+- **无障碍声明**：[ACCESSIBILITY.md](ACCESSIBILITY.md)
+- **支持与求助**：[SUPPORT.md](SUPPORT.md)（缺陷报告 / 功能建议 / 使用提问 / 文档入口）
+
+---
+
+## 17. 许可证
+
+本项目采用 **[MIT](LICENSE)**；`core/` 下 RetroChimera / ForwardChimera 上游源码保留其原始许可，模型权重为 MIT 许可（见第 5 节与 [README-快速开始.txt](README-快速开始.txt)）。
+
+---

@@ -1,0 +1,121 @@
+name: 缺陷报告
+description: 报告一个可复现的问题（安装 / 启动 / 推理接口 / 管理后台 / Docker 镜像等）
+labels: ['bug']
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 发生了什么，期望发生了什么
+      placeholder: |
+        例：Linux 下 ./start.sh --install=direct 到「安装 PyG 扩展」卡住不动，日志最后一行是 …
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 从零开始的完整步骤，越具体越好
+      placeholder: |
+        1. git clone https://github.com/yijiu2025/retrosyn-infer.git
+        2. ./start.sh --install=direct --mode=cpu
+        3. 观察终端输出 …
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响面
+      options:
+        - 安装 / 启动（start.bat / start.sh / bootstrap）
+        - 模型管理（加载 / 卸载 / 状态）
+        - 推理接口 POST /（predict / infer / forward / chem 等）
+        - 管理后台 /admin
+        - 模型下载（figshare / ModelScope / zip 导入）
+        - Docker 镜像 / docker compose
+        - GPU / CPU 运行环境切换
+        - 共享算力 / 云端账号
+        - 文档
+        - 其他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - Windows 10/11 x64
+        - Linux x64
+        - Linux arm64
+        - macOS（Apple Silicon）
+        - macOS（Intel）
+        - Docker 容器
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装方式
+      options:
+        - start.bat / start.sh（终端直装 direct）
+        - 网页安装页（web）
+        - 先跳过安装（skip）后手动补装
+        - 便携版 zip 包
+        - Docker 镜像（Docker Hub / GHCR）
+        - 源码 + 手动 pip
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: GET /v1/health 的 version 字段，或 commit sha（不确定就写「main 最新」）
+      placeholder: 0.3.15 或 662b9f6
+    validations:
+      required: true
+
+  - type: input
+    id: hw
+    attributes:
+      label: 硬件与运行环境
+      description: CPU / 内存 / 显卡（有无 NVIDIA GPU、驱动版本）/ Python 版本
+      placeholder: i5-12400 / 16GB / 无 GPU / Python 3.10.15
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与报错（已脱敏）
+      description: data/launcher.log、data/gateway.log、docker logs、管理后台「日志」页的输出
+      placeholder: |
+        [2026-01-01 12:00:00] ...
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: desensitize
+    attributes:
+      label: 脱敏检查
+      description: 日志与截图里的敏感信息处理
+      options:
+        - label: 已确认不含 API Key、管理密码、设备码等敏感信息
+          required: true
+        - label: 请求头里的 Authorization 已打码
+          required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 附加材料
+      description: 截图 / 录屏 / 命令输出，拖进来即可
+    validations:
+      required: false

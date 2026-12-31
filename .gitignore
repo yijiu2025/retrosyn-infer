@@ -29,3 +29,8 @@ venv/
 # 安装器临时/探针目录
 /data/bootstrap/wheels*/
 /data/bootstrap/_probe*/
+
+# 文档站（VitePress）
+/node_modules/
+/docs/.vitepress/cache/
+/docs/.vitepress/dist/

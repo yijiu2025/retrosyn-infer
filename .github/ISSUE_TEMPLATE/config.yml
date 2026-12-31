@@ -1,0 +1,15 @@
+blank_issues_enabled: true
+
+contact_links:
+  - name: 安全漏洞报告（私密渠道）
+    url: https://github.com/yijiu2025/retrosyn-infer/security/advisories/new
+    about: 安全漏洞请勿开公开 issue，走私密报告（需管理员已开启 Private vulnerability reporting）
+  - name: 使用提问 / 讨论
+    url: https://github.com/yijiu2025/retrosyn-infer/discussions
+    about: 安装、调用接口、模型下载失败等问题，先到 Discussions 搜一搜或发帖
+  - name: 文档（仓库内）
+    url: https://github.com/yijiu2025/retrosyn-infer/tree/main/docs
+    about: Docker 部署、Linux / macOS 安装指引、安装器修复记录与架构调研
+  - name: 贡献指南
+    url: https://github.com/yijiu2025/retrosyn-infer/blob/main/CONTRIBUTING.md
+    about: 上手、验证清单、提交与 PR 流程，提 issue 前建议先读

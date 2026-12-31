@@ -1,0 +1,10 @@
+# 仓库侧栏的「赞助本项目」卡片（Sponsor this project）
+#
+# 触发条件：默认分支上存在本文件（.github/FUNDING.yml），且仓库 Features 里的
+# Sponsorships 未被关掉。配置了 custom 就能显示，不需要先开通 GitHub Sponsors。
+# 页面源码在 CoreFlow 仓：docs/public/payment.html
+#
+# 可选键与上限：github / patreon / open_collective / ko_fi / tidelift / community_bridge /
+# liberapay / issuehunt / polar / buy_me_a_coffee / thanks_dev 各一个，custom 最多 4 个。
+# 含冒号的 URL 必须加引号，否则 YAML 会把 https: 当成映射键。
+custom: ['https://yijiu2025.github.io/CoreFlow/payment.html']

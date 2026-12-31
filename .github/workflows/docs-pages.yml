@@ -1,0 +1,65 @@
+# ============================================================================
+# 文档站部署：push main 且文档变更时，VitePress 构建并部署 GitHub Pages
+#
+# 首次启用需一次性在仓库 Settings → Pages → Build and deployment →
+# Source 选「GitHub Actions」；此后地址 https://yijiu2025.github.io/retrosyn-infer/
+#
+# 安装口径：npm ci（package-lock.json 已入库，可复现）。
+# DOCS_BASE 为站点子路径，VitePress 的 base 与 head 资源路径都依赖它。
+# ============================================================================
+name: docs-pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/docs-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只跑一次部署；新推送取消在跑的旧部署
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      DOCS_BASE: /retrosyn-infer/
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build docs
+        run: npm run docs:build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
