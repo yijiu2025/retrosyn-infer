@@ -2,7 +2,7 @@
 import { $, $$, esc, icon, toast, openModal, closeModal, setModalCloseHook, copyText, fillBaseUrl, SNIPPET_TITLES } from './util.js';
 import { api, getToken, setToken, showGate, hideGate, isGateSetup } from './api.js';
 import { state, setPages, navigate, refreshCloudStatus, updateCloudTopbar, updateCloudNotice, installPointerGuards } from './state.js';
-import { checkUpdate, showUpdateModal, startUpdateNotify } from './update.js';
+import { checkUpdate, showUpdateModal, startUpdateNotify, initUpdateNotice } from './update.js';
 import * as overview from '../pages/overview.js';
 import * as usage from '../pages/usage.js';
 import * as models from '../pages/models.js';
@@ -102,6 +102,11 @@ function bindEvents() {
     if (info.update_available) showUpdateModal(info);
     else toast('当前已是最新版本', 'ok');
   });
+  const brandNew = $('#brandNew');
+  if (brandNew) brandNew.addEventListener('click', async () => {
+    const info = await checkUpdate(true);
+    if (info && info.update_available) showUpdateModal(info);
+  });
   $('#topAccount').addEventListener('click', () => navigate('account'));
   $('#modalClose').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target === $('#modal')) closeModal(); });
@@ -188,6 +193,7 @@ async function boot() {
     if (e.status === 401) { setToken(''); showGate('管理密码无效或已过期，请重新输入'); return; }
   }
   if (who && who.version) $('#brandVersion').textContent = who.version;
+  initUpdateNotice();
   checkUpdate();
   startUpdateNotify();
   refreshCloudStatus();

@@ -2065,3 +2065,57 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 - **云端未运行时验证**：本轮未启动 3000/5005 HTTP 服务，`claim` 新派单策略与 `/admin/v1/retrosyn/feedback` 以静态检查 + 代码走查为准；下一轮部署时需用真实 MySQL 回归一次 `claim` 优先级（运行中优先、懒加载需 `hasOnlineRunningModel=false`）与反馈列表。
 - **未改动既有推理链路**：`core/` 下 `TerminatedWorkerError`（loky 子进程）问题属上一轮已知环境问题，本轮未触碰；模型懒加载/卸载逻辑保持上一轮语义。
 - **验证脚本已清理**：`data/_e2e/cdp_r11.mjs`、`cdp_r11b.mjs` 用完即删。
+
+### §31 新版本醒目提示 + 一键更新（顶栏横幅 / 顶栏高亮按钮 / 侧栏角标）· 更新进度同步到横幅（v0.6.4 / 后端 0.3.12）
+
+#### 31.1 需求（用户原文要点）
+
+> 有新版本的时候在哪里提示比较明显，点击可以进行更新，帮我开发
+
+此前（v0.6.3）只有：顶栏一个小的 `#btnUpdate` 蓝色胶囊（文案「新版 0.3.11」，仅存在新版且未被忽略时显示）、同一会话首次进页面自动弹一次 `showUpdateModal`、每 60s 轮询 `/admin/api/update/notify`。用户希望**更醒目**，且**点击即可更新**。
+
+#### 31.2 改动（`app/admin_ui/`，版本 `?v=0.6.3 → ?v=0.6.4`；随后端 `0.3.12` 发版生效）
+
+- **`index.html`**
+  - `.top-sticky` 内、`#cloudNotice` 之前新增 `<div id="updateNotice" class="update-notice hidden" role="status" aria-live="polite"></div>`（与未登录提醒同层：紧贴顶栏下方、随页面滚动吸顶）。
+  - 顶栏 `#btnUpdate` 补上 `<span>` 包住文案（便于只更新文字不改图标）。
+  - 侧栏版本行加 `<span id="brandNew" class="brand-new hidden" role="status" title="发现新版本，点击查看">有新版本</span>`；静态默认版本号 `0.3.9 → 0.3.12`（运行时仍由 `whoami.version` 覆盖）。
+  - CSS/入口查询串 `?v=0.6.3 → ?v=0.6.4`。
+- **`core/update.js`**（核心）
+  - 新增横幅渲染 `renderUpdateNotice(info)`：图标 + 「发现新版本 vX.Y.Z」+「当前 v…」+（强制时）「强制更新」标签 + 发布时间 + 更新说明单行摘要（`oneLine` 截断 90 字）+ 右侧按钮 **立即更新**（`data-up="apply"`）/ **查看详情**（`detail`）/ **忽略此版本**（`ignore`，强制更新时隐藏）+ 右上角关闭（强制更新时隐藏）。
+  - **点击「立即更新」**直接 `showUpdateModal(info)` + `startApply()`：弹窗展示更新说明并立即开始后台下载，无需再点一次。
+  - 横幅内嵌进度 `renderNoticeProgress(state)`：更新中显示「下载更新包 / 备份并替换文件 · vX · %」+ `.bar-track/.bar-fill` 进度条 + **终止更新**（`data-up="cancel"`）；弹窗关掉（点 × 或「后台进行中」）后进度继续在横幅显示，可随时终止；失败/取消后显示「查看详情 / 回退到上一版本」；完成后显示「刷新页面」。
+  - 更新进行中横幅右上角 × 为「收起进度」（`noticeCollapsed`，后台继续更新，顶栏按钮变 `is-busy`「正在后台更新」）；未在更新时点 × 视为忽略该版本（写入 `rs_admin_update_dismissed`，同版本不再打扰，顶栏按钮隐藏；与弹窗「忽略此版本」语义一致）。
+  - 顶栏 `#btnUpdate` 有新版时加 `is-new` 类（高饱和红底 `#e8452c` 白字 + 光圈）、文案变「⬇ 新版 0.3.11」；侧栏版本号变橙并显示「有新版本」红点角标。点顶栏按钮仍走 `checkUpdate(true) → showUpdateModal`。
+  - `applyInfo(info, force)` 统一驱动横幅/按钮/角标/首次弹窗：`update_available=false` 全部隐藏；忽略后横幅与角标隐藏、按钮隐藏；**强制更新（`force=true`）忽略本地忽略记录，始终显示横幅且无关闭/忽略**；更新进行中（`updating=true`）不再被 `applyInfo` 覆盖进度。
+  - 事件委托 `bindUpdateNotice()` 挂在 `document` 上（`#updateNotice [data-up]`），`initUpdateNotice()` 在 `app.js boot()` 里调用。
+  - `startApply()` 记录 `modalOpen`；`pollUpdate({ modalOpen })` 仅在弹窗开着时渲染 `#upProgress`，横幅始终同步进度；`cancelApply()` 同样两处同步。
+  - 轮询 `pollUpdate` 对 `status==='idle'` 做保护（连续 3 次 idle 退出，避免误轮询）。
+- **`core/app.js`**：`boot()` 里 `initUpdateNotice()`；侧栏 `#brandNew` 点击 → `checkUpdate(true) → showUpdateModal`。
+- **`admin.css`**
+  - `#btnUpdate.is-new`（红底 CTA + 3px 光圈，hover 加深）、`#btnUpdate.is-busy`（蓝底）。
+  - `.update-notice` 系列样式（浅蓝渐变底 `#eef3ff→#e6edff`、`#c6d4fb` 边框、蓝色图标方块 `.up-notice-ico` 带 `updatePulse` 呼吸动画、`.up-tag` 标签、`.up-tag.force` 红底、`.up-notice-close`、失败态 `.up-notice-prog.failed` 进度条转红、完成态 `.done` 转绿）。
+  - 响应式：`syncUpdateNoticeLayout()` 按 `.main` 实际宽度 `< 880px` 切 `.update-notice.is-stacked` 单列（与未登录提醒同一阈值、ResizeObserver + resize），并为不支持容器查询的旧内核加 `@supports not (container-type: inline-size) @media (max-width: 969px)` 兜底；`≤560px` 时按钮字号 11px、隐藏按钮图标、顶栏 `#btnUpdate` 文案省略号截断。
+  - `@media (prefers-reduced-motion: reduce)` 关闭 `brand-new / up-notice-ico` 动画。
+  - `.brand-new` 角标（10px 红底胶囊，「有新版本」）+ `#brandVersion.has-new` 橙色。
+
+#### 31.3 验证（本地服务 **0.3.10**，endpoint.json 最新 **0.3.11**，真实 `update_available:true`；无头 Chrome CDP）
+
+| 场景 | 结果 |
+|---|---|
+| 1440 桌面首屏 | 横幅可见：`发现新版本 v0.3.11 · 当前 v0.3.10 · 发布时间 · 更新说明` + `立即更新 / 查看详情 / 忽略此版本`；顶栏按钮 `is-new` 红底 `rgb(232,69,44)` 文案「新版 0.3.11」；侧栏「有新版本」角标可见；首次弹窗同时打开；`scrollWidth 1418 ≤ innerWidth 1424` |
+| 1000 / 760 / 520 宽度 | 均切 `.is-stacked` 单列（主区 `786 / 698 / 458px`），无横向溢出（`scrollWidth ≤ innerWidth`），说明不溢出，按钮等宽一行（≤560px 收字号去图标） |
+| 点「立即更新」（mock `/update/*`，不触碰真实更新） | 弹窗打开 + 立即 `POST /update/apply`；1.2s 后弹窗与横幅同时显示进度（`22%` 以下载文案），横幅进度条宽度随进度增长 |
+| 点弹窗 × 关闭（后台进行中） | 弹窗隐藏，横幅继续显示「备份并替换文件 · v0.3.11 85%」+ 进度条 +「终止更新」，可继续点 |
+| 更新完成 | 横幅变为「更新完成 · v0.3.11 100% · 刷新页面」 |
+| 点「忽略此版本」 | 横幅/角标/顶栏按钮隐藏，`localStorage.rs_admin_update_dismissed='0.3.11'`，toast「已忽略 v0.3.11，仍可通过顶栏「检查更新」查看」；刷新后仍隐藏、不弹窗 |
+| 强制更新（mock `force:true`，且已有 dismissed 记录） | 横幅仍显示、带「强制更新」红标与「立即更新（必须）」，无关闭/忽略按钮；弹窗无「忽略此版本」 |
+| 从弹窗启动更新 → 关闭弹窗 → 横幅点「终止更新」 | `POST /update/cancel`，横幅变「已终止更新 · v0.3.11 0%」+「查看详情 / 回退到上一版本」 |
+| 切换 概览/系统设置/账号/模型/安装/日志 | 横幅始终可见（sticky 于 `.top-sticky`），`stacked:false` 正确，console/runtime 异常 `0` |
+
+验证截图与 CDP 脚本（`/tmp/cdp_*.py`、`C:/.../Temp/rs_cdp_profile_update*`、`.tmp/update_*.png`）用完即删。
+
+#### 31.4 说明
+
+- 发版：本次仅改 `model-backend/app/admin_ui/`（4 文件），`app/config.py VERSION` 未改（仍 `0.3.11`）；按发版确认制，**先与用户确认版本号**（如 `v0.3.12`）后再走 `docs/retrosyn/22-release-and-deploy.md` §1 流程（VERSION/README、`build-portable.py --zip`、GitHub Release、`update-endpoint.py --release-sha256`）。
+- 不发版时本地已以 `?v=0.6.4` 生效（`/admin/assets` no-store）；已发布的 0.3.11 zip 内仍为旧 UI。

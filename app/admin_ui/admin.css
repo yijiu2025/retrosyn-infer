@@ -93,6 +93,15 @@ pre { margin: 0; }
 }
 .brand-name { font-weight: 500; font-size: var(--fs-base); }
 .brand-ver { font-size: var(--fs-sm); color: var(--muted); }
+.brand-ver { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.brand-ver #brandVersion.has-new { color: var(--orange); font-weight: 500; }
+.brand-new {
+  display: inline-flex; align-items: center; padding: 0 6px; height: 16px; border-radius: 999px;
+  background: #e8452c; color: #fff; font-size: 10px; line-height: 1; cursor: pointer; white-space: nowrap;
+  font-weight: 500; animation: updatePulse 2.4s ease-in-out infinite;
+}
+@keyframes updatePulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(232, 69, 44, .45); } 50% { box-shadow: 0 0 0 3px rgba(232, 69, 44, 0); } }
+@media (prefers-reduced-motion: reduce) { .brand-new, .update-notice .up-notice-ico { animation: none; } }
 .nav { flex: 1; padding: var(--sp-1); overflow-y: auto; }
 .nav-group { font-size: var(--fs-sm); color: var(--muted); padding: var(--sp-2) var(--sp-1) var(--sp-1); }
 .nav-item {
@@ -174,6 +183,77 @@ pre { margin: 0; }
 .account-sub { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .account-sub .dot { width: 6px; height: 6px; flex: 0 0 6px; }
 
+/* 顶栏「有新版本」按钮：由 .pill.blue 升级为高饱和主色 CTA，带轻微呼吸光圈 */
+#btnUpdate.is-new {
+  background: #e8452c; color: #fff; border-color: #e8452c; font-weight: 500;
+  box-shadow: 0 0 0 3px rgba(232, 69, 44, .18);
+}
+#btnUpdate.is-new:hover { background: #d63a22; border-color: #d63a22; }
+#btnUpdate.is-new .ico { width: 14px; height: 14px; flex: 0 0 14px; }
+#btnUpdate.is-busy { background: var(--blue); color: #fff; border-color: var(--blue); }
+
+/* 新版本醒目提醒条（紧贴顶栏下方，位于未登录提醒之上）
+ * 宽屏：图标 + 标题/版本/说明 + 右侧 [立即更新][查看详情][忽略此版本] + 关闭；
+ * 主区不够宽（< 880px）由 core/update.js 的 syncUpdateNoticeLayout() 切 .is-stacked 单列；
+ * 更新中把进度条直接画在横幅里（弹窗关掉也能看到进度与终止/回退）。 */
+.update-notice {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 9px var(--sp-2); background: linear-gradient(180deg, #eef3ff 0%, #e6edff 100%);
+  border-bottom: 1px solid #c6d4fb; color: #1c3f9e; font-size: var(--fs-base);
+}
+.up-notice-ico {
+  flex: 0 0 30px; width: 30px; height: 30px; border-radius: 8px; background: var(--primary); color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; animation: updatePulse 2.4s ease-in-out infinite;
+}
+.up-notice-ico .ico { width: 17px; height: 17px; flex: 0 0 17px; }
+.up-notice-text { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 1px; line-height: 1.45; }
+.up-notice-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.up-notice-title b { font-weight: 500; color: #17368a; }
+.up-tag {
+  display: inline-flex; align-items: center; padding: 0 7px; height: 18px; border-radius: 999px;
+  background: #fff; border: 1px solid #c6d4fb; color: #355ecc; font-size: 11px; line-height: 1; white-space: nowrap;
+}
+.up-tag.subtle { color: var(--text-2); border-color: #d8deea; }
+.up-tag.force { background: #e8452c; border-color: #e8452c; color: #fff; }
+.up-notice-desc { font-size: var(--fs-sm); color: #3d5aa6; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.up-notice-actions { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; margin-left: auto; min-width: 0; }
+.update-notice .btn { flex: 0 0 auto; }
+.update-notice .btn:not(.primary):not(.ghost) { background: #fff; border-color: #bccdfa; color: #24429b; }
+.update-notice .btn:not(.primary):not(.ghost):hover { background: #f7f9ff; border-color: #9db5f6; }
+.update-notice .btn.ghost { color: #4a63a8; }
+.update-notice .btn.ghost:hover { background: #dbe5ff; }
+.update-notice .up-cta { font-weight: 500; box-shadow: 0 2px 6px rgba(79, 110, 247, .28); }
+.up-notice-close {
+  border: 0; background: transparent; color: #6a7fb5; cursor: pointer; flex: 0 0 26px;
+  width: 26px; height: 26px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
+}
+.up-notice-close:hover { background: #d7e1ff; color: #17368a; }
+.up-notice-close .ico { width: 14px; height: 14px; flex: 0 0 14px; }
+
+/* 单列排布（与 .cloud-notice.is-stacked 一致）：标题/标签一行、说明折行、按钮均分一行、关闭右上角 */
+.update-notice.is-stacked {
+  flex-direction: column; align-items: stretch; gap: 7px;
+  padding: 10px 12px 10px 14px; position: relative;
+}
+.update-notice.is-stacked .up-notice-ico { position: absolute; top: 10px; left: 12px; width: 24px; height: 24px; border-radius: 6px; }
+.update-notice.is-stacked .up-notice-ico .ico { width: 14px; height: 14px; flex: 0 0 14px; }
+.update-notice.is-stacked .up-notice-text { flex: 0 0 auto; padding-left: 32px; }
+.update-notice.is-stacked .up-notice-desc { white-space: normal; padding-right: 26px; line-height: 1.55; }
+.update-notice.is-stacked .up-notice-actions { margin-left: 0; padding-left: 32px; padding-right: 0; gap: 6px; flex-wrap: nowrap; }
+.update-notice.is-stacked .up-notice-actions .btn { flex: 1 1 0; min-width: 0; min-height: 30px; padding-left: 6px; padding-right: 6px; justify-content: center; }
+.update-notice.is-stacked .up-notice-actions .btn.ghost { flex: 1 1 0; border-color: #bccdfa; background: #fff; color: #24429b; }
+.update-notice.is-stacked .up-notice-actions .btn.ghost:hover { background: #f7f9ff; border-color: #9db5f6; }
+.update-notice.is-stacked .up-notice-close { position: absolute; top: 7px; right: 6px; margin: 0; }
+
+/* 横幅内进度：进度条去掉外边距、占满文字列；失败态转红 */
+.update-notice .up-notice-bar { margin: 6px 0 2px; height: 6px; background: #fff; border-color: #c6d4fb; }
+.update-notice .up-notice-bar .bar-fill { background: var(--primary); }
+.update-notice .up-notice-prog.failed { color: #9a2b2b; }
+.update-notice .up-notice-prog.failed .up-notice-title b { color: #9a2b2b; }
+.update-notice .up-notice-prog.failed .up-notice-bar { border-color: #f0c8c8; }
+.update-notice .up-notice-prog.failed .up-notice-bar .bar-fill { background: var(--red); }
+.update-notice .up-notice-prog.done .up-notice-bar .bar-fill { background: var(--green); }
+
 /* 未登录提醒（紧贴顶栏下方）
  * 宽屏：图标 + 标题与说明（一行） + 右侧按钮组 + 关闭；
  * 主区不够宽（< 880px）时由 JS 加 .is-stacked 切为「单列卡片」：标题一行 / 说明换行 / 按钮一行 / 右上角关闭；
@@ -226,6 +306,20 @@ pre { margin: 0; }
   }
 }
 @media (max-width: 760px) { .account-meta { display: none; } .account-btn { padding: 3px; max-width: none; } }
+/* 旧内核兜底：不支持容器查询且 JS 未切类时，按视口宽度单列（969px ≈ 208px 侧栏 + 761px 主区） */
+@supports not (container-type: inline-size) {
+  @media (max-width: 969px) {
+    .update-notice { flex-direction: column; align-items: stretch; gap: 7px; padding: 10px 12px 10px 14px; position: relative; }
+    .update-notice .up-notice-ico { position: absolute; top: 10px; left: 12px; width: 24px; height: 24px; border-radius: 6px; }
+    .update-notice .up-notice-text { flex: 0 0 auto; padding-left: 32px; }
+    .update-notice .up-notice-desc { white-space: normal; padding-right: 26px; line-height: 1.55; }
+    .update-notice .up-notice-actions { margin-left: 0; padding-left: 32px; gap: 6px; flex-wrap: nowrap; }
+    .update-notice .up-notice-actions .btn { flex: 1 1 0; min-width: 0; min-height: 30px; justify-content: center; }
+    .update-notice .up-notice-actions .btn.ghost { flex: 1 1 0; border-color: #bccdfa; background: #fff; color: #24429b; }
+    .update-notice .up-notice-close { position: absolute; top: 7px; right: 6px; margin: 0; }
+  }
+}
+
 /* 窄屏（折叠侧栏后）：页面横向滚动不再撑破提醒条/顶栏，顶栏去掉运行队列胶囊腾出空间 */
 @media (max-width: 760px) {
   .main { overflow-x: clip; }

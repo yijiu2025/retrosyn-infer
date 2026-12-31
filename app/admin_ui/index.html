@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='600' fill='white'%3ERS%3C/text%3E%3C/svg%3E">
 <title>RetroSyn 模型服务 · 管理后台</title>
-<link rel="stylesheet" href="/admin/assets/admin.css?v=0.6.3">
+<link rel="stylesheet" href="/admin/assets/admin.css?v=0.6.4">
 </head>
 <body>
 <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -48,7 +48,7 @@
       <div class="brand-logo">RS</div>
       <div class="brand-text">
         <div class="brand-name">RetroSyn Infer</div>
-        <div class="brand-ver">模型服务 v<span id="brandVersion">0.3.9</span></div>
+        <div class="brand-ver">模型服务 v<span id="brandVersion">0.3.12</span><span id="brandNew" class="brand-new hidden" role="status" title="发现新版本，点击查看">有新版本</span></div>
       </div>
     </div>
     <nav class="nav" id="nav">
@@ -80,7 +80,7 @@
       <header class="topbar">
         <div class="topbar-left"><h1 id="pageTitle">概览</h1></div>
         <div class="topbar-right">
-          <button class="pill pill-btn blue hidden" id="btnUpdate" title="检查版本更新"><svg class="ico"><use href="#i-refresh"></use></svg>检查更新</button>
+          <button class="pill pill-btn blue hidden" id="btnUpdate" title="检查版本更新"><svg class="ico"><use href="#i-refresh"></use></svg><span>检查更新</span></button>
           <span class="pill" id="topModel">默认模型 —</span>
           <span class="pill" id="topQueue">队列 0 / 0</span>
           <button class="btn ghost sm" id="btnRefresh" title="刷新当前页"><svg class="ico"><use href="#i-refresh"></use></svg>刷新</button>
@@ -93,6 +93,7 @@
           </button>
         </div>
       </header>
+      <div id="updateNotice" class="update-notice hidden" role="status" aria-live="polite"></div>
       <div id="cloudNotice" class="cloud-notice hidden" role="status"></div>
     </div>
     <div id="content" class="content"><div class="loading">加载中…</div></div>
@@ -124,6 +125,6 @@
   </div>
 </div>
 
-<script type="module" src="/admin/assets/core/app.js?v=0.6.3"></script>
+<script type="module" src="/admin/assets/core/app.js?v=0.6.4"></script>
 </body>
 </html>
