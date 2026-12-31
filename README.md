@@ -57,6 +57,31 @@ cd retrosyn-infer
 
 > 行尾规范已配置在 `.gitattributes`：`*.bat / *.cmd / *.ps1` 用 CRLF，其余用 LF；克隆到 Windows 上无需 `autocrlf` 额外处理。
 
+### 2.1 拉下来直接跑通全流程（Linux / macOS 四步）
+
+```bash
+# ① 拉源码
+git clone https://github.com/yijiu2025/retrosyn-infer.git
+cd retrosyn-infer
+
+# ② 一键装运行环境并启动网关（终端直接装，进度实时可见；CPU 版约 6 分钟）
+#    有 NVIDIA GPU 时可去掉 --mode=cpu（默认 auto：自动选 GPU 版 / CPU 版）
+chmod +x start.sh scripts/*.sh
+./start.sh --install=direct --mode=cpu
+
+# ③ 另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
+./runtime/bin/python scripts/download_model.py --model uspto50k
+
+# ④ 浏览器打开 http://127.0.0.1:8001/admin → 首次设置管理密码 →
+#    「模型管理」点 uspto50k 的「加载」等状态变成 ready → 「调试」页输入
+#    CC(=O)Oc1ccccc1C(=O)O（阿司匹林）即可看到逆合成预测结果
+```
+
+- 第 ③ 步也可以完全在网页上做：后台「安装模型」页面对 `uspto50k` 点「下载」/「导入 zip」，无需命令行。
+- 第 ④ 步的命令行等价写法（加载、调试推理）见 [`docs/LINUX-MACOS-INSTALL.md`](docs/LINUX-MACOS-INSTALL.md) 第 3 节。
+- 不想要交互、要开机自启：`./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models`，再配 systemd / tmux。
+- Windows：双击 `start.bat`，后续步骤相同，见第 3 节。
+
 ---
 
 ## 3. 首次安装（Windows）

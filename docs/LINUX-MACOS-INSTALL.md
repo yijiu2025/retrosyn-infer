@@ -1,21 +1,28 @@
-# Linux / macOS 从零安装指引（手动验证用）
+# Linux / macOS 从零安装指引
 
-本文档对应「新用户全新安装」的完整流程：环境会自动解决 macOS / Linux 上已知的坑，
+本文档对应「新用户全新安装」的完整流程：从 GitHub 拉取源码后，环境会自动解决 macOS / Linux 上已知的坑，
 安装方式可以自己选（终端直接装 / 网页安装页 / 先跳过进管理后台），全程能看到进度和日志。
 
-> 前置说明：仓库本身的源码在 Windows 的 NTFS 盘上；macOS 对 NTFS 只有只读驱动，
-> 所以本机验证用的是可写副本（Mac 本地磁盘）。安装产物 `runtime/`、`data/` 已清空，
-> 模型权重放在 `models/retrochimera_uspto50k/`（416 MB，已就位，安装完可直接加载）。
+> 仓库不含权重：`models/` 需要自己下载（见第 3 节）或把已有压缩包导入。
+> 安装产物 `runtime/`、`data/` 在首次安装时自动创建。
 
 ---
 
 ## 1. 一键开始
 
+### 从 GitHub 拉取（三端通用）
+
+```bash
+git clone https://github.com/yijiu2025/retrosyn-infer.git
+cd retrosyn-infer
+```
+
+仓库文件名是 `retrosyn-infer`；下文命令里的目录名按你实际克隆后的目录执行即可。
+
 ### macOS
 
 ```bash
-cd /Users/yijiu/retrosyn-macos-test/model-backend
-chmod +x start.sh
+chmod +x start.sh scripts/*.sh
 ./start.sh --install=direct --mode=cpu
 ```
 
@@ -106,12 +113,23 @@ curl http://127.0.0.1:8001/v1/health
 open http://127.0.0.1:8001/admin          # macOS；Linux 用浏览器访问或 ssh 端口转发
 ```
 
-3) 在后台「模型管理」里应能看到 `uspto50k` 已安装（权重在 `models/retrochimera_uspto50k`），
-   点「加载」等状态变成 `ready`（首次加载会重建规则缓存，约 30~60 秒；之后约 10 秒）。
-
-4) 推理验证（后台调试页或命令行）。命令行方式：
+3) 下载模型权重（全新克隆的仓库里 `models/` 是空的）。另开一个终端执行：
 
 ```bash
+./runtime/bin/python scripts/download_model.py --model uspto50k
+# 约 272 MB，自动选可用源（官方 figshare → 国内备选 ModelScope），带 MD5 校验与断点续传
+```
+
+也可以不走命令行：后台「安装模型」页面里点 `uspto50k` 的「下载」即可（同一套实现）；
+已经有 zip 的情况可 `--from-zip 路径/retrochimera_uspto50k.zip` 或后台「导入」。
+
+4) 在后台「模型管理」里应能看到 `uspto50k` 已安装（权重在 `models/retrochimera_uspto50k`），
+   点「加载」等状态变成 `ready`（首次加载会重建规则缓存，约 30~60 秒；之后约 10 秒）。
+
+5) 推理验证（后台调试页或命令行）。命令行方式：
+
+```bash
+# 另开终端，在项目目录下执行
 TOKEN=$(./runtime/bin/python -c "from app.services import auth; print(auth.issue_session())")
 curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
   -H "X-Admin-Token: $TOKEN" -H 'Content-Type: application/json' \
@@ -120,6 +138,9 @@ curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
 
 期望返回里包含 `"ok": true` 和候选反应列表，例如阿司匹林 top-1：
 `CC(=O)Cl.O=C(O)c1ccccc1O>>CC(=O)Oc1ccccc1C(=O)O`，`probability ≈ 0.975`。
+
+> 想用对外接口 `POST /` 调用：先在后台「Key 管理」创建 API Key，再 `curl -H "X-API-Key: 你的Key"` 调
+> `http://127.0.0.1:8001/`（参数见 README 第 7 节）。
 
 ---
 
@@ -143,9 +164,9 @@ curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
 ## 5. 想重新清空再来一次
 
 ```bash
-cd /Users/yijiu/retrosyn-macos-test/model-backend
+# 在项目目录（含 start.sh 的那一层）执行
 # 停掉服务（如果还在跑）
-pkill -f "retrosyn-macos-test/model-backend"
+pkill -f "app.launcher" 2>/dev/null; pkill -f "scripts/bootstrap.py" 2>/dev/null
 # 清掉已安装的环境与运行数据（权重 models/ 保留）
 rm -rf runtime data
 # 重新开始

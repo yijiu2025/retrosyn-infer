@@ -1,5 +1,14 @@
 RetroSyn 模型服务 · 便携版 v0.3.15
 
+【从 GitHub 克隆后四步跑通全流程（Linux / macOS）】
+  git clone https://github.com/yijiu2025/retrosyn-infer.git && cd retrosyn-infer
+  chmod +x start.sh scripts/*.sh
+  ./start.sh --install=direct --mode=cpu   # ① 装环境并启动网关（进度实时显示，约 6 分钟）
+  ./runtime/bin/python scripts/download_model.py --model uspto50k   # ② 另开终端下权重（约 272MB）
+  # ③ 浏览器打开 http://127.0.0.1:8001/admin 设置管理密码
+  # ④ 「模型管理」点 uspto50k「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
+  （Windows 双击 start.bat 后同 ②③④；详见 README.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
+
 【启动】
   Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，
   需点击「确定安装」后才开始在线下载便携 Python（约 35MB）与全部依赖，页面显示进度条；
