@@ -99,6 +99,7 @@ function bindEvents() {
   $('#btnUpdate').addEventListener('click', async () => {
     const info = await checkUpdate(true);
     if (!info) return;
+    // 有新版：打开独立更新页；已是最新：toast 提示即可（反馈更轻，不打扰当前页面）
     if (info.update_available) showUpdateModal(info);
     else toast('当前已是最新版本', 'ok');
   });

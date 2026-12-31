@@ -2119,3 +2119,62 @@ r"CUDA(?:\s+(?:UMD|Driver))?\s+Version\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)"
 
 - 发版：本次仅改 `model-backend/app/admin_ui/`（4 文件），`app/config.py VERSION` 未改（仍 `0.3.11`）；按发版确认制，**先与用户确认版本号**（如 `v0.3.12`）后再走 `docs/retrosyn/22-release-and-deploy.md` §1 流程（VERSION/README、`build-portable.py --zip`、GitHub Release、`update-endpoint.py --release-sha256`）。
 - 不发版时本地已以 `?v=0.6.4` 生效（`/admin/assets` no-store）；已发布的 0.3.11 zip 内仍为旧 UI。
+
+### §32 独立更新页（全屏覆盖层：版本对比 / 元信息 / 分类胶囊 / 可折叠更新说明 / 固定底栏）（管理后台 v0.6.5）
+
+#### 32.1 需求（用户原文要点）
+
+> @image#1 实现这样的更新页。
+
+截图（Argus 0.10.1 风格）：顶部深色圆角图标 + 大标题 + 副标题；「当前版本 → 新版本」对比卡（新版本浅蓝底蓝边高亮）；元信息行（包大小 · 签名校验通过 · 来自 GitHub）；带圆点+计数的分类胶囊（新功能/修复/性能/破坏性变更/升级提示/设备适配）与「展开所有」；浅灰更新说明卡（vX + 「新版本」蓝标 + 日期 + 「N 项更改」；引导段落；分节胶囊 + 白底双列条目卡）；底部白色固定操作栏（左「↗ 在 GitHub 上查看」；右主按钮「立即更新」+ 次按钮「稍后」）。
+
+#### 32.2 改动（`app/admin_ui/`，`?v=0.6.4 → ?v=0.6.5`；后端 `self_update.py` / `scripts/update-endpoint.py` 补 `size` 字段）
+
+- **`index.html`**
+  - SVG sprite 新增 `i-external`（外链）、`i-chevron`（折叠箭头）。
+  - `<div id="toast">` 之前新增 `<div id="updatePage" class="update-page hidden" role="dialog" aria-modal="true" aria-labelledby="upTitle"></div>`；CSS/入口查询串 `?v=0.6.5`。
+- **`core/update.js`（整体重写，保留既有横幅/顶栏/角标/进度/忽略/强制更新语义）**
+  - **不再用 `openModal` 小弹窗**。新增 `renderPage()` 全量渲染 `#updatePage`：
+    - `up-head`：`.up-logo`（RS 深色圆角方块）+ `.up-title`「RetroSyn 模型服务 {latest} 已就绪」（完成态「已更新」、回退态「已回退」）+ `.up-sub`「稳定版 · {yyyy-mm-dd HH:MM} 发布」（无更新时「已是最新版本」）。
+    - `up-vers`：当前版本 / 箭头 / 新版本（`.up-ver-new` 浅蓝底蓝边；强制更新 `.force` 转红，label 带「· 强制更新」）；无更新时 `.one` 只显示当前版本。
+    - `pageMetaHtml`：`.up-meta-row` 依次 包大小（`sizeText(info.size)`，兼容字节数或 `13.6 MB` 文本）· `✓ 签名校验通过`（`sha256` 存在时绿色 `.ok`）· `来自 GitHub`（`hostLabel(download_url)`，GitHub / RetroSyn / 其他域名）· 离线缓存（`offline`）；项间 `.up-meta-sep` 圆点。
+    - `notesHtml` + `parseNotes(raw)`：**支持 3 种更新说明** —— ① JSON 结构化 `{summary, sections:[{type,title,items:[{title,text}|string]}]}`；② Markdown（`#` 标题分节、`-/*/+/1.` 条目、续行拼接、`**粗体**`）；③ 无结构纯文本（空行分段 / 「小节：条目1；条目2」可自动识别分节）。结构化：`.up-chips-row` 分类胶囊（颜色/底色 `TYPE_META`：feat 绿、fix 蓝、perf 橙、breaking 红、upgrade 紫、compat 灰）+「展开所有/收起」；`.up-notes` 默认折叠（点头部 `data-up="notes"` 展开），头部含 chevron、`v{latest}`、`新版本` 蓝标、日期、`N 项更改`；正文引导段落 `.up-notes-leading` + `.up-sec[data-sec]`（小节胶囊 + 计数 + 双列白卡 `.up-item`，`标题：正文` 自动拆 `.up-item-title/.up-item-text`）。点分类胶囊：展开并滚动到对应分节（`pendingScrollSec`）。纯文本：`.up-notes.open` 直接展开，`.up-plain.clamped` 4 行截断 + 「展开全文/收起」（内容未超出 4 行时按钮自动隐藏）。全部输出走 `esc()` + `inlineBold`，不接受任意 HTML。
+    - `pageStatusNote`：完成 `已更新到 vX，重启服务后生效`（绿）/ 回退（绿）/ 失败·终止（红，`st.message`）/ 进行中 `.up-status-prog`（阶段文案 + `%` + `.bar-track.up-bar > .bar-fill.pNN` + 说明）/ 强制更新提示（橙）/ 无法自动更新（灰）。
+    - `pageActions` 底栏：左 `在 GitHub 上查看`（`isGithubRelease(download_url)` 否则「打开下载地址」）；主按钮随阶段切换 `立即更新`（强制「立即更新（必须）」）/ `终止更新`（`can_cancel`）/ `立即刷新页面`（完成·回退）/ `重新更新`（失败且可更新）+ `回退到上一版本`（失败且有备份）+ `清理残留`（失败且有 `residual_files`）；次按钮 `稍后`（强制时 `关闭`）或 `后台进行`/`关闭`。
+  - **语义（与 §31 对齐）**：`showUpdatePage(info)` 为新导出，`showUpdateModal` 保留为别名（`app.js/account.js/settings.js` 无需改动）；首次进页面自动打开更新页（每会话一次，忽略后不再弹）；**「稍后/关闭」只关本次更新页、不写 `rs_admin_update_dismissed`**（下次进入/刷新仍自动提示），只有横幅关闭/忽略才写该键；强制更新不渲染「稍后」、Escape 不关闭；横幅仍保留（立即更新/查看详情/忽略此版本/关闭、进度条同步）；`cancelApply`/失败/`rollback`/`cleanup` 均把状态回写 `pageState` 并同步重绘更新页与横幅。
+  - 事件：`document` 委托 `#updatePage [data-up]` → `pageAction()`（`apply/cancel/rollback/cleanup/reload/later/close/notes/plain-toggle/filter`）；`keydown Escape` 非强制时关闭。
+  - 横幅摘要改为 `notesSummary(info)`：结构化 JSON 说明时显示「新功能 7 项 · 修复 2 项 …」而不是 JSON 原始串。
+  - 渲染后：`#updatePage` 去 `.hidden`、`body.up-locked`（`overflow:hidden`）；`window.scrollTo(0,0)` 后滚动定位到 `pendingScrollSec`。
+  - `__updateInternals` 仍导出调试入口。
+- **`admin.css`**：新增「独立更新页」区块（约 140 行）：`body.up-locked`；`.update-page{position:fixed;inset:0;z-index:70}`（高于顶栏 5 / modal 50，低于 toast 80 / gate 90）；`.up-page/.up-scroll/.up-inner`（`max-width:800px` 居中、`padding:26px 24px 28px`）；`.up-head/.up-logo(44px #1f2329)/.up-title(20px 600)/.up-sub`；`.up-vers`（`1fr auto 1fr`）、`.up-ver-box`（白底描边圆角 12）、`.up-ver-new`（`#e6edf5` 底 + `#9db5f6` 边 + 蓝字）、`.force` 红；`.up-meta*`；`.up-chips-row/.up-chip(.off/.up-chip-sm/.up-chip-dot/.up-chip-n)/.up-chips-all`；`.up-notes`（`#f7f7f8`、圆角 12）、`.up-notes-head`、`.up-notes-tag`（`var(--primary-2)`/`var(--primary)`）、`.up-notes-date/.up-notes-count`、`.up-notes-body`（默认 `display:none`，`.open` 显示）、`.up-notes-leading`；`.up-sec*`（分节分隔线、`.up-sec-items` 双列 `repeat(2,minmax(0,1fr))` 白卡 `.up-item`）；`.up-plain(.clamped)`、`.up-plain-more`；`.up-status`（ok/err/warn/muted）、`.up-status-prog/.up-bar-row/.up-bar-msg`、`.up-status-alone`、`.up-foot-note`；`.up-foot`（白底、`border-top`、`padding:12px max(24px, calc((100% - 800px)/2 + 24px))` 使内容与正文左右对齐、`env(safe-area-inset-bottom)` 适配）、`.up-gh-link`（无底色文字链接、图标左缘与正文对齐）、`.up-actions-main{margin-left:auto}`、`.up-actions-side`；响应式 `≤760px`（padding 收窄、`.up-sec-items` 单列、标题 18px、ver-box 缩小）、`≤560px`（版本/箭头更紧凑、说明头换行、底栏换行、`在 GitHub 上查看` 独占一行、主按钮均分整行）；`prefers-reduced-motion` 去过渡。
+- **`core/app.js`**：`#btnUpdate` 点击逻辑不变（有新版 `showUpdateModal(info)` 等价打开更新页，无新版 toast）。
+- **后端（Task #32）**：`app/services/self_update.py`
+  - `release_info()` / `check_info()` 透传 `size`（`rel.get("size") or ""`）；`_check_state` 增 `size`。
+  - `_state` 默认增 `launcher_managed: False`；`status()` 中 `st["launcher_managed"] = bool(st.get("launcher_managed")) or os.environ.get("RETROSIN_LAUNCHER") == "1"`（未设启动器标记时不再缺字段，前端进度态可稳定判断）。
+  - `scripts/update-endpoint.py`：新增 `--release-size`（可选，写入 `release.size`，留空沿用旧值或空串）。
+
+#### 32.3 验证（本地服务 0.3.12 已运行；CDP mock `/admin/api/update/*`；`http://127.0.0.1:8001/admin/`）
+
+| 场景 | 结果 |
+|---|---|
+| 首次进入（结构化 JSON notes + size 14562304 + sha256 + GitHub 地址） | 自动打开 `#updatePage`：标题「RetroSyn 模型服务 0.3.12 已就绪」、副标题「稳定版 · 2026-12-31 13:44 发布」；版本对比两卡各 356×69px；元信息 `13.9 MB · 签名校验通过 · 来自 GitHub`；6 个分类胶囊（`新功能 7 / 修复 2 / 性能 1 / 破坏性变更 1 / 升级提示 1 / 设备适配 1`）+「展开所有」；折叠说明卡 `v0.3.12 新版本 2026-12-31 13 项更改`；底栏 `在 GitHub 上查看 / 立即更新 / 稍后`；1440 宽无横向溢出（`scrollWidth=1440`） |
+| 展开说明 / 点分类胶囊 | 点头部 `open=true`（内容高 1389 > 视口 841，内部滚动）；点「性能」胶囊自动展开并滚动到 `data-sec="perf"` 分节（`scrollTop 548`） |
+| 底栏对齐 | 链接图标左缘 345 ≈ 正文左 315 + 24 内边距；右按钮右缘 1096 = 正文右 1115 − 24（±1） |
+| 纯文本 notes（现有 endpoint.json 形态） | 回退为「v0.3.12 更新说明」浅灰卡（无胶囊）；`.up-plain.clamped` 4 行截断（`h=91 < sh=228`）+「展开全文」→ 点后 `h=228` 按钮变「收起」；内容不足 4 行时按钮自动隐藏 |
+| 1000 / 760 / 520 宽度（结构化展开 / 纯文本） | 全部无横向溢出（`scrollWidth == innerWidth`）；760 以下条目单列、520 以下底栏「在 GitHub 上查看」独占一行、主按钮整行均分 |
+| 强制更新（`force:true`） | 新版本卡转红并标「新版本 · 强制更新」+ 橙色提示条；底栏 `在 GitHub 上查看 / 立即更新（必须） / 关闭`（无「稍后」） |
+| 点「立即更新」→ downloading 22% → applying 85% → applied 100% | 进度卡「下载更新包 22% / 正在下载更新包 3.1 / 13.9 MB」+ 进度条 `p30`；底栏 `终止更新 / 后台进行`；完成后标题「… 已更新」+ 绿色「已更新到 v0.3.12，重启服务后生效。」+ 底栏 `立即刷新页面 / 关闭` |
+| 失败态（`failed` + `has_backup` + `residual_files`） | 红色错误条「替换文件失败：文件被占用（app/core/x.py）」+ 底栏 `重新更新 / 回退到上一版本 / 清理残留 / 关闭`；点「清理残留」→ toast「已清理残留文件」、按钮消失、错误条变「已清理残留文件：tmp.zip」；点「回退到上一版本」→ 标题「… 已回退」+ 绿色回退提示 + `立即刷新页面 / 关闭` |
+| 「稍后」 | 关闭更新页、解除 `body.up-locked`、**不写** `rs_admin_update_dismissed`、横幅仍在；刷新后仍自动打开更新页；Escape 可关闭（非强制） |
+| 横幅联动 | 横幅「查看详情」→ 打开更新页；横幅「忽略此版本」→ `dismissed='0.3.12'`，刷新后不自动弹、横幅与顶栏按钮隐藏 |
+| 无更新（`update_available:false`） | 不自动打开、`#btnUpdate` 隐藏；手动 `showUpdatePage(info)` → 标题「RetroSyn 模型服务 0.3.12」+「已是最新版本」+ 绿色「当前已是最新版本 v0.3.12，无需更新。」+ 底栏 `关闭`，不显示胶囊/元信息 |
+| 控制台 / 运行时 | 无未捕获异常（`Runtime.exceptionThrown = 0`） |
+
+CDP 脚本 `E:/retrosyn/.tmp/cdp_update.mjs`、截图 `upd_*.png`、临时 profile 与放大截图 `shot_big.png` 用完即删。
+
+#### 32.4 说明
+
+- 后端 `check_info()` 现返回 `size`（`release.size`，可选）；未提供时不显示包大小，其余元信息不受影响。
+- `size` 可为字节数（`14562304` → `13.9 MB`）或文本（`"13.6 MB"`）；发布时建议：`update-endpoint.py ... --release-size "$(stat -c%s RetroSyn-Node-X.Y.Z.zip)"`。
+- `?v=0.6.5` 已写入 `index.html`；本地 `0.3.12` 与 endpoint `0.3.12` 相等时默认 `update_available:false`，故本轮全部交互用 mock 验证，未触发真实下载/替换。
+- 发版仍需先与用户确认版本号（如 `v0.3.13`）再走 `22-release-and-deploy.md` §1 流程。

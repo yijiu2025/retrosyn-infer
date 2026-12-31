@@ -32,6 +32,7 @@ _lock = threading.RLock()
 _cancel = threading.Event()
 _state: Dict[str, Any] = {
     "status": "idle", "progress": 0, "message": "", "version": "", "updated_at": 0,
+    "launcher_managed": False,
     "can_cancel": False, "has_backup": False, "backup_tag": "", "residual_files": [],
 }
 _cleaned_once = False
@@ -133,6 +134,7 @@ def release_info(force: bool = False) -> Dict[str, Any]:
         "version": str(rel.get("version") or "").strip(),
         "download_url": str(rel.get("download_url") or rel.get("url") or "").strip(),
         "sha256": str(rel.get("sha256") or "").strip().lower(),
+        "size": rel.get("size") or "",
         "notes": str(rel.get("notes") or "").strip(),
         "force": bool(rel.get("force")),
         "channel": str(rel.get("channel") or "stable"),
@@ -188,6 +190,7 @@ _check_state: Dict[str, Any] = {
     "force": False,
     "notes": "",
     "download_url": "",
+    "size": "",
     "published_at": "",
     "offline": False,
     "source": "",
@@ -224,6 +227,7 @@ def check_info(force: bool = False) -> Dict[str, Any]:
         "notes": str(rel.get("notes") or ""),
         "download_url": str(rel.get("download_url") or rel.get("url") or ""),
         "sha256": str(rel.get("sha256") or "").lower(),
+        "size": rel.get("size") or "",
         "can_auto_update": bool(rel.get("download_url") or rel.get("url")),
         "channel": str(rel.get("channel") or "stable"),
         "source": res.get("source") or "",
@@ -238,6 +242,7 @@ def check_info(force: bool = False) -> Dict[str, Any]:
             "force": info["force"],
             "notes": info["notes"],
             "download_url": info["download_url"],
+            "size": info["size"],
             "published_at": info["published_at"],
             "offline": info["offline"],
             "source": info["source"],
@@ -506,6 +511,7 @@ def status() -> Dict[str, Any]:
         _cleaned_once = True
         cleanup_update_residuals(keep_backups=1)
     st = _load_state()
+    st["launcher_managed"] = bool(st.get("launcher_managed")) or os.environ.get("RETROSIN_LAUNCHER") == "1"
     st["current"] = config.VERSION
     st["can_auto_update"] = bool(release_info()["download_url"])
     st["can_cancel"] = st.get("status") in ("downloading", "applying")
