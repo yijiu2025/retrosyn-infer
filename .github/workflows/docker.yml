@@ -1,6 +1,11 @@
-# 构建并推送 RetroSyn CPU 镜像到 GitHub Container Registry（ghcr.io）
+# 构建并推送 RetroSyn CPU 镜像到 GitHub Container Registry（ghcr.io）与 Docker Hub
 # 推送 main / 版本 tag 后自动执行；也可在 Actions 页面手动触发（workflow_dispatch）。
-# 镜像名：ghcr.io/<owner>/<repo>:latest（main 分支）、:vX.Y.Z（tag）、:sha-<短提交>（任意构建）
+# 镜像名：
+#   ghcr.io/<owner>/<repo>:latest（main 分支）、:vX.Y.Z（tag）、:sha-<短提交>（任意构建）
+#   docker.io/qirly/retrosyn-infer:latest（main 分支）、:vX.Y.Z（tag）、:sha-<短提交>
+#
+# Docker Hub 需要仓库配置 secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
+# （与 oauth-web 的 docker-publish.yml 同一套账号，见 nodeServers/oauth21/docs/engineering/deployment.md）
 name: docker
 
 on:
@@ -16,6 +21,9 @@ permissions:
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  DOCKERHUB_IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/retrosyn-infer
 
 jobs:
   build-push:
@@ -34,11 +42,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: |
+            ghcr.io/${{ github.repository }}
+            ${{ env.DOCKERHUB_IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
