@@ -150,7 +150,14 @@ function bindEvents() {
       return;
     }
     const nav = e.target.closest('[data-nav]');
-    if (nav) { closeModal(); navigate(nav.getAttribute('data-nav')); return; }
+    if (nav) {
+      closeModal();
+      // 支持带标签页的跳转（如 data-nav="settings" data-settings-tab="env" → 设置·运行环境）
+      const tab = nav.getAttribute('data-settings-tab');
+      if (tab) state.settingsTab = tab;
+      navigate(nav.getAttribute('data-nav'));
+      return;
+    }
     const g = e.target.closest('[data-global]');
     if (!g) return;
     const act = g.getAttribute('data-global');

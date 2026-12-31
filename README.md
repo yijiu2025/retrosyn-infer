@@ -110,6 +110,8 @@ cd retrosyn-infer
 
 ## 4. 首次安装（Linux / macOS）
 
+> 全新安装 / 手动验证的逐步指引见 [`docs/LINUX-MACOS-INSTALL.md`](docs/LINUX-MACOS-INSTALL.md)（三种安装方式、安装后验证、清空重来）。
+
 ```bash
 chmod +x start.sh scripts/*.sh
 ./start.sh
@@ -124,6 +126,51 @@ chmod +x start.sh scripts/*.sh
 - 无桌面环境（服务器 / SSH / 容器）**不会**尝试拉浏览器，只打印安装确认页地址：`http://127.0.0.1:8001/`
 - 安装确认页的操作与 Windows 完全一致（点「确定安装」后才下载）。
 
+**安装方式选择（Linux / macOS，推荐先看这里）**
+
+检测到运行环境尚未安装（或依赖不完整）时，**Linux 交互终端会直接让你选安装方式**（10 秒不输入默认 2）；也可以用参数一步指定，不必等网页确认：
+
+| 序号 | 方式 | 启动命令 | 特点 / 适合场景 |
+|---|---|---|---|
+| 1 | 直接安装（终端前台） | `./start.sh --install=direct` 或 `./start.sh --direct` | 无需浏览器；进度、当前步骤、当前下载文件（已下载/共多少 MB）实时打印到终端；装完自动继续拉起服务 |
+| 2 | 网页安装页（默认） | `./start.sh --install=web` | 有桌面环境时自动打开确认页，点「确定安装」后开始（原默认行为） |
+| 3 | 进管理后台（跳过完整安装） | `./start.sh --install=skip` | 先只装最小网关依赖（约 60MB，1 分钟左右），进管理后台后在「设置 → 运行环境」一键补装 PyTorch 与模型依赖 |
+
+- 全自动 / 无人值守（脚本、CI、新机器开箱）：
+  ```bash
+  # 终端直接装完（最省事，Linux 服务器/SSH 推荐）
+  ./start.sh --install=direct --mode=cpu --mirror=tsinghua --models-dir=/data/retrosyn/models
+  # 或网页安装页：--auto 表示不等页面点击「确定安装」，启动即自动开始（无浏览器环境同样生效）
+  ./start.sh --install=web --auto --mode=auto --mirror=tsinghua
+  ```
+- `--auto` / `--install=*` / `--mode` / `--mirror` / `--models-dir` 现在都会真正传给 `scripts/bootstrap.py`（此前参数在 `start.sh` 解析后被丢弃、`install_url()` 是死代码，已修复）。
+- 安装方式只在「需要安装」时询问/生效；已装好后再次运行 `./start.sh` 直接进入服务，不会重复询问。
+- 直接安装模式不需要页面心跳（不走 `PAGE_ALIVE_TIMEOUT` 看门狗），关掉终端 SSH 也不会被误判为「安装页面已关闭」；若确实中断，重新执行同一命令会续装（已下载的 wheel 与便携 Python 会复用）。
+
+**全自动安装已自动兜底的问题（新用户无需手工处理）**
+
+- **macOS**：`start.sh` 兼容自带 bash 3.2（`${PORT}` 变量转义，不再 `unbound variable`）；`torch==2.2.2` / `torchvision==0.17.2` 走 PyPI 镜像（macOS 没有 `+cpu` 轮子）；自动附加 `cryptography==44.0.2`（避免 x86_64 回退源码构建、无 Rust 时卡死）；PyG 扩展取 `data.pyg.org/whl/torch-2.2.0+cpu` 里的 `macosx_11_0_x86_64` 轮子。
+- **Linux**：`install_url()` 正常打印带 `models_dir / mode / mirror / auto=1` 的直达链接；`--auto` 直接开始安装（不再干等浏览器打开页面）；识别 `manylinux` 轮子；torch 多线程分片下载到 `data/bootstrap/wheels/` 后 `--no-index --find-links` 离线安装，失败自动回退 pip 直连。
+- **通用**：模型 worker 加载失败会自动回收子进程并清 pid（不再残留占用 `8111` 端口）；任何一步失败都会把原因写入 `data/bootstrap/install.log`、`data/bootstrap/bootstrap-py.error` 并在终端/页面给出明确提示。
+
+**macOS 运行须知（2026-12 实测通过）**
+
+- **bash 3.2 兼容**：`start.sh` 里 `$PORT（`、`$rc）` 这类「变量紧跟全角字符」在 macOS 自带 bash 3.2 + `set -u` 下会被当成变量名的一部分，报 `PORT（: unbound variable` 直接退出；统一写成 `${PORT}` 即可。
+- **PyTorch 轮子**：macOS 没有 `+cpu` 本地版本号的 torch 轮子，pytorch 的 CPU/CUDA 索引也不提供 macosx 轮子；安装器在 macOS 上改走 PyPI 镜像装 `torch==2.2.2` / `torchvision==0.17.2`。
+- **cryptography 固定 `44.0.2`**：`51.x` 只发布 arm64 轮子，x86_64 会回退源码构建（需要 Rust，便携 Python 里没有）而卡在 `Preparing metadata`；安装器在 macOS 自动附加 `cryptography==44.0.2`（带 `macosx_10_9_universal2` 轮子）。
+- **PyG 扩展**：`torch_scatter / torch_sparse / torch_cluster` 取 `data.pyg.org/whl/torch-2.2.0+cpu` 里现成的 `macosx_11_0_x86_64` 轮子。
+- 实测链路：便携 Python 3.10.15 → 补装完整环境（`torch=2.2.2`，CPU）→ 加载 `uspto50k` 权重（约 11s；首次重建规则缓存约 38s）→ `POST /admin/api/debug/run` 预测阿司匹林 `CC(=O)Oc1ccccc1C(=O)O`，top-1 `CC(=O)Cl.O=C(O)c1ccccc1O`（p≈0.975），单次 CPU 约 3.5~7s。
+
+**运行环境安装 / 修复：入口与可见细节**
+
+- **环境不完整时模型卡片的跳转入口**：模型管理页卡片会标 `环境缺失`（与内存/显存不足的 `资源不足` 区分），并在失败信息下方给出 **「前往修复运行环境」**、操作列给出 **「修复环境」** 按钮，点击直达「系统设置 → 运行环境」修复页（`data-nav="settings" data-settings-tab="env"`）；加载被拦时接口返回 `503 ENV_NOT_READY`，文案指明「前往『系统设置 → 运行环境』」或重新双击 `start.bat` / `start.sh`。
+- **安装过程可见**：「系统设置 → 运行环境」点「补装运行环境 / 校验并修复环境」后，页面实时显示百分比、当前步骤（下载便携 Python → 解压 → 安装 PyTorch → 安装依赖 → 校验）、当前下载的包与 `已下载 x MB / 共 y MB`，以及滚动日志。
+- **命令行 / 无浏览器时直接看磁盘**：
+  - `data/bootstrap/repair-status.json`：`status / percent / step / detail / error`（与 `GET /admin/api/environment/install` 同源）
+  - `data/bootstrap/install.log`：逐行安装日志（镜像测速、每个包的下载、pip 输出末尾与诊断命令；失败原因同时写入 `repair-status.json` 的 `error`）
+  - 首次安装（安装确认页）对应 `data/bootstrap/install.log` 与 `GET http://127.0.0.1:8001/api/status`
+- **失败不留残留**：worker 加载失败（如 import 报错）后会被回收子进程并清掉 pid，不会继续占着 `8111` 端口导致下一次加载报 `address already in use`。
+
 **固定模型目录 & 链接直达安装（Linux 常用）**
 
 ```bash
@@ -137,7 +184,8 @@ chmod +x start.sh scripts/*.sh
 - `--models-dir`：固定模型权重目录（留给后续安装与后台设置）
 - `--mode=auto|gpu|cpu`：`auto` 按本机配置自动选择（支持 GPU 时首选 GPU，否则 CPU）/ 强制 GPU 版 / 强制 CPU 版
 - `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像
-- `--auto`（或链接里 `auto=1`）：打开该链接即视为已确认安装，不用再点页面按钮
+- `--auto`（或链接里 `auto=1`）：不用在页面点「确定安装」，安装器启动后直接开始安装（无浏览器也生效）
+- `--install=direct|web|skip`（别名 `--direct`、`--skip-install`）：安装方式，见本节上方「安装方式选择」；不传时 Linux 交互终端会提示选择、其他情况默认 `web`
 - 装好后启动器前台运行，按终端提示的 `http://127.0.0.1:8001/admin` 访问（可用 systemd / tmux / screen 托管）
 
 服务重启以应用新配置时启动器以退出码 42 退出并被 `start.sh` 的循环自动重新拉起，无需手工干预。
@@ -500,7 +548,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | **工作台** · 概览 | 服务状态、模型就绪数、最近调用、云端状态、版本更新提示 |
 | **工作台** · 用量统计 | 按 Key / 模型的调用次数、耗时、时间分布 |
 | **工作台** · 任务中心 | 异步作业队列与进度 |
-| **模型** · 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型）；顶部「安装模型」引导条一键跳转安装页 |
+| **模型** · 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型）；环境不完整时模型卡片标「环境缺失」并给出「修复环境 / 前往修复运行环境」跳转到「系统设置 → 运行环境」；顶部「安装模型」引导条一键跳转安装页 |
 | **模型** · 安装模型 | **模型权重的唯一安装入口**：模型权重目录查看/修改、4 个模型在线下载 / 选择 zip 离线导入、下载与导入进度、取消/续传；侧栏角标提示未安装数量，装好后一键去模型管理加载 |
 | **接入与开发** · 接入指南 | 三步接入：统一接口地址 + API Key + 模型，最小 curl 示例 |
 | **接入与开发** · Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
@@ -544,6 +592,9 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 **Q7：请求返回 `503 INSUFFICIENT_MEMORY` / `NO_GPU`？**
 内存守卫拦下了。关闭其他占用内存的程序，或改用更小的模型（`uspto50k` 只要约 2.6 GB 内存），或在「模型管理」里调整内存守卫 / 规则子进程数。GPU 推理需先装 GPU 版（第 8 节）。
+
+**Q7b：模型卡显示「环境缺失」/ 加载失败「运行环境不完整，已阻止启动…」/ 请求返回 `503 ENV_NOT_READY`？**
+运行环境缺 PyTorch 或依赖不全（常见于首次安装时选了「跳过完整安装」，或换机器后 `runtime/` 没装完）。点卡片上的 **「修复环境」** 或失败信息下方的 **「前往修复运行环境」** → 跳到「系统设置 → 运行环境」→ 点「补装运行环境 / 校验并修复环境」；安装过程有百分比、当前步骤、当前文件 `已下载 x MB / 共 y MB` 与滚动日志，命令行可看 `data/bootstrap/repair-status.json`（`percent / step / detail / error`）与 `data/bootstrap/install.log`。装完回到「模型管理」点「重试加载」即可；也可以重新双击 `start.bat` / `./start.sh` 让安装器补装。
 
 **Q8：本机已装 CPU 版，换 GPU 版要重新下载多少？**
 只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「系统设置 → 运行环境」一键换装，不用重装整个环境。不能联网时用「系统设置 → 运行环境 → 导入 GPU 安装包（离线）」，提供 5 个 cp310 wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、torch_scatter/torch_sparse/torch_cluster +pt22cu121）即可，见 8.1。
@@ -636,7 +687,15 @@ chmod +x start.sh scripts/*.sh
 ./start.sh --models-dir=/data/retrosyn/models --mode=auto --mirror=tsinghua --auto
 ```
 
-No system Python is needed — a portable Python 3.10 is fetched automatically. Headless servers only print the confirm URL.
+No system Python is needed — a portable Python 3.10 is fetched automatically. On Linux with an interactive terminal `./start.sh` asks how to install (1 = direct terminal install, 2 = web confirm page, 3 = skip full install and enter the admin UI first). You can also choose directly:
+
+```bash
+./start.sh --install=direct --mode=cpu --mirror=tsinghua --models-dir=/data/retrosyn/models  # live progress in terminal, no browser
+./start.sh --install=web --auto    # web installer page, starts without waiting for a click
+./start.sh --install=skip          # gateway-only deps first, install the rest from Settings → Runtime
+```
+
+Headless servers otherwise only print the confirm URL.
 
 #### 3. Put model weights in place
 

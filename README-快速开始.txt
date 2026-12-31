@@ -14,6 +14,28 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
+【macOS 与运行环境修复（实测）】
+  macOS 上 ./start.sh 已兼容自带 bash 3.2；完整安装会用官方 torch==2.2.2 / torchvision==0.17.2
+  （macOS 没有 +cpu 轮子）并固定 cryptography==44.0.2（避免源码构建卡住）。
+  模型卡片显示「环境缺失 / 运行环境不完整，已阻止启动…」时：点「修复环境」或「前往修复运行环境」
+  直达「系统设置 → 运行环境」→「补装运行环境 / 校验并修复环境」；接口此时返回 503 ENV_NOT_READY。
+  安装/修复进度在页面实时显示百分比、当前步骤、当前下载文件与 已下载/总大小；命令行可看
+  data/bootstrap/repair-status.json（status/percent/step/detail/error）与 data/bootstrap/install.log。
+
+【安装方式选择（Linux / macOS）】
+  检测到需要安装时，Linux 交互终端会直接让你选（10 秒不输入默认 2）：
+    1) 直接安装   当前终端直接装，实时显示百分比/步骤/下载文件，无需浏览器（服务器 / SSH 推荐）
+    2) 网页安装页 启动安装确认页，在浏览器里点「确定安装」后装
+    3) 进管理后台 先只装最小网关依赖（约 60MB），进后台后在「设置 → 运行环境」补装
+  也可以直接用参数指定（脚本 / 无人值守 / 新用户全自动安装推荐）：
+    ./start.sh --install=direct --mode=cpu --mirror=tsinghua --models-dir=/data/retrosyn/models
+    ./start.sh --install=direct          # 等价别名：./start.sh --direct
+    ./start.sh --install=web --auto      # 网页安装页，不等页面点击直接开始安装
+    ./start.sh --install=skip            # 跳过完整安装，先进管理后台
+  --auto 现在会真正让安装器直接开始安装（此前只在链接 auto=1 时靠浏览器 JS 触发，
+  无浏览器的 Linux 服务器会一直等确认）；--mode/--mirror/--models-dir 也会真正传给安装器。
+  装好后同一条命令会直接拉起服务，不会重复安装/重复询问。
+
 【Linux 固定模型目录与链接安装】
   Linux 预先固定模型权重目录（默认应用目录内 models/），终端会输出带固定目录参数的链接。
   也可以直接通过链接安装（auto=1 表示主动打开链接即视为确认）：

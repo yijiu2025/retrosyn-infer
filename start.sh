@@ -9,16 +9,25 @@ mkdir -p models data
 
 # 链接直达安装参数（可选）：
 #   ./start.sh --models-dir=/data/models --auto
+#   ./start.sh --install=direct --mode=cpu --mirror=tsinghua        # 终端直接安装，无需浏览器
+#   ./start.sh --install=web --auto                                # 网页安装页，自动确认
+#   ./start.sh --install=skip                                      # 跳过完整安装，先进入管理后台
 #   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
 # Linux 固定模型目录：默认应用目录内 models/，也可由 --models-dir 或链接指定。
-QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""
+QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --models-dir=*) MODELS_DIR="${1#--models-dir=}"; shift ;;
     --models-dir) MODELS_DIR="${2:-}"; shift 2 ;;
     --mode=*) MODE="${1#--mode=}"; shift ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
     --mirror=*) MIRROR="${1#--mirror=}"; shift ;;
+    --mirror) MIRROR="${2:-}"; shift 2 ;;
     --auto) AUTO=1; shift ;;
+    --install=*) INSTALL="${1#--install=}"; shift ;;
+    --install) INSTALL="${2:-}"; shift 2 ;;
+    --direct|--install-now) INSTALL=direct; shift ;;
+    --skip-install) INSTALL=skip; shift ;;
     --query=*) QUERY="${1#--query=}"; shift ;;
     \?*) QUERY="${1#\?}"; shift ;;
     http://127.0.0.1:*|http://localhost:*)
@@ -26,6 +35,12 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+case "$INSTALL" in
+  direct|web|skip|"") ;;
+  *)
+    echo "[RetroSyn] 未知的 --install=${INSTALL}（可选：direct / web / skip），改用网页安装页"
+    INSTALL=web ;;
+esac
 
 # 选择 Python：便携 runtime 优先；没有时用系统 Python，但必须 >= 3.7
 # （bootstrap.py / app 使用 `from __future__ import annotations`，3.6 及更老会直接 SyntaxError，
@@ -141,6 +156,16 @@ wait_port() {
   return 1
 }
 
+relaunch_python() {
+  # 安装完成后便携 Python 可能刚下载好：重新指向 runtime/ 里的解释器并刷新端口
+  if [ -x "$PWD/runtime/bin/python" ]; then
+    PY="$PWD/runtime/bin/python"
+  elif [ -x "$PWD/runtime/python" ]; then
+    PY="$PWD/runtime/python"
+  fi
+  PORT="$(port_of "$PY")"
+}
+
 run_bootstrap() {
   local rc
   mkdir -p data/bootstrap
@@ -148,14 +173,64 @@ run_bootstrap() {
   "$PY" scripts/bootstrap.py "$@"
   rc=$?
   if [ "$rc" -eq 42 ]; then
-    exec ./start.sh "$@"
+    # 安装完成（含全自动 / 直接安装 / 跳过完整安装）：刷新解释器后继续拉起服务，无需重启 start.sh
+    relaunch_python
+    return 0
   fi
-  echo "[RetroSyn] 安装器退出（代码 $rc），日志见 data/bootstrap/install.log 与 data/bootstrap/bootstrap-py.log" >&2
+  echo "[RetroSyn] 安装器退出（代码 ${rc}），日志见 data/bootstrap/install.log 与 data/bootstrap/bootstrap-py.log" >&2
   if [ -s data/bootstrap/bootstrap-py.error ]; then
     echo "[RetroSyn] bootstrap.py 错误摘要：" >&2
     tail -n 20 data/bootstrap/bootstrap-py.error >&2
   fi
   exit "$rc"
+}
+
+ask_install_mode() {
+  # Linux 交互终端：让用户直接选择安装方式（直接安装 / 网页安装页 / 先进管理后台）
+  [ -n "$INSTALL" ] && return 0
+  [ -n "$AUTO" ] && return 0
+  case "$QUERY" in *auto=1*|*install=1*) return 0 ;; esac
+  [ -t 0 ] || return 0
+  case "$(uname -s)" in Linux) ;; *) return 0 ;; esac
+  echo ""
+  echo "[RetroSyn] 检测到运行环境尚未安装，请选择安装方式："
+  echo "  1) 直接安装     在当前终端直接安装并实时显示进度（无需浏览器，适合服务器 / SSH / 容器）"
+  echo "  2) 网页安装页   启动安装确认页，在浏览器里确认后安装（有桌面环境时自动打开）"
+  echo "  3) 进管理后台   先跳过完整安装（仅最小网关依赖），进管理后台后在「设置 → 运行环境」补装"
+  printf "[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 2）："
+  local ans=""
+  read -r -t 10 ans || true
+  echo ""
+  case "$ans" in
+    1) INSTALL=direct ;;
+    3) INSTALL=skip ;;
+    *) INSTALL=web ;;
+  esac
+  echo "[RetroSyn] 已选择安装方式：${INSTALL}"
+}
+
+run_install() {
+  # 按 INSTALL 组织 bootstrap.py 参数并执行（用 set -- 拼接，避免空数组在 bash 3.2 + set -u 下报 unbound variable）
+  case "$INSTALL" in
+    direct)
+      set -- --direct
+      [ -n "$MODE" ] && set -- "$@" --mode="$MODE"
+      [ -n "$MIRROR" ] && set -- "$@" --mirror="$MIRROR"
+      [ -n "$MODELS_DIR" ] && set -- "$@" --models-dir="$MODELS_DIR"
+      ;;
+    skip)
+      set -- --skip
+      [ -n "$MIRROR" ] && set -- "$@" --mirror="$MIRROR"
+      ;;
+    *)
+      set --
+      [ -n "$MODE" ] && set -- "$@" --mode="$MODE"
+      [ -n "$MIRROR" ] && set -- "$@" --mirror="$MIRROR"
+      [ -n "$MODELS_DIR" ] && set -- "$@" --models-dir="$MODELS_DIR"
+      [ -n "$AUTO" ] && set -- --auto "$@"
+      ;;
+  esac
+  run_bootstrap "$@"
 }
 
 # 没有便携 Python：优先用系统 Python 启动在线安装器（先展示确认页，点击「确定安装」后才下载）
@@ -183,7 +258,7 @@ if [ -z "$PY" ]; then
     for SRC in "${SOURCES[@]}"; do
       NAME="${SRC%%|*}"
       URL="${SRC#*|}"
-      echo "[RetroSyn] 下载便携 Python（源：$NAME）..."
+      echo "[RetroSyn] 下载便携 Python（源：${NAME}）..."
       rm -f "$ARCHIVE"
       if command -v curl >/dev/null 2>&1; then
         curl -fL --retry 1 --connect-timeout 10 --max-time 600 -o "$ARCHIVE" "$URL" && DL_OK=1
@@ -224,8 +299,20 @@ if [ -z "$PY" ]; then
   else
     PY="$SYS"
   fi
-  echo "[RetroSyn] 正在启动安装确认页：$PORT（Linux 模型目录已预固定，点击「确定安装」或使用直达链接开始）"
-  run_bootstrap "$@"
+  ask_install_mode
+  case "$INSTALL" in
+    direct)
+      echo "[RetroSyn] 直接安装模式：在当前终端安装并实时显示进度（不需要浏览器）"
+      ;;
+    skip)
+      echo "[RetroSyn] 跳过完整安装模式：仅安装最小网关依赖，装完先进入管理后台"
+      ;;
+    *)
+      echo "[RetroSyn] 正在启动安装确认页：${PORT}（点击「确定安装」；无桌面时打开下方直达链接，或改用 --install=direct 在终端直接安装）"
+      echo "[RetroSyn] 直达安装链接（自动带模型目录 / 模式 / 镜像 / auto=1）：$(install_url)"
+      ;;
+  esac
+  run_install
 fi
 
 # 便携 Python 存在但依赖不全：打开 Web 安装确认页，点击「确定安装」后补装
@@ -239,8 +326,20 @@ if ! "$PY" scripts/bootstrap.py --check >/dev/null 2>&1; then
   if skip_flag_present && gateway_ready; then
     echo "[RetroSyn] 已跳过完整安装（仅网关最小依赖）：直接进入管理后台；PyTorch / 模型依赖请在「设置 → 本机运行环境」补装"
   else
-    echo "[RetroSyn] 环境依赖不完整，正在启动安装确认页：$PORT"
-    run_bootstrap "$@"
+    ask_install_mode
+    case "$INSTALL" in
+      direct)
+        echo "[RetroSyn] 环境依赖不完整 · 直接安装模式：在当前终端安装并实时显示进度（不需要浏览器）"
+        ;;
+      skip)
+        echo "[RetroSyn] 环境依赖不完整 · 跳过完整安装模式：仅安装最小网关依赖，装完先进入管理后台"
+        ;;
+      *)
+        echo "[RetroSyn] 环境依赖不完整，正在启动安装确认页：${PORT}"
+        echo "[RetroSyn] 直达安装链接（自动带模型目录 / 模式 / 镜像 / auto=1）：$(install_url)"
+        ;;
+    esac
+    run_install
   fi
 fi
 
@@ -255,6 +354,6 @@ while true; do
     echo "[RetroSyn] 正在重启以应用新的启动配置..."
     continue
   fi
-  echo "[RetroSyn] 服务已退出（代码 $rc）"
+  echo "[RetroSyn] 服务已退出（代码 ${rc}）"
   exit "$rc"
 done

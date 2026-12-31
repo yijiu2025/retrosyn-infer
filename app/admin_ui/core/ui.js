@@ -90,6 +90,11 @@ export function barItem(label, detail, pct, cls = '') {
     '</span><span class="muted">' + fmtPct(pct) + '</span></div>' + meterBar(Math.max(2, num(pct) * 100), cls) + '</div>';
 }
 
+/* 运行环境异常（缺 PyTorch / 依赖不完整）时的跳转入口：直达「系统设置 → 运行环境」修复页。
+ * data-settings-tab 由 core/app.js 的全局点击处理识别，导航前先切到对应标签页。 */
+export function envFixBtn(label) {
+  return '<button class="btn sm" data-nav="settings" data-settings-tab="env">' + esc(label || '修复运行环境') + ' ' + icon('arrow') + '</button>';
+}
 export function modelActBtn(act, key, label, cls, busy, extraDisabled) {
   const dis = (busy || extraDisabled) ? ' disabled' : '';
   const text = busy === act ? (ACT_BUSY_LABEL[act] || '处理中…') : label;
@@ -106,7 +111,7 @@ function modelRowHtml(m, opts = {}) {
   if (m.preload) badges.push('<span class="pill purple">预加载</span>');
   if (opts.primary === m.key) badges.push('<span class="pill green">硬件推荐</span>');
   if (avail.includes(m.key)) badges.push('<span class="pill blue">可调用</span>');
-  if (r && !r.can_run_now && m.installed) badges.push('<span class="pill red">资源不足</span>');
+  if (r && !r.can_run_now && m.installed) badges.push('<span class="pill red">' + (r.env_issue ? '环境缺失' : '资源不足') + '</span>');
   if (m.tier === 'forward') badges.push('<span class="pill purple">独立进程</span>');
 
   let actions = '';
@@ -115,6 +120,7 @@ function modelRowHtml(m, opts = {}) {
   if (m.state === 'failed') actions += modelActBtn('reset', m.key, '重置状态', '', busy, false);
   if (m.installed && !m.default && m.tier !== 'forward') actions += modelActBtn('default', m.key, '设为默认', '', busy, false);
   if (!m.installed) actions += '<button class="btn sm" data-nav="install">安装权重 ' + icon('arrow') + '</button>';
+  if (r && r.env_issue && m.installed) actions += envFixBtn('修复环境');
   if (!actions) actions = '<span class="small muted">—</span>';
 
   let stateCell = statePill(m.state);
@@ -142,7 +148,8 @@ function modelRowHtml(m, opts = {}) {
     runCell = '<div class="live-phase small muted" title="按历史加载耗时与实时进度估算">' + esc(loadingLabel(m)) + '</div>' +
       (m.eta_basis ? '<div class="md-sub">估算依据：' + esc(m.eta_basis) + '</div>' : '');
   } else if (m.state === 'failed') {
-    runCell = '<div class="small err-text">' + esc(m.error || '加载失败') + '</div>';
+    runCell = '<div class="small err-text">' + esc(m.error || '加载失败') + '</div>' +
+      (r && r.env_issue ? '<div class="md-sub">' + envFixBtn('前往修复运行环境') + '</div>' : '');
   } else if (m.state === 'unloaded') {
     runCell = '<span class="small muted">已安装，未加载</span>';
   }

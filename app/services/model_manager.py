@@ -472,6 +472,13 @@ class ModelManager:
                             self._ensure_forward(slot)
                         return slot.public(self._default_model(), self._preload_list())
                     if slot.state == "failed":
+                        # worker 上报 failed 后进程可能仍然存活（例如 import 阶段失败时 HTTP 监听已先起来），
+                        # 此前只改状态不杀进程：残留 worker 会一直占着模型端口，下一次加载直接
+                        # 「address already in use」绑不上端口（表现为 ready 却连到旧进程）。这里必须回收。
+                        self._terminate_pid(proc.pid)
+                        with self._lock:
+                            if slot.pid == my_pid:
+                                slot.pid = None
                         raise AppError(f"模型 {key} 加载失败：{slot.error}", 503, "MODEL_LOAD_FAILED")
                 time.sleep(0.4)
 

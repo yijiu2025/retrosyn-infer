@@ -182,6 +182,12 @@ BASE_REQUIREMENTS = [
     spec for spec, _ in REQUIRED_PACKAGES
     if not spec.startswith(("torch==", "torchvision=="))
 ]
+if sys.platform == "darwin":
+    # macOS x86_64：cryptography 51.x 只发布 arm64 轮子（不再有 x86_64 / universal2），
+    # pip 会回退源码构建，需要 Rust（便携 Python 环境里没有）而在「Preparing metadata」
+    # 阶段卡死/失败。它是 google-auth ← gcsfs ← syntheseus-graphium 的传递依赖，
+    # 这里固定到仍提供 macosx_10_9_universal2 轮子的 44.0.2。
+    BASE_REQUIREMENTS = BASE_REQUIREMENTS + ["cryptography==44.0.2"]
 
 # 管理后台（网关进程）最小运行依赖：只够启动 FastAPI + 化学工具，不含 PyTorch / 模型链。
 # 「跳过完整安装」时只装这一组，PyTorch 与模型依赖可稍后在 Web「设置 → 本机运行环境」补装
@@ -2586,6 +2592,32 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
 
     def _install_torch(kind: str) -> None:
         label = "安装 GPU 版 PyTorch" if kind == "gpu" else "安装 CPU 版 PyTorch"
+        # macOS：PyTorch 官方只发布无本地版本号的轮子（torch==2.2.2 / torchvision==0.17.2），
+        # 不存在 +cpu/+cu121 变体，pytorch 的 CPU/CUDA 索引也不提供 macosx 轮子；
+        # 此前硬编码 torch==2.2.2+cpu 会让 macOS 完整安装在 PyTorch 步骤直接失败。
+        if sys.platform == "darwin":
+            if kind == "gpu":
+                raise RuntimeError("macOS 不支持 CUDA 版 PyTorch，请使用 CPU 模式")
+            dep_idx = index
+            try:
+                cands = _pypi_index_candidates(index)
+                if cands:
+                    dep_idx = cands[0]
+            except Exception:  # noqa: BLE001
+                pass
+            log(label + "（macOS）使用 PyPI 镜像：" + dep_idx)
+            args = ["torch==2.2.2", "torchvision==0.17.2", "--index-url", dep_idx]
+            try:
+                files = pkg_thread_download(py, args, 46.0, 74.0, label)
+                if files:
+                    pip_install(py, ["--no-index", "--find-links", str(BOOT_DIR / "wheels"),
+                                     "torch==2.2.2", "torchvision==0.17.2"],
+                                46.0, 74.0, label)
+                    return
+            except Exception as exc:  # noqa: BLE001
+                log(label + "：多线程下载失败，回退 pip 直连：" + str(exc)[:160])
+            pip_install(py, args, 46.0, 74.0, label)
+            return
         set_state(detail="正在选择 PyTorch 轮子索引（" + ("CUDA 12.1" if kind == "gpu" else "CPU") + " 版）")
         src = pick_torch_index(kind)
         log(label + " 使用索引：" + src)
@@ -2993,6 +3025,8 @@ def switch_torch(variant: str) -> int:
     pyg_names = ["torch-scatter", "torch-sparse", "torch-cluster"]
     try:
         if variant == "gpu":
+            if sys.platform == "darwin":
+                raise RuntimeError("macOS 不支持 CUDA 版 PyTorch（不支持 GPU 版切换）")
             gpu = detect_gpu()
             if not gpu.get("can_gpu", gpu.get("available")):
                 raise RuntimeError("本机未检测到可用 NVIDIA GPU（或驱动 CUDA < 12.1），无法安装 GPU 版")
@@ -4040,6 +4074,66 @@ def _write_error_file(text: str) -> None:
         pass
 
 
+def direct_install(mode: str = "auto", mirror: str = "auto", models_dir: str = "",
+                   force: bool = False) -> int:
+    """命令行直接安装（bootstrap.py --direct）：不启动 Web 服务、不需要浏览器。
+
+    在当前终端实时打印安装进度（百分比 / 当前步骤 / 当前下载文件），完整日志写入
+    data/bootstrap/install.log。成功返回 42（与 Web 安装完成一致，供 start.sh 继续拉起服务），
+    失败返回 1。
+    """
+    effective_mode = mode if mode in ("auto", "gpu", "cpu") else "auto"
+    mirror = mirror or "auto"
+    if models_dir:
+        try:
+            save_models_dir(models_dir)
+        except Exception as exc:  # noqa: BLE001
+            log("模型目录无效，已忽略：" + str(exc))
+            models_dir = ""
+    log("直接安装模式（终端）：不需要浏览器与安装页，进度实时打印到本终端")
+    log("安装参数：模式=" + effective_mode + " · 镜像=" + mirror +
+        (" · 模型目录=" + models_dir if models_dir else ""))
+    stop = threading.Event()
+
+    def _print_progress() -> None:
+        last: Any = None
+        while not stop.is_set():
+            pct = STATE.get("percent")
+            step = str(STATE.get("step") or "")
+            detail = str(STATE.get("detail") or "")
+            dl = STATE.get("download") or {}
+            key = (pct, step, detail, dl.get("file"), dl.get("done"), dl.get("total"))
+            if pct is not None and key != last:
+                last = key
+                line = "  [%5.1f%%] %s" % (float(pct), step or str(STATE.get("status") or ""))
+                if detail:
+                    line += " — " + detail[:180]
+                if dl.get("file"):
+                    line += "  (" + str(dl.get("file"))
+                    if dl.get("done") and dl.get("total"):
+                        line += " " + str(dl.get("done")) + "/" + str(dl.get("total"))
+                    line += ")"
+                print(line, flush=True)
+            stop.wait(0.5)
+
+    worker = threading.Thread(target=do_install, args=(effective_mode, mirror, force, models_dir), daemon=True)
+    monitor = threading.Thread(target=_print_progress, daemon=True)
+    monitor.start()
+    worker.start()
+    while worker.is_alive():
+        worker.join(timeout=0.5)
+    stop.set()
+    monitor.join(timeout=1.0)
+    status = str(STATE.get("status") or "")
+    if status == "done":
+        print("[RetroSyn] 直接安装完成：" + str(STATE.get("detail") or "全部依赖已就绪"), flush=True)
+        return 42
+    err = str(STATE.get("error") or "").strip() or ("安装状态=" + (status or "unknown"))
+    print("[RetroSyn] 直接安装失败：" + err, flush=True)
+    print("[RetroSyn] 详细日志：data/bootstrap/install.log 与 data/bootstrap/bootstrap-py.log", flush=True)
+    return 1
+
+
 def main() -> int:
     global BOOT_DIR, LOG_FILE, CONFIRM_FILE, REHEARSE, REHEARSE_PORT, _INSTALL_STARTED, STATUS_FILE
     ap = argparse.ArgumentParser(description="RetroSyn 在线环境安装器")
@@ -4049,8 +4143,11 @@ def main() -> int:
     ap.add_argument("--skip", action="store_true", help="跳过完整安装：仅安装最小网关依赖以便先进入管理后台，稍后在设置页补装")
     ap.add_argument("--repair", action="store_true", help="由管理后台调用：后台补装/修复运行环境（不启动安装页）")
     ap.add_argument("--repair-target", choices=["full", "gateway"], default="full", help="--repair 的目标：full=完整环境，gateway=仅网关最小依赖")
-    ap.add_argument("--mode", choices=["auto", "gpu", "cpu"], default="auto", help="--repair 的 PyTorch 方案（默认 auto：有可用 GPU 首选 GPU 版）")
-    ap.add_argument("--mirror", default="auto", help="--repair 使用的 PyPI 镜像（默认 auto：测速选最快）")
+    ap.add_argument("--mode", choices=["auto", "gpu", "cpu"], default="", help="安装时使用的 PyTorch 方案（auto/gpu/cpu；不传则沿用上次确认值或 auto）")
+    ap.add_argument("--mirror", default="", help="安装时使用的 PyPI 镜像（不传则沿用上次确认值或 auto：测速选最快）")
+    ap.add_argument("--models-dir", default="", help="固定模型权重目录（配合 --auto / --direct 使用）")
+    ap.add_argument("--auto", action="store_true", help="全自动安装：不等待页面点击「确定安装」，直接开始安装（无浏览器场景也生效）")
+    ap.add_argument("--direct", action="store_true", help="命令行直接安装：不启动 Web 安装页，在当前终端实时显示进度；成功返回 42 让 start.sh 继续拉起服务")
     ap.add_argument("--no-open", action="store_true", help="不要自动打开浏览器（由 bootstrap.ps1 交接时使用）")
     ap.add_argument("--rehearse", action="store_true", help="手动演练模式：模拟安装/终止/清理，不修改真实环境")
     ap.add_argument("--port", type=int, default=18081, help="演练模式使用的端口（默认 18081）")
@@ -4098,6 +4195,9 @@ def main() -> int:
                      " cwd=" + os.getcwd() + " py=" + sys.executable + "\n")
     except OSError:
         pass
+    if args.direct:
+        return direct_install(mode=(args.mode or "auto"), mirror=(args.mirror or "auto"),
+                              models_dir=args.models_dir, force=args.force)
     if args.repair:
         # 管理后台后台补装：进度持续写入独立状态文件供轮询，不启动 HTTP 安装页
         STATUS_FILE = BOOT_DIR / "repair-status.json"
@@ -4105,7 +4205,7 @@ def main() -> int:
             STATUS_FILE.unlink(missing_ok=True)
         except OSError:
             pass
-        return repair_install(target=args.repair_target, mode=args.mode, mirror=args.mirror, force=args.force)
+        return repair_install(target=args.repair_target, mode=(args.mode or "auto"), mirror=(args.mirror or "auto"), force=args.force)
     # 启动时清理上次中断留下的临时下载/解压文件，保证零残留（但保留 confirmed）
     stale = cleanup_residuals(remove_incomplete_runtime=False)
     if stale:
@@ -4136,6 +4236,8 @@ def main() -> int:
                     con.close()
         except Exception:  # noqa: BLE001
             pass
+    if args.models_dir:
+        models_dir = args.models_dir
     set_state(gpu=gpu, runtime_python=str(py or ""), missing=deps.get("missing") or [],
               plan=plan, os=platform.platform(), effective_mode=plan["effective_mode"],
               models_dir=models_dir, rehearse=REHEARSE)
@@ -4161,16 +4263,18 @@ def main() -> int:
                   confirmed=True, done=True, can_cancel=False)
     else:
         conf = None if (args.force or REHEARSE) else load_confirmed()
-        if args.confirmed or conf:
+        if args.confirmed or conf or args.auto:
             _INSTALL_STARTED = True
-            mode = str((conf or {}).get("mode") or "auto")
-            mirror = str((conf or {}).get("mirror") or "auto")
-            models_dir = str((conf or {}).get("models_dir") or "") or models_dir
+            mode = args.mode or str((conf or {}).get("mode") or "auto")
+            mirror = args.mirror or str((conf or {}).get("mirror") or "auto")
+            models_dir = args.models_dir or str((conf or {}).get("models_dir") or "") or models_dir
             save_models_dir(models_dir)
             set_confirmed(mode, mirror, models_dir)
             set_state(status="installing", percent=1.0, step="已确认，正在启动安装", detail="",
                       confirmed=True, can_cancel=True, models_dir=models_dir or STATE.get("models_dir", ""))
-            log("检测到已确认标记，继续安装（模式=" + mode + "，镜像=" + mirror +
+            log(("检测到 --auto：全自动安装，无需页面确认，直接开始" if args.auto and not (args.confirmed or conf)
+                 else "检测到已确认标记，继续安装") +
+                "（模式=" + mode + "，镜像=" + mirror +
                 ("，模型目录=" + models_dir if models_dir else "") + "）")
             threading.Thread(target=do_install, args=(mode, mirror, args.force, models_dir), daemon=True).start()
         else:

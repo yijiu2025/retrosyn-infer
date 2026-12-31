@@ -176,6 +176,7 @@ def evaluate(
     total_vram = float(info["gpu_vram_total_gb"] or 0.0)
 
     reasons: List[str] = []
+    env_reason = ""
     if not installed:
         reasons.append("权重未安装")
     use_gpu = gpu is not None and total_vram + 0.01 >= need_vram
@@ -185,7 +186,8 @@ def evaluate(
     else:
         # CPU 兜底：没有 NVIDIA GPU 或显存不足时改走 CPU，只需校验内存。
         if not _torch_available():
-            reasons.append("运行环境缺少 PyTorch（请重新双击 start.bat / start.sh 完成环境安装）")
+            env_reason = "运行环境缺少 PyTorch（前往「系统设置 → 运行环境」点击「补装运行环境」/「校验并修复环境」，或重新双击 start.bat / start.sh）"
+            reasons.append(env_reason)
         need_ram = float(getattr(spec, "est_memory_gb", 0.0) or 0.0) + (RAM_MARGIN_GB if margin else 0.0)
     if total_ram + 0.01 < need_ram:
         reasons.append(f"设备内存不足：需约 {need_ram:.1f}GB，总内存 {total_ram:.1f}GB")
@@ -204,6 +206,8 @@ def evaluate(
         "state": state,
         "can_run_now": can_run_now,
         "can_run_idle": can_run_idle,
+        "env_issue": bool(env_reason),
+        "env_reason": env_reason,
         "recommended": installed and can_run_idle and spec.tier == "reverse",
         "reason": "；".join(reasons) if reasons else ("资源满足（GPU 加速）" if use_gpu else "资源满足（CPU 模式）"),
         "est_ram_gb": round(need_ram, 1),
@@ -229,6 +233,21 @@ def assert_can_load(key: str, *, margin: bool = True) -> None:
     if ev["can_run_now"]:
         return
     need_ram, need_vram = _need(spec, margin=margin)
+    if ev.get("env_issue"):
+        # 缺 PyTorch / 运行环境不完整不是「资源不足」：文案与错误码都要指向可操作的修复入口，
+        # 否则用户会被「请先卸载空闲模型」误导。
+        raise AppError(
+            f"运行环境不完整，已阻止启动 {spec.label}：{ev['env_reason']}。",
+            503,
+            "ENV_NOT_READY",
+            detail={
+                "model": key,
+                "env_issue": True,
+                "reasons": ev["reason"].split("；"),
+                "fix_page": "settings",
+                "fix_tab": "env",
+            },
+        )
     code = "INSUFFICIENT_MEMORY"
     raise AppError(
         f"资源不足，已阻止启动 {spec.label}：{ev['reason']}。"
