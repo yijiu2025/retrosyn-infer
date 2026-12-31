@@ -102,6 +102,9 @@ class ProviderAgent:
 
         self.preempt_hook_installed = False
         self._ml_cache: Optional[Tuple[Any, float, Dict[str, Any]]] = None
+        # 本地状态变化时尽快触发一次心跳（繁忙度/模型清单即时上报，最多 1 秒一次）
+        self._hb_wake = threading.Event()
+        self._last_poke = 0.0
 
     # ------------------------------------------------------------------ 事件记录
     def _note(self, kind: str, message: str) -> None:
@@ -132,6 +135,7 @@ class ProviderAgent:
             "idle_only": bool(cfg.get("provider_idle_only", True)),
             "models": list(cfg.get("provider_models") or []),
             "max_concurrency": max(1, int(cfg.get("provider_max_concurrency") or 1)),
+            "max_queue": max(0, int(cfg.get("provider_max_queue") or 0)),
             "node_name": str(cfg.get("node_name") or runtime_config.get("node_name") or ""),
         }
 
@@ -184,6 +188,7 @@ class ProviderAgent:
         with self._lock:
             self._generation += 1
             gen = self._generation
+            self._hb_wake.clear()
             self._registered = False
             self._fails = 0
             self.backoff_s = 0.0
@@ -227,6 +232,31 @@ class ProviderAgent:
                 return False
             time.sleep(min(0.25, max(0.05, deadline - time.time())))
         return self._alive(gen)
+
+    def _hb_sleep(self, gen: int, seconds: float) -> bool:
+        """心跳间隔等待：可被 generation 变化或 request_publish() 提前唤醒。"""
+        deadline = time.time() + max(0.0, seconds)
+        while time.time() < deadline:
+            if not self._alive(gen):
+                return False
+            if self._hb_wake.wait(timeout=min(0.25, max(0.02, deadline - time.time()))):
+                self._hb_wake.clear()
+                return self._alive(gen)
+        return self._alive(gen)
+
+    def request_publish(self) -> None:
+        """本地状态变化（任务入队/开始/结束、模型加载/卸载）时，尽快向云端同步一次繁忙度与模型清单。
+
+        只置位唤醒事件，由心跳线程统一发送，最多每秒触发一次；未注册/未在线时静默忽略。
+        """
+        now = time.time()
+        with self._lock:
+            if not self._started or not self._registered or self.status != "online":
+                return
+            if now - self._last_poke < 1.0:
+                return
+            self._last_poke = now
+        self._hb_wake.set()
 
     # ------------------------------------------------------------------ HTTP 出站
     def _request(
@@ -344,7 +374,8 @@ class ProviderAgent:
         mgr = model_manager.manager
         lazy_ok = bool(runtime_config.get("lazy_load"))
         states = {s.spec.key: s.state for s in mgr.slots.values()}
-        sig = (tuple(cfg["models"]), lazy_ok, tuple(sorted(states.items())))
+        sig = (tuple(cfg["models"]), lazy_ok, tuple(sorted(states.items())),
+               tuple(sorted((s.spec.key, int(getattr(s, "inflight", 0) or 0)) for s in mgr.slots.values())))
         now = time.time()
         cached = getattr(self, "_ml_cache", None)
         if cached and cached[0] == sig and now - cached[1] < 2.0:
@@ -397,6 +428,7 @@ class ProviderAgent:
         """注册 / 心跳携带的模型与设备能力信息，供服务端按情况配置调用。"""
         cfg = self._cfg()
         lists = self._model_lists()
+        busy = self.busy_snapshot()
         states = lists["states"]
         rec = lists["recommendations"]
         by_key = lists["by_key"]
@@ -440,6 +472,7 @@ class ProviderAgent:
             "lazy_load_models": lazy,
             "lazy_load_enabled": bool(runtime_config.get("lazy_load")),
             "shared_models": keys,
+            "busy": busy,
             "hardware": {
                 "cpu_cores": dev["cpu"]["cores"],
                 "cpu_model": dev["cpu"]["model"],
@@ -464,17 +497,88 @@ class ProviderAgent:
 
         return jm_mod.jobs.has_local_work()
 
+    def busy_snapshot(self) -> Dict[str, Any]:
+        """繁忙度 / 负载快照：注册、心跳、接单与后台页面共用。
+
+        - community_running / community_pending：已领取且正在执行 / 仍在排队的社区任务数
+        - local_pending / local_running：本地推理（sync / api / admin）排队与执行数
+        - loading_models：正在加载的模型数
+        - queue_by_model：每模型排队与执行构成（本地 / 社区），便于排查任务卡在哪个模型
+        - effort：在途压力 = 社区在途 + 0.5 × 本地在途（云端按共享份额判断是否让给其他节点）
+        - busy / reason：是否不宜再接单及原因（本地优先、模型加载中、社区缓冲已满）
+        - accepting：当前是否可接单（在线 + 非 busy）
+        """
+        cfg = self._cfg()
+        from app.services import job_manager as jm_mod
+
+        with self._lock:
+            online = self.status == "online" and self._registered
+        try:
+            snap = jm_mod.jobs.queue_snapshot()
+        except Exception:  # noqa: BLE001
+            snap = {}
+        try:
+            loading_models = int(model_manager.manager.loaded_count().get("loading", 0) or 0)
+        except Exception:  # noqa: BLE001
+            loading_models = 0
+        community_running = int(snap.get("community_running", 0) or 0)
+        community_pending = int(snap.get("community_pending", 0) or 0)
+        local_pending = int(snap.get("local_pending", 0) or 0)
+        local_running = int(snap.get("local_running", 0) or 0)
+        community_inflight = community_running + community_pending
+        max_conc = max(1, int(cfg["max_concurrency"] or 1))
+        max_queue = max(0, int(cfg["max_queue"] or 0))
+        capacity = max_conc + max_queue
+
+        reason = ""
+        if cfg["idle_only"] and loading_models > 0:
+            reason = "模型加载中"
+        elif cfg["idle_only"] and (local_pending > 0 or local_running > 0):
+            reason = "本地任务优先"
+        elif community_inflight >= capacity:
+            reason = "社区缓冲已满"
+        # 本地在途始终计入繁忙度（即使未开启 idle_only，云端也可据此优先把任务分给更闲的节点）
+        busy = bool(reason)
+        accepting = bool(online and not busy)
+        effort = round(community_inflight + 0.5 * (local_pending + local_running), 2)
+        util_pct = int(round(min(100.0, max(0.0, community_inflight / float(capacity)) * 100.0))) if capacity > 0 else 0
+        by_model = snap.get("queue_by_model") or {}
+        return {
+            "ts": round(time.time(), 3),
+            "online": online,
+            "busy": busy,
+            "reason": reason,
+            "accepting": accepting,
+            "idle_only": bool(cfg["idle_only"]),
+            "community_running": community_running,
+            "community_pending": community_pending,
+            "community_inflight": community_inflight,
+            "local_pending": local_pending,
+            "local_running": local_running,
+            "loading_models": loading_models,
+            "max_concurrency": max_conc,
+            "max_queue": max_queue,
+            "capacity": capacity,
+            "util_pct": util_pct,
+            "effort": effort,
+            "queue_total": int(snap.get("queued", 0) or 0),
+            "running_total": int(snap.get("running", 0) or 0),
+            "queue_by_model": {
+                str(k): {
+                    "local": int(v.get("local", 0) or 0),
+                    "community": int(v.get("community", 0) or 0),
+                    "community_running": int(v.get("community_running", 0) or 0),
+                }
+                for k, v in by_model.items()
+                if int(v.get("local", 0) or 0) or int(v.get("community", 0) or 0) or int(v.get("community_running", 0) or 0)
+            },
+        }
+
     def accepting_jobs(self) -> bool:
         with self._lock:
             if self.status != "online":
                 return False
-            active = len(self.active)
-        cfg = self._cfg()
-        if active >= cfg["max_concurrency"]:
-            return False
-        if cfg["idle_only"] and self.local_busy():
-            return False
-        return True
+        return bool(self.busy_snapshot()["accepting"])
 
     def _current_job_payload(self) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -487,11 +591,22 @@ class ProviderAgent:
     def _heartbeat_payload(self) -> Dict[str, Any]:
         cfg = self._cfg()
         payload = self.registration_payload()
+        busy = self.busy_snapshot()
+        active_jobs = self._active_jobs()
         payload.update(
             {
-                "accepting_jobs": self.accepting_jobs() and self._alive(self._generation),
+                "accepting_jobs": bool(busy["accepting"]) and self._alive(self._generation),
                 "idle_only": cfg["idle_only"],
-                "load": {"running": len([j for j in self._active_jobs() if j.status == "running"]), "queued": len([j for j in self._active_jobs() if j.status == "queued"])},
+                # 兼容字段（历史只报 active 计数）+ 繁忙度快照（云端按 effort/份额均衡派单）
+                "load": {
+                    "running": len([j for j in active_jobs if j.status == "running"]),
+                    "queued": len([j for j in active_jobs if j.status == "queued"]),
+                    "community_inflight": busy["community_inflight"],
+                    "local_inflight": busy["local_pending"] + busy["local_running"],
+                    "effort": busy["effort"],
+                    "util_pct": busy["util_pct"],
+                },
+                "busy": busy,
                 "current_job": self._current_job_payload(),
                 "stats": dict(self.stats),
             }
@@ -528,7 +643,7 @@ class ProviderAgent:
                 else:
                     self._mark_fail(kind, msg)
                     continue
-                if not self._sleep(gen, _HEARTBEAT_INTERVAL_S):
+                if not self._hb_sleep(gen, _HEARTBEAT_INTERVAL_S):
                     return
                 continue
 
@@ -544,7 +659,7 @@ class ProviderAgent:
                 if kind in ("offline", "error"):
                     with self._lock:
                         self._registered = True
-            if not self._sleep(gen, _HEARTBEAT_INTERVAL_S):
+            if not self._hb_sleep(gen, _HEARTBEAT_INTERVAL_S):
                 return
 
     # ------------------------------------------------------------------ 接单
@@ -573,6 +688,7 @@ class ProviderAgent:
                 "running_models": list(lists["running"]),
                 "lazy_load_models": list(lists["lazy"]),
                 "max_wait_s": int(_CLAIM_WAIT_S),
+                "busy": self.busy_snapshot(),
             }
             kind, _code, data, msg = self._request(
                 "POST", "/provider/claim", claim_payload, timeout=_CLAIM_WAIT_S + 10.0
@@ -638,6 +754,7 @@ class ProviderAgent:
             self.stats["claimed"] += 1
             self._result_attempts.pop(pjob_id, None)
         self._note("info", f"接到社区任务 {pjob_id[:8]}（{kind} · {j.model}）")
+        self.request_publish()
 
     def _report_fail_direct(
         self,
@@ -723,6 +840,7 @@ class ProviderAgent:
             self._last_progress.pop(pjob_id, None)
             self._result_attempts.pop(pjob_id, None)
             self._fingerprints.pop(pjob_id, None)
+        self.request_publish()
 
     def _report_one(self, pjob_id: str, job: Any) -> None:
         lease_id = job.lease_id or ""
@@ -804,7 +922,12 @@ class ProviderAgent:
         def _hook(job: Any) -> None:
             self.on_preempt(job)
 
+        def _busy_hook(*_args: Any, **_kwargs: Any) -> None:
+            # 本地任务入队/开始/完成时尽快把繁忙度上报云端
+            self.request_publish()
+
         jm_mod.jobs.preempt_hook = _hook
+        jm_mod.jobs.change_hook = _busy_hook
 
     def on_preempt(self, job: Any) -> None:
         """本地作业抢占了正在执行的社区任务：只做记录，释放动作在 report 线程里发 /release。"""
@@ -823,6 +946,7 @@ class ProviderAgent:
 
         cfg = self._cfg()
         lists = self._model_lists()
+        busy = self.busy_snapshot()
         with self._lock:
             active = []
             for pjob_id, job in self.active.items():
@@ -855,6 +979,9 @@ class ProviderAgent:
                 "recommended_models": lists["recommendations"]["recommended_models"],
                 "online": self.status == "online" and self._registered,
                 "accepting": self.accepting_jobs(),
+                "busy": busy,
+                "busy_state": "busy" if busy["busy"] else ("open" if busy["accepting"] else "closed"),
+                "accepting_reason": busy["reason"],
                 "registered_at": self.registered_at,
                 "last_heartbeat_at": self.last_heartbeat_at,
                 "last_claim_at": self.last_claim_at,

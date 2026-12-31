@@ -2178,3 +2178,206 @@ CDP 脚本 `E:/retrosyn/.tmp/cdp_update.mjs`、截图 `upd_*.png`、临时 profi
 - `size` 可为字节数（`14562304` → `13.9 MB`）或文本（`"13.6 MB"`）；发布时建议：`update-endpoint.py ... --release-size "$(stat -c%s RetroSyn-Node-X.Y.Z.zip)"`。
 - `?v=0.6.5` 已写入 `index.html`；本地 `0.3.12` 与 endpoint `0.3.12` 相等时默认 `update_available:false`，故本轮全部交互用 mock 验证，未触发真实下载/替换。
 - 发版仍需先与用户确认版本号（如 `v0.3.13`）再走 `22-release-and-deploy.md` §1 流程。
+
+### §33 模型调试页 + 真实推理链路修复（管理后台 v0.6.6 / 后端 0.3.13 未升版）
+
+#### 33.1 需求（用户原文要点）
+
+> 开发一个调试菜单，调用不同模型进行测试，查看模型后端运行状况。自我发挥开发一下
+
+目标：
+- 后台侧栏「接入与开发」组新增「模型调试」页，**不发脚本、不动外部接口**，在后台 UI 内直接选模型 + 选模式同步测试；
+- 同页查看模型后端运行状况（模型池与 worker 健康、队列/硬件/Provider、运行环境与关键配置、最近错误日志、最近调试历史）；
+- 暴露真实推理链路里的隐藏故障（本轮据此定位并修复了 loky 规范化子进程崩溃）。
+
+#### 33.2 前端（`app/admin_ui/`，`?v=0.6.6`）
+
+- **`pages/debug.js`（新增，约 640 行）**
+  - 导出 `load()` → 调 `GET /admin/api/debug/status` 落 `state.data.debug`；`paint(data)` 渲染。
+  - 同步测试表单：模型下拉（`runnable_models`，含未加载/已就绪/加载中标记）、模式（predict / search / feasibility / forward）、参数区随模式切换（predict：smiles + top_k；search：smiles + 预设 fast/balanced/deep + 预算；forward：reactants；feasibility：target_smiles + precursor_smiles）。
+  - `POST /admin/api/debug/run` 使用 `AbortController` + 600s 超时；运行中按钮禁用并显示「测试中…」+ 提示（首次测试会同步加载模型、耗时可达 1 分半）；支持中途取消。
+  - 结果卡：`ok:true` 显示耗时条（总耗时 / 调用 / 排队 / 模型启动）+ 各模式专属渲染（predict：目标 + 候选反应列表含概率；search：预设/算法/估值/路线数/搜索秒/模型调用次数/展开节点 + 路线卡含每步概率与总概率 + 起始原料；forward：期望产物命中概率 + 产物表带「命中」标记；feasibility：总分/步数/通过步数/问题）；`ok:false` 显示错误码 + 脱敏文案 + 状态码 + 可展开原始响应。
+  - 运行状况区：统计条（服务/模型就绪/队列/硬件）、模型池与 Worker 健康表（含加载/卸载按钮、加载耗时、PID、worker 健康探测）、运行环境与关键配置（lazy_load / idle_unload_s / max_resident / memory_guard / allow_model_switch / api_key_required / default_model）、最近错误（`recent_errors` 最多 20 条）、最近调试历史（localStorage `rs_admin_debug_history`，最多 20 条，可查看弹窗 JSON 并回填表单）。
+  - 所有错误文案经 `cleanMsg` 折叠地址为「后台服务」，不含服务器地址/内网 IP。
+- **`admin.css`**：调试页样式（约 100 行）——统计条、表单栅格、模式参数区、结果卡、路线/产物/步骤表、健康点、历史行；`≤760px` 折叠为单列。
+- **`core/api.js`**：`api()` 支持 `options.signal`（外部 AbortSignal 取消）。
+- **`core/ui.js`**：`PAGE_TITLES.debug='模型调试'`；`SOURCE_LABEL.admin='调试调用'`（任务中心/用量页来源标签）。
+- **`core/app.js`**：import `debug` 页并 `setPages({..., debug})`。
+- **`core/state.js`**：`live` 含 `debug`（6s 轮询）；`silentRefresh` 仅在 `canPaint()` 时重绘，避免覆盖正在运行的测试表单。
+- **`index.html`**：入口与资源 `?v=0.6.6`。
+- **`pages/jobs.js`**：来源筛选补 `admin` 语义。
+
+#### 33.3 后端（`app/api/routes/admin.py` 等）
+
+- **`GET /admin/api/debug/status`**（`admin.py`，新增 `debug_status`）
+  - 返回：`service{...,started_at,uptime_s,auth_required,admin_token_required}`；`models[]`（`status_list` 字段 + 每模型实时 `worker_healthy` 0.8s 探测）；`forward`（独立正向模型状态）；`model_counts`；`default_model`；`available_models`；`lazy_models`；`callable_models`；`assigned_model`；`allow_model_switch`；`runnable_models`；`queue{...}`；`hardware{...}`；`provider{...}`；`recent_errors`（最多 20 条）；`settings{lazy_load,idle_unload_s,max_resident,memory_guard,allow_model_switch,api_key_required,default_model}`。
+- **`POST /admin/api/debug/run`**（`admin.py`，新增 `debug_run`）
+  - 参数经 `normalize_params(mode, body)` 规范化；forward/feasibility 仅允许 `forward_pistachio`，否则 `MODEL_KIND_MISMATCH`；未知模型 `UNKNOWN_MODEL`；未安装 `MODEL_UNAVAILABLE`。
+  - 模型未 ready 时在请求内**同步加载** `mgr.load(model_key, reason="debug")`（不受 `lazy_load` 开关影响，前端超时 600s）；forward/feasibility 再 `ensure_forward_ready(model_key, timeout=180)`。
+  - 提交作业：`jobs.submit(mode, params, model=model_key, source="admin", user=_DEBUG_USER, client_request_id=..., wait=True)` + `jobs.wait(job, timeout)`（search：`min(time_limit,600)+120`，其它 120s）。
+  - 成功：`{ok:true, mode, model, job_id, elapsed_ms, call_ms, queue_ms, load_seconds, result}`；predict 的 `result` 含 `target`（已补齐）；失败：`{ok:false, mode, model, job_id?, error_code, error, status, status_text?, elapsed_ms, call_ms?, queue_ms?, load_seconds?, result:null, logs?}`。
+- **`app/services/job_manager.py`**：`submit` 模型解析新增 `elif source == "admin": model_key = preferred_model or model_manager.manager.default_model()`（位于 `community` 分支之前）。修复了「模型已加载但调试调用报 `NO_READY_MODEL`」的问题：原逻辑对非社区来源走 `access.resolve_model()`，懒加载关闭且无可用模型时抛 503。
+- **loky 规范化子进程崩溃修复（本轮根因）**
+  - 现象：真实推理各模式全部失败 `WORKER_ERROR · HTTP 503 · TerminatedWorkerError`，栈顶 `core/retrochimera/inference/smiles_transformer.py:235-238` 的 `get_reusable_executor(...).map(canonicalize_smiles_clear_map, lines)`。
+  - 根因：网关常驻在 `pythonw.exe`（无控制台），`model_manager.py` 原用 `sys.executable` 拉起模型 worker → worker 即 `pythonw.exe`；worker 内 loky 在 Windows 上用 `CreateProcess` 启动 `pythonw.exe ... --multiprocessing-fork` 规范化子进程，**pythonw 下 loky 子进程一启动就被系统终止**（标准库 `multiprocessing.spawn` 在 win32 有 `WINENV/_base_executable` 处理，loky 没有）。与规范化进程数（日志实为 1~2）、内存（avail 7.1GB）无关；`python.exe` 下同一脚本通过、`pythonw.exe` 下失败；把 `loky.backend.spawn._python_exe` 指向 `python.exe` 立即通过。
+  - 修复：
+    - `app/services/proc.py` 新增 `child_python(exe=None)`（Windows 下若 `sys.executable` 为 `pythonw.exe` 且同目录存在 `python.exe` 则换用）与 `fix_loky_executable()`（将 `loky.backend.spawn._python_exe` 指向 `child_python()`，loky 未安装时静默忽略）。
+    - `app/services/model_manager.py`：启动 forward/model worker 用 `worker_py = child_python()`。
+    - `app/services/cli_search.py`：`cmd` 首项 `sys.executable` → `child_python()`。
+    - `app/services/model_runtime.py`（`ModelHost.load`）与 `app/workers/forward_worker.py`（`ForwardHost.load`）在建模型前调用 `fix_loky_executable()` 作防御（兜底手工/旧快捷方式以 pythonw 启动 worker）。
+  - 结果：worker 进程变为 `runtime\python.exe -m app.workers.model_worker ...`，loky 子进程与 resource_tracker 同为 `python.exe`，真实 predict 返回 `ok=true`（top-1 98.0%：乙酸酐+水杨酸 → 阿司匹林，target 正确，call_ms 18.5s）。
+
+#### 33.4 验证（本地 0.3.13 运行中；CDP `node .tmp/cdp_debug.mjs real` + `mockfail`）
+
+| 场景 | 结果 |
+|---|---|
+| 页面/布局 | pageTitle「模型调试」；stats 4 卡；form/result 卡存在；pool rows 4；info cards 2；表单 top/bottom 217/712；overflow 1440/1000/760/520 均 `scrollWidth == innerWidth`；`Runtime.exceptionThrown = 0`；全局地址泄漏正则 `address leak anywhere: false` |
+| predict（pistachio，首次同步加载 1 分 49 秒） | 运行中「测试中…」；成功卡：总耗时 12.7s / 调用 12.6s / 排队 1ms / 模型启动 1 分 49 秒；目标 `CC(=O)Oc1ccccc1C(=O)O`；候选 5 条（98.0% 乙酸酐+水杨酸、1.5%、0.2%、0.2%、7.4e-4）；「原始 JSON 响应」可展开；history 1 条 |
+| forward（自动切 `forward_pistachio`） | 未加载提示含「独立正向…发起测试时会先同步加载」；成功卡：总耗时 10.7s / 调用 4.8s / 模型启动 1.8 秒；候选产物 5 个；命中期望产物 34.8%（产物表带「命中」标记） |
+| feasibility（`forward_pistachio`） | 成功：总耗时 885ms / 调用 858ms |
+| search（预设 fast，pistachio） | 成功：预设 fast、算法 retro_star、估值 constant、路线 3 条、搜索 4.9s、正向过滤 关、AndOrGraph、模型调用 1 次、展开 100、树节点 254；路线 1 一步总概率 94.6%（乙酸酐+水杨酸）、路线 2 0.2%、路线 3 3.6e-4；起始原料 3 |
+| 历史 | rows final 4；弹窗标题「调试记录 · 12-31 16:03:06」visible；回填后模式「多步搜索」 |
+| mock 失败（`mockfail`） | 错误码/脱敏文案/状态码展示；无地址泄漏 |
+
+验证后已卸载 `pistachio` / `forward_pistachio`，模型池恢复全部 `unloaded`，并清理残留 loky 子进程；`E:/retrosyn/.tmp/` 中 CDP 脚本、截图、探针临时文件已删除。
+
+#### 33.5 说明
+
+- `?v=0.6.6` 已写入 `index.html`；后端 `VERSION="0.3.13"` 未升版，本轮未发版（发版前需与用户确认版本号）。
+- 调试调用在 `usage_events` 中以 `source=admin` 记录（来源标签「调试调用」），不占用外部 API Key 配额。
+- 调试模式「同步加载不受 `lazy_load` 开关影响」是有意设计：后端 `debug_run` 直接 `mgr.load(reason="debug")`，且 `job_manager.submit` 的 `source=admin` 分支绕过 `access.resolve_model` 的已就绪门禁。
+- 首次加载 `pistachio` 耗时约 109s（规则缓存命中后 ~90s），模型启动时间会在结果卡单独展示。
+- 后端改动需重启本地服务生效（本轮已两次重启验证）；修复后 worker 统一以 `runtime\python.exe` 启动。
+
+---
+
+## 34. 本地队列全流程调试、执行中繁忙度上报与多设备均衡派单（2026-12-31）
+
+### 34.1 背景与目标
+
+上一轮已实现社区任务（云端派单 → 节点 claim → 入队执行 → result/fail/release 上报）。本轮面向三个问题：
+
+1. **本地队列全流程是否真的有坑**：云端拉取任务进入队列后能否自动处理，抢占/卸载/上报各环节有无竞态。
+2. **执行推理时是否上报繁忙**：让云端调度知道节点当前是忙还是闲（本地任务优先、模型加载中、社区缓冲已满）。
+3. **多设备派单均衡**：不能只盯一个设备派任务，每个可用设备都要分到。
+
+### 34.2 本地侧改动（model-backend）
+
+#### （1）繁忙度快照 `provider_agent.busy_snapshot()`
+
+聚合 `job_manager.queue_snapshot()`（本次扩展）与 `model_manager.loaded_count()`，输出并随注册 / 心跳 / claim 上报：
+
+```json
+{ "ts": 1798707137.45, "online": true, "busy": false, "reason": "", "accepting": true,
+  "idle_only": true, "community_running": 0, "community_pending": 0, "community_inflight": 0,
+  "local_pending": 0, "local_running": 0, "loading_models": 0,
+  "max_concurrency": 2, "max_queue": 0, "capacity": 2, "util_pct": 0, "effort": 0.0,
+  "queue_total": 0, "running_total": 0,
+  "queue_by_model": { "pistachio": { "local": 0, "community": 0, "community_running": 0 } } }
+```
+
+- **busy 判定**（优先级从高到低）：`idle_only && loading_models>0` →「模型加载中」；`idle_only && 本地在途>0` →「本地任务优先」；`community_inflight >= capacity` →「社区缓冲已满」；否则不忙。
+- `accepting = online && !busy`；`accepting_jobs()` 统一走 `busy_snapshot()["accepting"]`。
+- `effort = community_inflight + 0.5 × (local_pending + local_running)`：给云端做节点间相对压力的排序依据（本地任务权重减半）。
+- 上报位置：`registration_payload()` 增 `busy`；`_heartbeat_payload()` 增 `busy` 并扩 `load`（兼容旧 `running/queued`，加 `community_inflight/local_inflight/effort/util_pct`）；`claim` payload 增 `busy`。
+- 新增 **即时上报唤醒** `request_publish()` + `_hb_sleep()`：本地任务入队/完成、社区任务领取/释放、模型加载/卸载时（`job_manager.change_hook`）立刻唤醒心跳线程补发一次（限流 1 秒一次），不用等 10 秒心跳间隔。
+
+#### （2）队列按来源快照 `job_manager.queue_snapshot()` + `pending_by_source()`
+
+- `queue_snapshot()` 新增：`local_pending / community_pending / local_running / community_running / queue_by_model{model:{local,community,community_running}}`，保留旧的 `queued/running/pending_by_model/running_by_model` 字段兼容。
+- `_ModelQueue.pending_by_source()`：动态遍历 `_high+_low`（排除 `cancel_requested`）按 `job.source` 计数，避免计数器在取消/抢占时漂移。
+
+#### （3）卸载竞态保护 `_maybe_unload_after_community()`
+
+原逻辑「社区任务结束且共享在线即卸载」在本地任务刚入队或新社区任务刚领取的瞬间可能把模型卸掉。改为：
+
+- 共享在线时先 `_notify_change()` 刷新上报，再用 `threading.Timer(grace, _finish_unload_if_idle)` 延迟卸载；`grace = env_float("RETROSIN_PROVIDER_UNLOAD_GRACE_S", 20.0)`。
+- 到期复查：无 pending（本地+社区）、`slot.state=="ready" && slot.pid`、`inflight==0`、无 running 才 `unload`；`finally` 再 `_notify_change()`。
+- 共享未在线或 grace=0 时立即卸载。
+
+#### （4）新配置项 `provider_max_queue`
+
+- 社区任务排队缓冲（已领取但尚未开始执行的社区任务数，0~8，默认 0）。0 = 执行槽满即暂停接单，把任务留给其他设备；缓冲越大本机持有越多（在途压力 `effort` 会一并上报云端用于均衡派单）。
+- `runtime_config.SCHEMA` 加 `("RETROSIN_PROVIDER_MAX_QUEUE", 0, "int")`、`EDITABLE`、`PROVIDER_MAX_QUEUE_CAP = 8`、`set()` clamp；`admin.py` `_SCHEMA_META` 加条目、`put_settings` clamp；`provider_agent._cfg()` 读出。
+- `busy_snapshot()` 中 `capacity = max_concurrency + max_queue`，社区在途达到 capacity 即判「社区缓冲已满」。
+
+#### （5）后台接口与页面
+
+- `admin.py`：`/overview`、`/debug/status` 的 `provider` 字典增 `busy / busy_state / accepting_reason`；`_SCHEMA_META` 增 `provider_max_queue`。
+- `health.py`：`/v1/health`（鉴权后）`provider` 字典增 `busy / accepting_reason / effort / local_inflight / community_inflight`。
+- `admin_ui/pages/provider.js`：顶部 stats 由 4 卡改 5 卡（新「繁忙度」卡：pill + 进度条 + 原因）；新增「调度与负载」卡（8 项指标 + 每模型排队/执行表）；节点配置加「社区任务排队缓冲」输入 `#pvQueue`，保存提交 `provider_max_queue`。
+- `overview.js` / `debug.js`：共享算力卡片和调试页信息区显示繁忙度/接单 pill。
+- `admin.css`：`.pv-stats` 5 列网格 + 1280/900/760 断点；`.pv-load-*`、`.pv-queue-tbl` 样式。
+- `index.html`：`?v=0.6.7`（admin.css / core/app.js）。
+
+### 34.3 云端改动（backend，`provider.service.js`）
+
+- `summarizeBusy(payload)`：归一化 `payload.busy`（或旧 `payload.load`），clamp `max_concurrency` 1~2、`max_queue` 0~8、`capacity`；旧节点（无 busy 字段）返回 `null` 退化为旧行为。已导出。
+- `nodeLoadView(row)`：从 `modelsJson.busy` 解析节点视图（busy/本地在途/容量/并发/缓冲/运行模型/lazy/shared）。
+- `loadFleet(selfRow)`：查在线新鲜且可接单（`modelsJson.accepting_jobs!==false`、未冷却、日配额未满、shared 非空）的节点，并统计每节点在途任务数（`status in ['dispatching','running']`）。
+- `fleetForModel(peers, selfId, modelKey, isLazy)`：候选节点组（self 总在；其他节点要求 `running.includes(modelKey)`，懒加载兜底走 lazy/shared；`active < capacity`）。
+- `heartbeat` / `register`：`busyJson = summarizeBusy(payload)` 合并写入 `modelsJson.busy`（ts 用服务器接收时间）；返回增加 `busy:{busy,effort,capacity}`。
+- `hasOnlineRunningModel(excludeId, modelKey)`：先筛出运行中该模型的节点，再查在途数，仅当存在 `active < capacity` 的节点才返回 true。
+- `claim(token, payload)` 重写为**负载 + 公平份额调度**：
+  1. 节点自报 `busy.busy` 为真 → `empty('NODE_BUSY', 2~4s)`；
+  2. 本节点 `active >= capacity` → `NODE_BUSY`（替代旧 `maxConcurrency` 上限）；
+  3. `loadFleet` 后对候选任务做公平份额过滤：`share = max(1, floor((modelActive+1)/peerCount))`；本节点同模型在途 `< share` 通过；否则若其他节点同模型在途都 `>= share`（都不闲）也通过，否则过滤；全被过滤 → `NODE_BUSY`；
+  4. 原子占位 UPDATE 语义不变；`claim` 返回与 `creditLog` detail 增 `fleet:{selfActive,peers,totalActive,capacity}`。
+- `admin-overview.service.js`：providers 映射增 `load`（`modelsJson.busy`）。
+
+### 34.4 端到端验证
+
+#### （1）本地队列全流程模拟（`.tmp/e2e_local_queue.py`，mock 云端 + mock 模型管理/worker + 真实 job_manager/provider_agent/runtime_config）
+
+**26/26 通过**：
+
+| 用例 | 结果 |
+|---|---|
+| 注册上报含 `busy` 快照 | PASS（`busy=False`、`capacity=1`、`effort=0`、`running_models=["pistachio"]`） |
+| 心跳携带 `busy/load` 与 `accepting` | PASS |
+| 空闲 `busy=False / effort=0 / 容量=1` | PASS |
+| 云端 predict → claim → 入队(source=community) → 执行 → result 上报 | PASS（job source=community、status=done） |
+| 社区任务后无后续任务：模型自动卸载（grace=0） | PASS |
+| 卸载后 `running_models` 清空 | PASS |
+| search 慢任务执行中：`community_running=1 / effort=1 / busy=True(缓冲满) / accepting=False` | PASS |
+| 执行中心跳上报 `busy=True + effort>0 + accepting=False` | PASS |
+| 任务结束恢复空闲可接单 | PASS |
+| 本地任务入队 → `busy=True` 原因「本地任务优先」 | PASS |
+| 本地任务抢占执行中的社区任务 → 上报 release（retriable=True，reason 含「本地」） | PASS（约 3s 内发出） |
+| 被抢占的社区任务不上报 result；本地任务完成 | PASS |
+| 执行失败（INFER_TIMEOUT 504）→ fail 上报 `RETROSIN_INFER_TIMEOUT` retriable=True | PASS |
+| 入队前校验失败（缺 smiles）→ 直接 /fail retriable=False | PASS |
+| 模型不在本节点（uspto50k）→ 云端过滤不派，任务留在待领队列 | PASS |
+| 两节点（fast/slow）6 个 fair 任务：全部领取无重复 → 3/3 均衡 | PASS |
+| 两节点并发 claim 同一任务：仅一个成功 | PASS |
+
+**过程中发现/修复**（测试桩层面，非生产 bug）：
+- `registration_payload()` 读 `dev["gpu"]`，mock `hardware.recommendations` 的 `device` 缺 `gpu` 键 → 桩补 `gpu: None`（真实 `device_info()` 有此键）。
+- 云端 mock 的节点 id 由 token 末 4 位生成导致 `nsk_fast_node`/`nsk_slow_node` 撞号 → 改为按 token 稳定分配；`fleet` 改为 `CloudState` 共享字典。
+- `claims` 元组长度 4/5 混用 → 统一 5 元组。
+- **重要**：测试脚本原先直接 `runtime_config.set()` 写真实 SQLite，第一次用例异常退出未走 cleanup，导致本地 `cfg:provider_*` 被覆盖成 mock 值（`http://127.0.0.1:56563`、`nsk_test_fast1`、`max_concurrency=1`、`models=["pistachio"]`）。已**恢复真实配置**（`provider_server=http://103.236.82.211:5005`、`provider_token=cloud:node_token`、`max_concurrency=2`、`models=[]`），并把测试改为**只在内存覆盖 `runtime_config`（get/set/all_values 打桩），绝不写 SQLite**；复跑后确认 DB 无污染。
+
+#### （2）重启与接口验证（真实本地网关，0.3.13）
+
+- 通过 `/admin/api/service/restart` 重启 `pythonw` 网关（PID 12472 → 新 PID），新代码生效。
+- `/admin/api/provider`：含 `busy`（完整快照）、`busy_state=open`、`accepting_reason=""`；`server=103.236.82.211`（仅主机名）、`token_set=true`、`online=true`、`accepting=true`。
+- `/v1/health`（带管理员 token）：`provider={enabled,status,online,accepting,busy,accepting_reason,effort,local_inflight,community_inflight}`。
+- `/admin/api/overview`、`/admin/api/debug/status`：`provider` 含 `busy/busy_state/accepting_reason`；`overview` 的 `provider` 不再含 `server` 地址字段。
+- `index.html` 资产 `?v=0.6.7` 生效。
+
+#### （3）无头 Chrome 页面验证（CDP 注入 sessionStorage `rs_admin_token` 后截图）
+
+| 页面 | 结果 |
+|---|---|
+| `?page=provider`（1440 宽） | 5 卡：连接状态（在线）/ 本机节点 / **繁忙度（接单中·空闲 + 进度条）** / 最近心跳·接单 / 今日社区任务；「调度与负载」卡 8 项指标 + 每模型排队表（空态「当前没有排队或执行中的任务」）；节点配置区「社区任务排队缓冲」输入框 0~8；页面无地址泄漏 |
+| `?page=provider`（700 窄屏） | 5 卡纵向堆叠、调度与负载 2 列，无横向溢出 |
+| `?page=overview` | 「共享算力 在线」旁显示 `接单中` pill |
+| `?page=debug` | 「运行环境与关键配置 - 共享算力」区显示 `繁忙度 空闲 · 接单中` |
+
+### 34.5 说明与遗留
+
+- 前端 `?v=0.6.7`；后端 `VERSION="0.3.13"` 未升版；`runtime_config` 新配置项已加但需发版生效（本轮未发版，发版版本号待确认）。
+- 云端 `provider.service.js` / `admin-overview.service.js` 改动**尚未 commit/push**（push 到 main 会触发 webhook 自动部署生产，需确认后再推）。
+- 本地网关重启后模型池全部 `unloaded`（配置 `provider_models=[]`、`lazy_load=false`）；本次验证后未加载任何模型，未产生推理。
+- 测试脚本与 CDP 截图工具均为临时产物，验证后已删除（`.tmp/e2e_local_queue.py`、`.tmp/cdp_*.mjs`、`.tmp/shots/`、`.tmp/chrome-prof/`、`.tmp/sched_test.mjs`）。
+- 卸载宽限窗口 `RETROSIN_PROVIDER_UNLOAD_GRACE_S` 默认 20s：共享在线时社区任务结束后延迟卸载，期间来了新任务会取消卸载；若需立即释放可设 0（本轮模拟测试用 0 验证）。

@@ -4,7 +4,7 @@ import { esc, num, fmtInt, fmtNum, fmtPct, fmtMs, fmtBytes, fmtDuration, fmtAgo,
 export const PAGE_TITLES = {
   overview: '概览', usage: '用量统计', models: '模型管理', install: '安装模型', jobs: '任务中心',
   account: '账号与同步', provider: '算力共享', access: '接入指南', users: 'Key 管理',
-  docs: '接口文档', logs: '运行日志', settings: '系统设置'
+  docs: '接口文档', debug: '模型调试', logs: '运行日志', settings: '系统设置'
 };
 export const MODEL_STATE = {
   ready: { label: '已就绪', cls: 'green', dot: 'green' },
@@ -34,12 +34,14 @@ export const SOURCE_LABEL = {
   sync: '同步调用',
   api: '异步作业',
   community: '社区任务',
+  admin: '调试调用',
   local: '本机调用',
 };
 export const SOURCE_HINT = {
   sync: '直接 POST 接口，同步等待结果返回',
   api: '用 action=jobs 提交，排队后异步执行',
   community: '开启共享算力后从云端领取的社区任务',
+  admin: '管理后台「模型调试」页直接发起的测试调用',
 };
 export function sourceLabel(source) {
   const k = String(source || '').toLowerCase();

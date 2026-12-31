@@ -28,6 +28,7 @@ SCHEMA: Dict[str, tuple] = {
     "provider_idle_only": ("RETROSIN_PROVIDER_IDLE_ONLY", True, "bool"),
     "provider_models": ("RETROSIN_PROVIDER_MODELS", [], "list"),
     "provider_max_concurrency": ("RETROSIN_PROVIDER_MAX_CONCURRENCY", 1, "int"),
+    "provider_max_queue": ("RETROSIN_PROVIDER_MAX_QUEUE", 0, "int"),
     "node_name": ("RETROSIN_NODE_NAME", "", "str"),
 }
 
@@ -48,6 +49,7 @@ EDITABLE = {
     "provider_idle_only",
     "provider_models",
     "provider_max_concurrency",
+    "provider_max_queue",
 }
 
 
@@ -134,6 +136,8 @@ def get(key: str) -> Any:
 
 #: 社区任务并发硬上限：单节点最多同时持有 2 个社区任务，避免大量接单占着不执行
 PROVIDER_MAX_CONCURRENCY_CAP = 2
+#: 社区任务排队缓冲上限（已领取但尚未开始执行的社区任务数，0 = 不缓冲，执行槽满即暂停接单）
+PROVIDER_MAX_QUEUE_CAP = 8
 
 
 def set(key: str, value: Any) -> Any:  # noqa: A001
@@ -142,6 +146,8 @@ def set(key: str, value: Any) -> Any:  # noqa: A001
     coerced = _coerce(key, value)
     if key == "provider_max_concurrency":
         coerced = max(1, min(PROVIDER_MAX_CONCURRENCY_CAP, int(coerced or 1)))
+    elif key == "provider_max_queue":
+        coerced = max(0, min(PROVIDER_MAX_QUEUE_CAP, int(coerced or 0)))
     # 空闲卸载与懒加载强绑定：开启空闲卸载（>0）必须同时开启懒加载；
     # 关闭懒加载时自动关闭空闲卸载（否则卸载后无法再被自动加载）。
     if key == "idle_unload_s" and int(coerced or 0) > 0:

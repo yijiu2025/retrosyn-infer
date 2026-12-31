@@ -41,14 +41,20 @@ async def health(request: Request) -> dict:
     counts = mgr.loaded_count()
     try:
         prov = provider_agent.agent.snapshot()
+        busy = prov.get("busy") or {}
         provider = {
             "enabled": prov["enabled"],
             "status": prov["status"],
             "online": prov["online"],
             "accepting": prov["accepting"],
+            "busy": bool(busy.get("busy")),
+            "accepting_reason": busy.get("reason") or prov.get("accepting_reason") or "",
+            "effort": busy.get("effort", 0),
+            "local_inflight": int(busy.get("local_pending", 0) or 0) + int(busy.get("local_running", 0) or 0),
+            "community_inflight": int(busy.get("community_inflight", 0) or 0),
         }
     except Exception:  # noqa: BLE001
-        provider = {"enabled": False, "status": "disabled", "online": False, "accepting": False}
+        provider = {"enabled": False, "status": "disabled", "online": False, "accepting": False, "busy": False}
     return {
         "status": "ok",
         "ok": True,

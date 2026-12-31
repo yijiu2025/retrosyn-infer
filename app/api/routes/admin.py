@@ -154,7 +154,10 @@ def overview(request: Request) -> dict:
         "usage_week_daily": week["daily"],
         "usage_week_totals": week["totals"],
         "by_model_today": usage["by_model"],
-        "provider": {k: provider[k] for k in ("status", "message", "online", "accepting", "enabled", "server", "node_name")},
+        "provider": {
+            k: provider.get(k)
+            for k in ("status", "message", "online", "accepting", "enabled", "node_name", "busy", "busy_state", "accepting_reason")
+        },
         "queue": queue,
         "access": {
             "users": len(users),
@@ -514,6 +517,7 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "provider_idle_only": {"label": "仅空闲时接单", "desc": "本地有作业或模型加载中时不领取社区任务", "group": "provider", "type": "bool"},
     "provider_models": {"label": "注册上报的模型", "desc": "向共享服务端注册的模型（空 = 按硬件推荐自动注册）；上报「运行中」与「支持懒加载」的模型，服务端据此调度", "group": "provider", "type": "multi"},
     "provider_max_concurrency": {"label": "社区任务并发上限", "desc": "同时执行的社区任务数（1 ~ 2，防止一次接太多任务占着不执行）", "group": "provider", "type": "int", "min": 1, "max": 2},
+    "provider_max_queue": {"label": "社区任务排队缓冲", "desc": "已领取但尚未开始的社区任务缓冲数（0 ~ 8，0=执行槽满即暂停接单；繁忙度会随之上报云端，调度更均衡）", "group": "provider", "type": "int", "min": 0, "max": 8},
 }
 
 
@@ -592,6 +596,13 @@ def put_settings(body: Dict[str, Any]) -> dict:
             except (TypeError, ValueError) as exc:
                 raise AppError("社区任务并发上限 必须是整数", 400, "INVALID_SETTING") from exc
             normalized[key] = max(1, min(runtime_config.PROVIDER_MAX_CONCURRENCY_CAP, raw_n))
+            continue
+        if key == "provider_max_queue":
+            try:
+                raw_q = int(value)
+            except (TypeError, ValueError) as exc:
+                raise AppError("社区任务排队缓冲 必须是整数", 400, "INVALID_SETTING") from exc
+            normalized[key] = max(0, min(runtime_config.PROVIDER_MAX_QUEUE_CAP, raw_q))
             continue
         normalized[key] = _validate_setting(key, value)
 
@@ -927,6 +938,231 @@ def admin_cancel_job(job_id: str) -> dict:
     if job is None:
         raise AppError("作业不存在或已过期", 404, "JOB_NOT_FOUND")
     return {"ok": True, "job_id": job.job_id, "status": job.status}
+
+
+# ---------------------------------------------------------------------------
+# debug（模型调试页：运行状况 + 直接调用模型测试）
+# ---------------------------------------------------------------------------
+_DEBUG_USER = {"id": None, "name": "debug", "role": "admin", "source": "admin"}
+
+
+def _debug_model_rows(mgr: Any) -> List[Dict[str, Any]]:
+    """模型池状态 + 实时 worker 健康探测（不阻塞在慢 worker 上，timeout 0.8s）。"""
+    rows: List[Dict[str, Any]] = []
+    for item in mgr.status_list():
+        try:
+            healthy = bool(mgr.worker_healthy(item["key"]))
+        except Exception:  # noqa: BLE001
+            healthy = False
+        rows.append({**item, "worker_healthy": healthy})
+    return rows
+
+
+@router.get("/debug/status")
+def debug_status() -> dict:
+    """调试页运行状况：服务信息、模型池（含 worker 健康）、队列、硬件、共享算力、最近错误与关键配置。"""
+    mgr = _mgr()
+    counts = mgr.loaded_count()
+    now = time.time()
+    started_at = getattr(mgr, "_gateway_started_at", None)
+    try:
+        queue = job_manager.jobs.queue_snapshot()
+    except Exception:  # noqa: BLE001
+        queue = {"queued": 0, "running": 0, "pending_by_model": {}, "running_by_model": {}}
+    provider = provider_agent.agent.snapshot()
+    states = {s.spec.key: s.state for s in mgr.slots.values()}
+    states[catalog.FORWARD_MODEL.key] = mgr.forward_public().get("state", "idle")
+    try:
+        rec = hardware.recommendations(state_by_key=states)
+        hw = rec.get("device") or {}
+        runnable = rec.get("runnable_models") or []
+    except Exception:  # noqa: BLE001
+        hw, runnable = {}, []
+    try:
+        recent_errors = [
+            {"ts": e.get("ts"), "level": e.get("level"), "source": e.get("source"), "message": e.get("message")}
+            for e in store.list_events(limit=20, level="error")
+        ]
+    except Exception:  # noqa: BLE001
+        recent_errors = []
+    settings = runtime_config.public_settings()
+
+    return {
+        "ok": True,
+        "service": {
+            "name": "retrosyn-infer",
+            "version": config.VERSION,
+            "protocol_version": config.PROTOCOL_VERSION,
+            "started_at": started_at,
+            "uptime_s": round(max(0.0, now - started_at), 1) if started_at else 0.0,
+            "auth_required": bool(settings.get("api_key_required")),
+            "admin_token_required": admin_auth.password_configured(),
+        },
+        "models": _debug_model_rows(mgr),
+        "forward": mgr.forward_public(),
+        "model_counts": counts,
+        "default_model": mgr.default_model(),
+        "available_models": access_policy.local_models(),
+        "lazy_models": access_policy.lazy_models(),
+        "callable_models": access_policy.callable_models(),
+        "assigned_model": access_policy.assigned_model(),
+        "allow_model_switch": access_policy.allow_switch(),
+        "runnable_models": runnable,
+        "queue": queue,
+        "hardware": {
+            "cpu": hw.get("cpu") or {},
+            "memory": hw.get("memory") or {},
+            "gpu": hw.get("gpu"),
+            "gpu_vram_total_gb": hw.get("gpu_vram_total_gb", 0.0),
+            "gpu_vram_free_gb": hw.get("gpu_vram_free_gb", 0.0),
+            "hostname": hw.get("hostname", ""),
+        },
+        "provider": {
+            k: provider.get(k)
+            for k in ("status", "message", "online", "accepting", "enabled", "node_name", "busy", "busy_state", "accepting_reason")
+        },
+        "recent_errors": recent_errors,
+        "settings": {
+            "lazy_load": bool(settings.get("lazy_load")),
+            "idle_unload_s": int(settings.get("idle_unload_s") or 0),
+            "max_resident": int(settings.get("max_resident") or 3),
+            "memory_guard": bool(settings.get("memory_guard")),
+            "allow_model_switch": bool(settings.get("allow_model_switch")),
+            "api_key_required": bool(settings.get("api_key_required")),
+            "default_model": mgr.default_model(),
+        },
+    }
+
+
+@router.post("/debug/run")
+def debug_run(body: Optional[Dict[str, Any]] = None) -> dict:
+    """管理端直接调用任一模型做测试（同步返回，支持 predict / search / feasibility / forward）。
+
+    与对外 `/v1/infer` 的差异：
+    - 不走 API Key / 配额（管理后台已通过 admin_guard 鉴权），用量事件按用户 `debug`（source=admin）记录；
+    - 不要求 ready：模型未启动时在这里直接同步加载（不受 lazy_load 配置开关影响），加载失败给出清晰错误；
+    - 失败时返回结构化结果（不是抛错弹窗），方便调试页对照着看每一类错误。
+    """
+    from app.schemas.infer import MODES, infer_mode, normalize_params
+
+    body = dict(body or {})
+    mode = str(body.get("mode") or "").strip().lower()
+    if mode not in MODES:
+        mode = infer_mode(body)
+    try:
+        params, model, client_request_id = normalize_params(mode, body)
+    except AppError as exc:
+        return {"ok": False, "mode": mode, "error_code": exc.code, "error": exc.message,
+                "status": exc.status_code, "elapsed_ms": 0.0, "result": None}
+    mgr = _mgr()
+    started = time.time()
+    if mode in ("forward", "feasibility"):
+        preferred = model or catalog.FORWARD_MODEL.key
+        if preferred != catalog.FORWARD_MODEL.key:
+            return {
+                "ok": False, "mode": mode, "model": preferred,
+                "error_code": "MODEL_KIND_MISMATCH",
+                "error": f"mode={mode} 仅支持独立正向模型 {catalog.FORWARD_MODEL.key}，请切换到 forward_pistachio。",
+                "status": 400, "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+            }
+        model_key = catalog.FORWARD_MODEL.key
+    else:
+        model_key = str(model or "").strip() or mgr.default_model()
+        if model_key == catalog.FORWARD_MODEL.key:
+            return {
+                "ok": False, "mode": mode, "model": model_key, "error_code": "MODEL_KIND_MISMATCH",
+                "error": f"{catalog.FORWARD_MODEL.key} 是独立正向模型，不支持逆合成 {mode}；请改用 forward / feasibility 模式，或换用逆合成模型。",
+                "status": 400, "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+            }
+    if model_key not in mgr.slots:
+        return {
+            "ok": False, "mode": mode, "model": model_key, "error_code": "UNKNOWN_MODEL",
+            "error": f"未知模型：{model_key}（可选：{', '.join(catalog.reverse_keys())} / {catalog.FORWARD_MODEL.key}）",
+            "status": 400, "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+        }
+    slot = mgr.slots[model_key]
+    if not catalog.is_installed(slot.spec):
+        return {
+            "ok": False, "mode": mode, "model": model_key, "error_code": "MODEL_UNAVAILABLE",
+            "error": f"模型 {model_key} 未安装或模型目录不完整，请先到「安装模型」页安装权重。",
+            "status": 503, "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+        }
+    # 调试模式直接同步加载（不走 lazy_load 开关）：长时间阻塞在本次 HTTP 请求里，
+    # 前端对 /debug/run 使用了较大超时（600s）。
+    if not mgr.is_ready(model_key):
+        try:
+            mgr.load(model_key, reason="debug")
+        except AppError as exc:
+            return {
+                "ok": False, "mode": mode, "model": model_key, "error_code": exc.code,
+                "error": f"模型加载失败：{exc.message}", "status": exc.status_code,
+                "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+                "load_seconds": round(float(slot.load_seconds or 0.0), 1),
+            }
+    if mode in ("forward", "feasibility"):
+        try:
+            mgr.ensure_forward_ready(model_key, timeout=180.0)
+        except AppError as exc:
+            return {
+                "ok": False, "mode": mode, "model": catalog.FORWARD_MODEL.key, "error_code": exc.code,
+                "error": f"正向模型加载失败：{exc.message}", "status": exc.status_code,
+                "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+            }
+    # 入队并等待（source=admin 便于任务中心区分调试调用）
+    wait_s = 10.0
+    if mode == "search":
+        try:
+            wait_s = min(float(params.get("time_limit") or 120), 600.0) + 120.0
+        except (TypeError, ValueError):
+            wait_s = 240.0
+    else:
+        wait_s = 120.0
+    try:
+        job = job_manager.jobs.submit(
+            mode, params, model=model_key, source="admin", user=_DEBUG_USER,
+            client_request_id=client_request_id, wait=True,
+        )
+        job = job_manager.jobs.wait(job, timeout=wait_s)
+    except AppError as exc:
+        return {
+            "ok": False, "mode": mode, "model": model_key, "error_code": exc.code,
+            "error": exc.message, "status": exc.status_code,
+            "elapsed_ms": round((time.time() - started) * 1000.0, 1), "result": None,
+        }
+    elapsed_ms = round((time.time() - started) * 1000.0, 1)
+    load_seconds = round(float(slot.load_seconds or 0.0), 1)
+    queue_ms = round(max(0.0, (job.started_at - job.created_at)) * 1000.0, 1) if job.started_at else 0.0
+    call_ms = round(max(0.0, ((job.finished_at or time.time()) - (job.started_at or job.created_at))) * 1000.0, 1)
+    if job.status != "done":
+        if job.status in ("queued", "running"):
+            job_manager.jobs.cancel(job.job_id)
+        return {
+            "ok": False, "mode": mode, "model": job.model, "job_id": job.job_id,
+            "error_code": job.error_code or ("TIMEOUT" if job.status in ("queued", "running") else "JOB_FAILED"),
+            "error": (f"请求超时（>{int(wait_s)}s），已取消作业" if job.status in ("queued", "running")
+                      else (job.error or "执行失败")),
+            "status": 504 if job.status in ("queued", "running") else (503 if job.status == "failed" else 400),
+            "status_text": job.status,
+            "elapsed_ms": elapsed_ms, "call_ms": call_ms, "queue_ms": queue_ms,
+            "load_seconds": load_seconds, "result": None, "logs": job.logs[-10:],
+        }
+    result = job.result
+    if mode == "predict":
+        result_body: Any = {"model": job.model, "target": (result or {}).get("target", ""),
+                            "reactions": (result or {}).get("reactions", []),
+                            "results": (result or {}).get("results", [])}
+    elif isinstance(result, dict):
+        result_body = dict(result)
+        result_body.setdefault("model", job.model)
+    else:
+        result_body = {"model": job.model, "result": result}
+    slot_after = mgr.slots.get(job.model)
+    return {
+        "ok": True, "mode": mode, "model": job.model, "job_id": job.job_id,
+        "elapsed_ms": elapsed_ms, "call_ms": call_ms, "queue_ms": queue_ms,
+        "load_seconds": round(float(slot_after.load_seconds), 1) if slot_after else load_seconds,
+        "result": result_body,
+    }
 
 
 # ---------------------------------------------------------------------------

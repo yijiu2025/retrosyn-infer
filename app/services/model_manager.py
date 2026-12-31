@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 from app import config
 from app.errors import AppError
 from app.services import ascii_path, catalog, event_log, hardware, load_progress, runtime_config, runtime_info, worker_client
+from app.services.proc import child_python
 
 ROOT = config.ROOT
 STATE_DIR = config.data_dir() / "state"
@@ -356,9 +357,12 @@ class ModelManager:
                 env["RETROSIN_LOAD_MODEL"] = key
                 env["RETROSIN_LOAD_SESSION"] = f"{key}-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
                 load_progress.clear(key)
+                # 用 python.exe 而非网关自身的 pythonw：无控制台的 worker 里 loky 规范化
+                # 子进程会被系统终止（TerminatedWorkerError），见 proc.child_python 说明。
+                worker_py = child_python()
                 if slot.spec.tier == "forward":
                     cmd = [
-                        sys.executable,
+                        worker_py,
                         "-m",
                         "app.workers.forward_worker",
                         "--forward",
@@ -370,7 +374,7 @@ class ModelManager:
                     ]
                 else:
                     cmd = [
-                        sys.executable,
+                        worker_py,
                         "-m",
                         "app.workers.model_worker",
                         "--model",

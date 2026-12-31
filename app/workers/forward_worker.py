@@ -83,6 +83,13 @@ class ForwardHost:
         self.progress = 15.0
         self.phase = f"加载正向模型权重：{os.path.basename(self.path)}"
         self.progress = 88.0
+        # 防御：若 worker 以 pythonw 启动，把 loky 子进程解释器换成 python.exe
+        try:
+            from app.services.proc import fix_loky_executable
+
+            fix_loky_executable()
+        except Exception:  # noqa: BLE001
+            pass
         # Windows 上 loky 默认 8 个规范化子进程与规则子进程并存时偶发被系统终止，
         # 正向请求并发低，2 个进程足够且稳定（Web「设置 · 正向规范化子进程」可调整）。
         raw_canon = _boot_config_value("FORWARD_CANON_WORKERS")

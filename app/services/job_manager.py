@@ -136,6 +136,17 @@ class _ModelQueue:
                 self._low.append(job)
             self._cond.notify()
 
+    def pending_by_source(self) -> Dict[str, int]:
+        """按来源统计当前排队中（未被取走且未取消）的作业数，用于繁忙度/负载快照。"""
+        with self._cond:
+            out: Dict[str, int] = {}
+            for j in self._high + self._low:
+                if j.cancel_requested:
+                    continue
+                src = str(j.source or "local")
+                out[src] = out.get(src, 0) + 1
+            return out
+
     def pending_count(self) -> int:
         with self._cond:
             return len(self._high) + len(self._low)
@@ -194,6 +205,7 @@ class _ModelQueue:
                 self.jm._fail(job, f"{type(exc).__name__}: {exc}", "INTERNAL")  # noqa: SLF001
             finally:
                 self.mark_running(None)
+                self.jm._notify_change()  # noqa: SLF001
 
 
 class JobManager:
@@ -205,11 +217,22 @@ class JobManager:
         self._running: Dict[str, Optional[Job]] = {}
         self._prune_started = False
         self.preempt_hook: Optional[Callable[[Job], None]] = None
+        # 队列状态变化钩子（入队/开始/结束）：provider_agent 用它尽快上报繁忙度
+        self.change_hook: Optional[Callable[..., None]] = None
         # 社区作业今日统计计数（日结时间戳 + 计数），替代长期保留 Job 对象，避免内存只增不减
         self._comm_day = 0.0
         self._comm_stats: Dict[str, int] = {"claimed": 0, "done": 0, "failed": 0}
 
     # ------------------------------------------------------------------ 内部
+    def _notify_change(self) -> None:
+        hook = self.change_hook
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:  # noqa: BLE001 - 通知失败不影响主流程
+            pass
+
     def _set_running(self, model: str, job: Optional[Job]) -> None:
         with self._lock:
             self._running[model] = job
@@ -356,6 +379,10 @@ class JobManager:
             model_key = access.resolve_model(catalog.FORWARD_MODEL.key, kind=kind)
         elif kind == "forward":
             raise AppError("社区任务仅支持逆合成模型，不支持独立正向预测", 403, "MODEL_NOT_REGISTERED")
+        elif source == "admin":
+            # 管理后台调试调用：模型由 debug_run 在提交前同步加载（不受 lazy_load 开关影响），
+            # 不走对外 API 的「只允许已启动模型」限制，只为调试页服务。
+            model_key = preferred_model or model_manager.manager.default_model()
         elif source == "community":
             # 社区任务：云端派单按「运行中模型优先、懒加载兜底」；这里放通本节点可运行的模型，
             # 是否已加载与内存是否足够在 _execute 里统一判断（不够/加载失败走可重试上报）
@@ -426,6 +453,7 @@ class JobManager:
                 hook = self.preempt_hook
                 if hook:
                     threading.Thread(target=hook, args=(running,), daemon=True).start()
+        self._notify_change()
         return job
 
     def wait(self, job: Job, timeout: float) -> Job:
@@ -668,8 +696,48 @@ class JobManager:
         return False
 
     def _maybe_unload_after_community(self, job: Job) -> None:
-        """社区任务结束后的模型回收：没有后续同模型任务就卸载，防止长期占用。"""
+        """社区任务结束后的模型回收：没有后续同模型任务就卸载，防止长期占用。
+
+        卸载前留一个极短的可领取窗口（_UNLOAD_GRACE_S，配置项 provider_unload_grace_s）：
+        刚上报「运行中」的模型直接卸载，会让云端在心跳/领取的时间差里继续派发该模型的任务，
+        节点只能以 MODEL_NOT_READY 回队（多耗一次重试）；先在窗口内把「运行中/可接单」
+        刷新给云端，窗口结束后仍无后续任务再卸载。设为 0 则保持原先的立即卸载。
+        """
         model = job.model
+        try:
+            if not model or model == catalog.FORWARD_MODEL.key:
+                return
+            try:
+                grace = float(config.env_float("RETROSIN_PROVIDER_UNLOAD_GRACE_S", 20.0))
+            except Exception:  # noqa: BLE001
+                grace = 20.0
+            if grace > 0 and self._community_share_active():
+                # 已在执行线程内：先通知云端刷新（运行中模型清单 + 不再接单），延迟窗口后再卸载
+                self._notify_change()
+                timer = threading.Timer(
+                    grace,
+                    lambda: self._finish_unload_if_idle(model),
+                    name=f"community-unload-{model}",
+                )
+                timer.daemon = True
+                timer.start()
+                return
+            self._finish_unload_if_idle(model)
+        except Exception as exc:  # noqa: BLE001
+            event_log.log_event("warn", "model", f"社区任务后卸载模型 {model} 失败：{exc}")
+
+    def _community_share_active(self) -> bool:
+        """共享算力是否在线接单中（只有在向云端上报模型时才需要卸载宽限窗口）。"""
+        try:
+            from app.services import provider_agent
+
+            agent = provider_agent.agent
+            return bool(agent.status == "online" and getattr(agent, "_registered", False))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _finish_unload_if_idle(self, model: str) -> None:
+        """卸载前复查：期间若又来了同模型任务（本地优先或新领取的社区任务）则保留模型。"""
         try:
             if not model or model == catalog.FORWARD_MODEL.key:
                 return
@@ -679,16 +747,22 @@ class JobManager:
             slot = model_manager.manager.slots.get(model)
             if slot is None or slot.state != "ready" or slot.pid is None:
                 return
-            # 有在途任务（正在执行）不能卸载；本地任务优先，正在执行的本地任务绝不打断
-            if int(getattr(slot, "inflight", 0) or 0) > 0:
+            # 有在途任务（加载中/正在执行）不能卸载；本地任务优先，正在执行的本地任务绝不打断
+            if int(getattr(slot, "inflight", 0) or 0) > 0 or getattr(slot, "state", "") == "loading":
                 return
-            running = self._queues.get(model).running_job() if self._queues.get(model) else None
+            q = self._queues.get(model)
+            running = q.running_job() if q else None
             if running is not None and running.status == "running":
+                return
+            # 社区缓冲里有未开始的同模型任务时也不卸载（它会立刻用到该模型）
+            if q is not None and int(q.pending_by_source().get("community", 0) or 0) > 0:
                 return
             event_log.log_event("info", "model", f"社区任务完成且无后续任务，自动卸载模型 {model} 释放占用")
             model_manager.manager.unload(model)
         except Exception as exc:  # noqa: BLE001
             event_log.log_event("warn", "model", f"社区任务后卸载模型 {model} 失败：{exc}")
+        finally:
+            self._notify_change()
 
     # ------------------------------------------------------------------ 查询
     def get(self, job_id: str) -> Optional[Job]:
@@ -739,14 +813,51 @@ class JobManager:
             return sum(1 for j in self._jobs.values() if j.status == "queued")
 
     def queue_snapshot(self) -> Dict[str, Any]:
+        """队列快照：总数 + 每模型排队（本地/社区）+ 每模型执行中来源。
+
+        兼容旧字段 queued/running/pending_by_model/running_by_model；
+        新增按来源拆分（sync/api/admin 归本地，community 归社区），供繁忙度上报与后台展示。
+        """
         with self._lock:
             queues = list(self._queues.values())
-            running = {k: (v.job_id if v else None) for k, v in self._running.items()}
+            running_jobs = dict(self._running)
+        pending_by_model: Dict[str, int] = {}
+        local_pending = 0
+        community_pending = 0
+        by_model: Dict[str, Dict[str, int]] = {}
+        for q in queues:
+            pending_by_model[q.model] = q.pending_count()
+            srcs = q.pending_by_source()
+            loc = sum(v for k, v in srcs.items() if k != "community")
+            com = int(srcs.get("community", 0) or 0)
+            local_pending += loc
+            community_pending += com
+            if loc or com:
+                by_model[q.model] = {"local": loc, "community": com, "community_running": 0}
+        running_by_model: Dict[str, Optional[str]] = {
+            k: (v.job_id if v else None) for k, v in running_jobs.items()
+        }
+        local_running = 0
+        community_running = 0
+        for k, job in running_jobs.items():
+            if job is None:
+                continue
+            if job.source == "community":
+                community_running += 1
+                ent = by_model.setdefault(k, {"local": 0, "community": 0, "community_running": 0})
+                ent["community_running"] = ent.get("community_running", 0) + 1
+            else:
+                local_running += 1
         return {
             "queued": self.queued_count(),
             "running": self.running_count(),
-            "pending_by_model": {q.model: q.pending_count() for q in queues},
-            "running_by_model": running,
+            "pending_by_model": pending_by_model,
+            "running_by_model": running_by_model,
+            "local_pending": local_pending,
+            "community_pending": community_pending,
+            "local_running": local_running,
+            "community_running": community_running,
+            "queue_by_model": by_model,
         }
 
     def has_local_work(self) -> bool:

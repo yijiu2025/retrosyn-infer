@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 from app import config
 from app.errors import AppError
 from app.services import ascii_path, model_runtime
-from app.services.proc import no_window_kwargs
+from app.services.proc import child_python, no_window_kwargs
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "core"
@@ -113,7 +113,8 @@ def run_cli_search(job: Any, params: Dict[str, Any], model_key: str) -> Dict[str
     results_dir = _cli_dir() / job.job_id
     results_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
-        sys.executable,
+        # python.exe 而非网关自身的 pythonw：无控制台进程里 loky 规范化子进程会被系统终止
+        child_python(),
         "-m",
         "app.workers.cli_search_runner",
         "--smiles", str(params["smiles"]),

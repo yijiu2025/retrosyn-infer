@@ -8,7 +8,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 - 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 系统设置 / 日志等）
 - 权重不入库：仓库约 300 个源码文件，**不含 `runtime/`、`data/`、`models/`**，这三项首次使用时自动生成或由你放入
 
-> 版本口径：服务版本 **0.3.13**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
+> 版本口径：服务版本 **0.3.14**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
 
 ---
 
@@ -500,8 +500,9 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | **接入与开发** · 接入指南 | 三步接入：统一接口地址 + API Key + 模型，最小 curl 示例 |
 | **接入与开发** · Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
 | **接入与开发** · 接口文档 | 实时生成的完整参数、返回格式、错误码与可复制示例 |
+| **接入与开发** · 模型调试 | 选模型 + 模式（predict / search / feasibility / forward）同步测试，查看模型后端运行状况（服务与队列统计、模型池与 Worker 健康、运行环境与关键配置、最近错误、调试历史）；不受懒加载开关影响，跨模型切换测试 |
 | **账号与云端** · 账号与同步 | 云端账号登录与同步（可选） |
-| **账号与云端** · 算力共享 | Provider 模式（默认关闭）：填后台地址与 Token，可选注册上报的模型 |
+| **账号与云端** · 算力共享 | Provider 模式（默认关闭）：填后台地址与 Token，可选注册上报的模型；顶部 5 卡含**繁忙度**（空闲/本地任务优先/模型加载中/社区缓冲已满 + 进度条），「调度与负载」卡实时显示社区执行/排队、本地排队/执行、加载中模型、容量（并发 + 缓冲）与动态压力 effort 及每模型队列；节点配置含「社区任务排队缓冲」（0~8）；执行推理时自动上报繁忙度，云端据此在多设备间均衡派单 |
 | **系统** · 运行日志 | 实时事件日志（加载、调用、错误） |
 | **系统** · 系统设置 | 页内 3 个标签：**运行环境**（Python / PyTorch / 显卡三卡总览、设备码、**改回 CPU 版 / 安装 GPU 版**、**导入离线 GPU 包…**、环境修复、前往「安装模型」的入口）、**应用设置**（基础与目录 / 接入与安全 / 模型与资源 三组，含监听地址、端口、安全参数、上报开关，标注「重启生效 / 即时生效」）、**账号与反馈**（云端地址与「立即刷新」、管理密码、问题反馈与上报、更多设置入口）。进入页面先出骨架再分区落位（渐进加载），不再等最慢接口 |
 
@@ -728,4 +729,4 @@ The default install is CPU-only PyTorch (~193 MB download, ~2 GB installed). Wit
 
 There is no `.env` and no user-facing environment variables. All settings live in the admin UI and are stored in `data/infer.sqlite3` (table `kv`): listen address/port (default `127.0.0.1:8001`), models directory, worker port base, rule workers, public docs toggle, key rate/concurrency limits, anonymous reporting toggles, default model, preload list, lazy load, `max_resident`, memory guard, model switch permission, provider (sharing) settings.
 
-> Version note: service version is **0.3.13** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).
+> Version note: service version is **0.3.14** (`app/config.py`), installer version is **0.4.0** (`scripts/bootstrap.py`).

@@ -1093,6 +1093,14 @@ class ModelHost:
         #    永远不出现。提前设上，加载全程 `model` 都有值、进度条才出得来。
         self.model_key = key
         _phase("import", "导入推理依赖（retrochimera / syntheseus）")
+        # 防御：若 worker 仍以 pythonw 启动，把 loky 子进程解释器换成 python.exe，
+        # 避免 Windows 下规范化子进程一启动就被系统终止（见 proc.fix_loky_executable）。
+        try:
+            from app.services.proc import fix_loky_executable
+
+            fix_loky_executable()
+        except Exception:  # noqa: BLE001
+            pass
         import torch
 
         if torch.cuda.is_available():

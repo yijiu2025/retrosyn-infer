@@ -13,11 +13,12 @@ import * as provider from '../pages/provider.js';
 import * as access from '../pages/access.js';
 import * as users from '../pages/users.js';
 import * as docs from '../pages/docs.js';
+import * as debug from '../pages/debug.js';
 import * as logs from '../pages/logs.js';
 import * as settings from '../pages/settings.js';
 
 setPages({
-  overview, usage, models, install, jobs, account, provider, access, users, docs, logs, settings
+  overview, usage, models, install, jobs, account, provider, access, users, docs, debug, logs, settings
 });
 
 let ssoHandler = null;

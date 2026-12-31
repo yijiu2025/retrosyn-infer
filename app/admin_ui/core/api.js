@@ -40,6 +40,11 @@ export async function api(path, options = {}) {
   const ctrl = new AbortController();
   const timeoutMs = options.timeoutMs || TIMEOUT_MS;
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  // 可选取消信号（调试页「停止本次请求」用）：外部 abort 时中止本次 fetch
+  if (options.signal) {
+    if (options.signal.aborted) ctrl.abort();
+    else options.signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  }
   let res;
   try {
     res = await fetch(path, {
@@ -49,7 +54,8 @@ export async function api(path, options = {}) {
       signal: ctrl.signal
     });
   } catch (e) {
-    const msg = e && e.name === 'AbortError' ? '请求超时，请检查本机模型服务' : ('无法连接模型服务（' + (e && e.message || e) + '）');
+    const cancelled = e && e.name === 'AbortError' && options.signal && options.signal.aborted;
+    const msg = cancelled ? '已取消请求' : (e && e.name === 'AbortError' ? '请求超时，请检查本机模型服务' : ('无法连接模型服务（' + (e && e.message || e) + '）'));
     throw new Error(msg);
   } finally {
     clearTimeout(timer);

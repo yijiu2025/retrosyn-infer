@@ -56,7 +56,7 @@ export function paint() {
       '<option value="' + s + '" ' + (f.status === s ? 'selected' : '') + '>' + (JOB_STATUS[s] ? JOB_STATUS[s].label : s) + '</option>').join('') + '</select>' +
     '<select id="jbKind" class="w-kind"><option value="">全部类型</option>' + ['predict', 'search', 'feasibility', 'forward'].map(s =>
       '<option value="' + s + '" ' + (f.kind === s ? 'selected' : '') + '>' + s + '</option>').join('') + '</select>' +
-    '<select id="jbSource" class="w-source" title="sync=同步调用 / api=异步作业 / community=社区任务"><option value="">全部来源</option>' + ['sync', 'api', 'community'].map(s =>
+    '<select id="jbSource" class="w-source" title="sync=同步调用 / api=异步作业 / community=社区任务 / admin=调试调用"><option value="">全部来源</option>' + ['sync', 'api', 'community', 'admin'].map(s =>
       '<option value="' + s + '" ' + (f.source === s ? 'selected' : '') + '>' + esc(SOURCE_LABEL[s] || s) + '</option>').join('') + '</select>' +
     '<button class="btn sm" id="jbApply">筛选</button></div></div>' +
     '<div class="table-wrap"><table class="tbl"><thead><tr><th>Job ID</th><th>类型</th><th>模型</th><th>来源</th><th>状态</th><th>进度</th><th class="num">调用耗时</th><th class="num">启动耗时</th><th>创建时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';

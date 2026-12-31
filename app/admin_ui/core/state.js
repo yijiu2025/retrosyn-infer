@@ -31,6 +31,9 @@ export const state = {
   settingsTab: 'env',
   docsTab: 'models',
   docsMode: 'search',
+  debugMode: 'predict',
+  debugModel: '',
+  debugHistory: [],
   _revealedKey: ''
 };
 
@@ -171,17 +174,17 @@ export async function loadPage() {
 }
 function scheduleRefresh(page) {
   if (state.logsPaused && page === 'logs') return;
-  const live = ['overview', 'models', 'provider', 'jobs', 'logs'];
+  const live = ['overview', 'models', 'provider', 'jobs', 'logs', 'debug'];
   if (!live.includes(page)) return;
   const anyLoading = ((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading');
-  const interval = page === 'logs' ? 8000 : (anyLoading ? 1200 : 5000);
+  const interval = page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000));
   state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
 }
 export async function silentRefresh() {
   const page = state.page;
   const fn = pages[page];
   if (!fn || !fn.silent) return;
-  const interval = page === 'logs' ? 8000 : (((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading') ? 1200 : 5000);
+  const interval = page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading') ? 1200 : 5000));
   const seq = (state.reqSeq[page] || 0) + 1;
   state.reqSeq[page] = seq;
   try {

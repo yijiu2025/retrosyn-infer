@@ -28,7 +28,8 @@ export function paint(ov) {
     '<div class="stat"><div class="stat-label">平均耗时（今日）</div><div class="stat-big">' + fmtMs(ut.avg_ms) + '</div>' +
       '<div class="stat-foot"><span>P95 <b>' + fmtMs(ut.p95_ms) + '</b></span><span>平均排队 <b>' + fmtMs(ut.avg_queue_ms) + '</b></span></div></div>' +
     '<div class="stat"><div class="stat-label">共享算力</div><div class="stat-big">' + (prov.enabled ? esc(provStat.label) : '未启用') + '</div>' +
-      '<div class="stat-foot"><span>节点 <b>' + esc(prov.node_name || '—') + '</b></span><span class="pill ' + (prov.online ? 'green' : '') + '">' + (prov.online ? '在线' : '仅本地') + '</span></div></div>' +
+      '<div class="stat-foot"><span>节点 <b>' + esc(prov.node_name || '—') + '</b></span><span class="pill ' + (prov.online ? 'green' : '') + '">' + (prov.online ? '在线' : '仅本地') + '</span>' +
+      (prov.enabled ? '<span class="pill ' + (prov.busy_state === 'busy' ? 'orange' : (prov.accepting ? 'green' : '')) + '">' + (prov.busy_state === 'busy' ? ('繁忙' + (prov.accepting_reason ? ' · ' + esc(prov.accepting_reason) : '')) : (prov.accepting ? '接单中' : '不接单')) + '</span>' : '') + '</div></div>' +
     '</div>';
 
   const modelRows = (ov.models || []).map(m => {
