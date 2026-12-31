@@ -1622,13 +1622,16 @@ def _pip_install_stream(py: Path, args: List[str], step_start: float, step_end: 
     若目标 Python 的 pip 不支持该参数（如旧版 pip / 特殊 venv 触发 argparse 退出码 2），
     自动退回不带进度条的调用，保证仍能安装成功。
     """
+    # 网络不稳（尤其海外镜像）时 pip 默认 15s 超时 / 5 次重试仍可能半途 ReadTimeout：
+    # 放宽到 timeout 60s、retries 5，避免 178MB 的 torch 轮子下载到 90% 才失败
+    net_args = ["--retries", "5", "--timeout", "60"]
     cmd = [str(py), "-m", "pip", "install", "--no-cache-dir", "--progress-bar", "raw",
-           "--no-warn-script-location", "--disable-pip-version-check"] + args
+           "--no-warn-script-location", "--disable-pip-version-check"] + net_args + args
     use_raw_bar = True
     if not _pip_supports_progress_bar(py):
         use_raw_bar = False
         cmd = [str(py), "-m", "pip", "install", "--no-cache-dir",
-               "--no-warn-script-location", "--disable-pip-version-check"] + args
+               "--no-warn-script-location", "--disable-pip-version-check"] + net_args + args
         log(label + "：当前 pip 不支持 --progress-bar，已切换为无进度条安装")
     log(label + "：" + " ".join(args[:6]) + (" ..." if len(args) > 6 else ""))
     env = _env_with_scripts(py)
@@ -1833,7 +1836,14 @@ def _find_torch_wheel_url(index_url: str, pkg: str, version: str,
             continue
         if not any(tag in fname for tag in tags):
             continue
-        if "macosx" in fname or "manylinux" in fname:
+        # 只排除「不是当前平台」的轮子：Windows/Linux 用不到 macosx；
+        # 注意 Linux 的 torch 轮子正是 manylinux*（此前无脑跳过 manylinux 导致 Linux 上
+        # 快速锁定永远失败、被迫回退 pip 直连单连接下载，速度慢且易 ReadTimeout）
+        if "macosx" in fname and not sys.platform.startswith("darwin"):
+            continue
+        if sys.platform.startswith("linux") and not ("manylinux" in fname or "linux" in fname):
+            continue
+        if sys.platform.startswith("win") and "manylinux" in fname:
             continue
         url = href
         if url.startswith("//"):
@@ -2595,6 +2605,17 @@ def install_deps(py: Path, mode: str, mirror: str, gpu: Dict[str, Any]) -> None:
         else:
             args = ["torch==2.2.2+cpu", "torchvision==0.17.2+cpu",
                     "--index-url", src, "--extra-index-url", dep_idx]
+        # 优先多线程分片下载（带进度与重试）；快速锁定失败时回退 pip 直连（进度条实时可见）
+        try:
+            files = pkg_thread_download(py, args, 46.0, 74.0, label)
+            if files:
+                # 本地已有全部轮子（含普通依赖），离线安装，不再访问网络
+                specs = [a for a in args if not a.startswith("-") and "==" in a]
+                pip_install(py, ["--no-index", "--find-links", str(BOOT_DIR / "wheels")] + specs,
+                            46.0, 74.0, label)
+                return
+        except Exception as exc:  # noqa: BLE001
+            log(label + "：多线程下载失败，回退 pip 直连：" + str(exc)[:160])
         pip_install(py, args, 46.0, 74.0, label)
 
     # 默认 auto：支持 GPU 时首选 CUDA 版；显式 cpu 时才装 CPU 版

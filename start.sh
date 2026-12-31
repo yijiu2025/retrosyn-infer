@@ -27,12 +27,27 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# 选择 Python：便携 runtime 优先；没有时用系统 Python，但必须 >= 3.7
+# （bootstrap.py / app 使用 `from __future__ import annotations`，3.6 及更老会直接 SyntaxError，
+#   此时继续自举便携 Python 3.10，不把老版本系统 Python 当启动解释器）
 PY=""
 if [ -x "$PWD/runtime/bin/python" ]; then
   PY="$PWD/runtime/bin/python"
 elif [ -x "$PWD/runtime/python" ]; then
   PY="$PWD/runtime/python"
 fi
+
+sys_python() {
+  local c
+  for c in python3 python; do
+    c="$(command -v "$c" 2>/dev/null || true)"
+    [ -n "$c" ] || continue
+    if "$c" -c "import sys;sys.exit(0 if sys.version_info >= (3,7) else 1)" >/dev/null 2>&1; then
+      printf '%s' "$c"; return 0
+    fi
+  done
+  return 1
+}
 
 port_of() {
   local candidate="$1"
@@ -44,7 +59,7 @@ PORT=8001
 if [ -n "$PY" ]; then
   PORT="$(port_of "$PY")"
 else
-  SYS_INIT="$(command -v python3 || command -v python || true)"
+  SYS_INIT="$(sys_python || true)"
   if [ -n "$SYS_INIT" ]; then
     PORT="$(port_of "$SYS_INIT")"
   fi
@@ -146,7 +161,7 @@ run_bootstrap() {
 # 没有便携 Python：优先用系统 Python 启动在线安装器（先展示确认页，点击「确定安装」后才下载）
 # 系统也没有 Python 时：尝试从 GitHub 下载便携 Python 到 runtime/ 自举，实现零前置依赖安装
 if [ -z "$PY" ]; then
-  SYS="$(command -v python3 || command -v python || true)"
+  SYS="$(sys_python || true)"
   if [ -z "$SYS" ]; then
     echo "[RetroSyn] 未检测到系统 Python，正在自举便携 Python 3.10..."
     mkdir -p data/bootstrap
@@ -184,7 +199,11 @@ if [ -z "$PY" ]; then
     fi
     mkdir -p "data/bootstrap/extract"
     tar -xzf "$ARCHIVE" -C "data/bootstrap/extract" || { echo "[RetroSyn] 便携 Python 解压失败"; exit 1; }
-    if [ -d "data/bootstrap/extract/python" ]; then
+    # python-build-standalone 的安装版压缩包根目录即 bin/lib/include/share，
+    # 必须放进 runtime/ 根而不是 runtime/python（否则 runtime/python 变成目录、后续找不到解释器）
+    if [ -x "data/bootstrap/extract/bin/python3" ] || [ -x "data/bootstrap/extract/bin/python" ]; then
+      mv "data/bootstrap/extract" runtime
+    elif [ -d "data/bootstrap/extract/python" ]; then
       mv "data/bootstrap/extract/python" runtime
     else
       mv "data/bootstrap/extract" runtime

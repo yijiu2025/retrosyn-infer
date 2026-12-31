@@ -1,4 +1,4 @@
-RetroSyn 模型服务 · 便携版 v0.3.13
+RetroSyn 模型服务 · 便携版 v0.3.15
 
 【启动】
   Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，
@@ -9,6 +9,8 @@ RetroSyn 模型服务 · 便携版 v0.3.13
   Linux / macOS：终端执行 ./start.sh（先 chmod +x start.sh scripts/*.sh），
   无桌面环境时不会尝试打开浏览器，请按终端提示的地址在浏览器访问，
   支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动。
+  Linux 需系统 Python ≥ 3.7 或能自举便携 Python 3.10（会自动下载 ~35MB 便携包）；
+  安装确认页打开后请保持页面/终端在，安装期间页面会轮询 /api/status 作为心跳。
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
@@ -40,6 +42,8 @@ RetroSyn 模型服务 · 便携版 v0.3.13
   把整个文件夹拷贝到目标电脑（若是 Windows 到 Windows，需要同架构 CUDA 驱动），
   双击 start.bat 即可；data/ 中的账号、Key、用量与配置会一并带走。
   若拷贝到 Linux，请删除 start.bat 并执行 ./start.sh。
+  便携 zip 保留了 start.sh 的可执行位，macOS/Linux 解压后可直接 ./start.sh，无需 chmod。
+  规则解析缓存 data/rule_cache/ 不随包分发，首次加载模型时自动重建（首次会多等约 30~120 秒）。
 
 【云端地址与更新】
   云端后端地址通过固定 GitHub endpoint.json 自动获取；服务器更换地址无需改本机配置。

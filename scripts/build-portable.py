@@ -143,6 +143,8 @@ RetroSyn 模型服务 · 便携版 v{version}
   无桌面环境时不会尝试打开浏览器，请按终端提示的地址在浏览器访问，
   支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动。
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
+  Linux 需系统 Python ≥ 3.7 或能自举便携 Python 3.10（会自动下载 ~35MB 便携包）；
+  安装确认页打开后请保持页面/终端在，安装期间页面会轮询 /api/status 作为心跳。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
 【Linux 固定模型目录与链接安装】
@@ -173,6 +175,8 @@ RetroSyn 模型服务 · 便携版 v{version}
   把整个文件夹拷贝到目标电脑（若是 Windows 到 Windows，需要同架构 CUDA 驱动），
   双击 start.bat 即可；data/ 中的账号、Key、用量与配置会一并带走。
   若拷贝到 Linux，请删除 start.bat 并执行 ./start.sh。
+  便携 zip 保留了 start.sh 的可执行位，macOS/Linux 解压后可直接 ./start.sh，无需 chmod。
+  规则解析缓存 data/rule_cache/ 不随包分发，首次加载模型时自动重建（首次会多等约 30~120 秒）。
 
 【云端地址与更新】
   云端后端地址通过固定 GitHub endpoint.json 自动获取；服务器更换地址无需改本机配置。
@@ -205,7 +209,13 @@ RetroSyn 模型服务 · 便携版 v{version}
             for item in out.rglob("*"):
                 if item.is_file():
                     # 更新包根必须是 app/main.py（self_update._apply_zip 校验），不能带顶层目录名
-                    zf.write(item, item.relative_to(out))
+                    # 保留可执行位：zipfile.write 会丢 unix 权限，macOS/Linux 解压后 ./start.sh 会 Permission denied
+                    arcname = item.relative_to(out).as_posix()
+                    zi = zipfile.ZipInfo.from_file(item, arcname)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    if item.suffix == ".sh":
+                        zi.external_attr = (0o100755 << 16)
+                    zf.writestr(zi, item.read_bytes())
         digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         print(f"已打包：{zip_path}")
         print(f"sha256={digest}")

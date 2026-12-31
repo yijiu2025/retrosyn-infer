@@ -116,6 +116,11 @@ chmod +x start.sh scripts/*.sh
 ```
 
 - 没有便携 Python 时会**自动自举**便携 Python 3.10 到 `runtime/`（多源测速：npmmirror 优先，失败自动回退 GitHub / ghproxy；需要 `curl` 或 `wget`）。
+  - 自举时优先用系统 `python3` / `python`（**要求 ≥ 3.7**；Anolis/CentOS 7 等自带的 Python 3.6 不支持 `from __future__ import annotations`，会自动忽略并继续下载便携 Python）。
+  - 自举包布局自动识别：`bin/python3` 存在时整目录作为 `runtime/`（python-build-standalone 安装版），`extract/python/` 存在时取内层目录，避免 `runtime/python` 被误建为目录导致 `Is a directory`。
+- **Linux 首次安装**：`bootstrap.py` 的 PyTorch 快速锁定会识别 `manylinux` 轮子（不再误跳过），安装 pip 依赖带 `--retries 5 --timeout 60`；torch 优先多线程分片下载到 `data/bootstrap/wheels/` 再 `--no-index --find-links` 离线安装，失败才回退 pip 直连。
+- **安装期间不要关闭安装确认页**：安装页会轮询 `/api/status` 当作心跳；脚本化/后台安装（无浏览器）时请保持页面打开或定时 `curl http://127.0.0.1:8001/api/status`，否则超过 `PAGE_ALIVE_TIMEOUT` 会被判定「用户关闭安装页面」而自动取消。
+- **zip 解压后的可执行位**：`build-portable.py` 生成的 zip 保留了 `*.sh` 的 unix 可执行位（`0o100755`），macOS/Linux 解压后可直接 `./start.sh`，不会 `Permission denied`。
 - 无桌面环境（服务器 / SSH / 容器）**不会**尝试拉浏览器，只打印安装确认页地址：`http://127.0.0.1:8001/`
 - 安装确认页的操作与 Windows 完全一致（点「确定安装」后才下载）。
 
@@ -551,10 +556,9 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 
 **Q11：如何验证安装流程而不污染真实环境？**
 ```bash
-scripts/test-install.bat            # 或 Linux: scripts/test-install.sh
-# 等价于：python scripts/bootstrap.py --rehearse --port 18081
+python scripts/bootstrap.py --rehearse --port 18081
 ```
-演练模式在 18081 端口跑同一套安装确认页，可依次测试「确认 → 选目录 → 确定安装 → 终止 → 清理残留 → 重新确认」，不会下载 Python/依赖，也不改真实 `runtime/` 与数据。
+演练模式在 18081 端口跑同一套安装确认页，可依次测试「确认 → 选目录 → 确定安装 → 终止 → 清理残留 → 重新确认」，不会下载 Python/依赖，也不改真实 `runtime/` 与数据。（原 `scripts/test-install.*` 快捷脚本已随仓库精简删除，直接调用上面的命令即可。）
 
 **Q12：离线机器能用吗？**
 先在**同架构**有网电脑上把安装跑完（生成 `runtime/` 与依赖），再把整个文件夹连同 `models/`、`data/` 一起拷过去；数据（密码、Key、用量、设置）都在 `data/infer.sqlite3` 里一并带走。Windows→Linux 需删掉 `start.bat` 用 `./start.sh`，且 `runtime/` 不通用（需在目标机重装）。
@@ -581,8 +585,8 @@ retrosyn-infer/
 │  ├─ download_model.py     # 模型权重下载 / 本地 zip 导入（分片断点续传 + MD5）
 │  ├─ build_rule_cache.py   # 预生成规则解析缓存
 │  ├─ reset-admin-password.py
-│  ├─ build-portable.py     # 生成单文件夹便携包
-│  └─ test-install.bat / .sh  # 安装流程演练
+│  ├─ build-portable.py     # 生成单文件夹便携包（zip 保留 *.sh 可执行位）
+│  └─ bootstrap.py --rehearse  # 安装流程演练（原 test-install 脚本已删除）
 ├─ app/
 │  ├─ main.py / config.py / launcher.py / tray.py
 │  ├─ admin_ui/             # /admin 管理后台静态页与脚本
