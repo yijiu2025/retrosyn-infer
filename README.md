@@ -5,6 +5,10 @@
 [![Python](https://img.shields.io/badge/Python-3.10-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Docker Pulls](https://img.shields.io/docker/pulls/qirly/retrosyn-infer)](https://hub.docker.com/r/qirly/retrosyn-infer)
 [![image](https://img.shields.io/badge/image-docker.io%2Fqirly%2Fretrosyn--infer-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/qirly/retrosyn-infer)
+[![Docs](https://github.com/yijiu2025/retrosyn-infer/actions/workflows/docs-pages.yml/badge.svg)](https://github.com/yijiu2025/retrosyn-infer/actions/workflows/docs-pages.yml)
+[![文档站](https://img.shields.io/badge/docs-yijiu2025.github.io%2Fretrosyn--infer-2f6feb)](https://yijiu2025.github.io/retrosyn-infer/)
+
+> 📖 **文档站**：<https://yijiu2025.github.io/retrosyn-infer/>（指南 / 参考 / 工程，VitePress 构建；本地 `npm run docs:dev`，配置见 `docs/.vitepress/config.mjs`）
 
 RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.env`、零环境变量配置，从 GitHub 拉取后双击脚本即可在线装好运行环境与依赖。
 
@@ -952,11 +956,11 @@ GitHub Actions builds the CPU image and publishes it to **both** registries on e
 | Docker Hub | `docker.io/qirly/retrosyn-infer:latest` / `:vX.Y.Z` / `:sha-<short>` |
 | GitHub Container Registry | `ghcr.io/yijiu2025/retrosyn-infer:latest` / `:vX.Y.Z` / `:sha-<short>` |
 
-Both are public and pull anonymously; full guide in [docs/DOCKER.md](docs/DOCKER.md).
+Both are public and pull anonymously; full guide in [docs/DOCKER.md](docs/DOCKER.md) and the [Docker guide](https://yijiu2025.github.io/retrosyn-infer/guide/docker.html) on the docs site (workflow details: [docs-publish](https://yijiu2025.github.io/retrosyn-infer/engineering/docker-publish.html)).
 
 #### 9. Sponsorship
 
-If this project helps you, feel free to buy the author a coffee (or open the [sponsorship page](https://yijiu2025.github.io/CoreFlow/payment.html) — same codes, easier to zoom on a phone):
+If this project helps you, feel free to buy the author a coffee (or open the [sponsorship page](https://yijiu2025.github.io/retrosyn-infer/payment.html) — same codes, easier to zoom on a phone):
 
 | WeChat Pay (scan to transfer) | Alipay |
 | --- | --- |
@@ -992,7 +996,7 @@ Every contribution is remembered.
 
 ## 14. 赞助支持与公众号
 
-如果这个项目帮到了你，欢迎请作者喝杯咖啡（也可以直接打开[赞助页](https://yijiu2025.github.io/CoreFlow/payment.html)，手机上更好放大）：
+如果这个项目帮到了你，欢迎请作者喝杯咖啡（也可以直接打开[赞助页](https://yijiu2025.github.io/retrosyn-infer/payment.html)，手机上更好放大）：
 
 | 微信收款码（扫码直接转账） | 支付宝 |
 | --- | --- |
