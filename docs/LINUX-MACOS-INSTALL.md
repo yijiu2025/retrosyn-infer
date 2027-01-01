@@ -119,6 +119,8 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 ./start.sh --install=direct --mode=cpu      # 直接装 CPU 版
 ```
 
+选 `2`（网页安装页）时，有图形桌面的系统（macOS / Linux 桌面 / Windows）会自动打开安装确认页；无桌面 / SSH / 容器只打印直达安装链接，手动用浏览器打开；加 `--no-open` 可禁止自动打开。安装进度在页面上实时刷新，**页面关闭会取消安装**（心跳检测）。
+
 无图形桌面 / SSH / 容器环境（交互终端）默认选项为 `1` 直接安装（不需要浏览器）；有桌面的交互终端默认 `2` 网页安装页；
 容器环境（即使非交互、无 TTY）自动选择直接安装，不需要人工在菜单里输入；
 非容器且非交互的环境（管道 / `nohup` / 无 TTY）不会弹菜单，默认走网页安装页；
@@ -168,6 +170,36 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 - 完整逐行日志在 `data/bootstrap/install.log`，pip 原始输出在 `data/bootstrap/bootstrap-py.log`，
   异常堆栈在 `data/bootstrap/bootstrap-py.error`
 - 中断了没关系：重新执行同一条命令会续装（已下载的 wheel 与便携 Python 会复用）
+
+### Linux 开机自启（systemd，可选）
+
+安装完成后同一条命令会自动把服务拉起来（桌面常驻 + 托盘；服务器/SSH 后台常驻），但不会自动注册开机自启；服务器需要开机自启时用 systemd 托管前台模式（推荐用 `--foreground --no-open`，日志进 journald）：
+
+```ini
+# /etc/systemd/system/retrosyn.service
+[Unit]
+Description=RetroSyn Infer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/retrosyn-infer
+ExecStart=/bin/bash /opt/retrosyn-infer/start.sh --foreground --no-open
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now retrosyn
+journalctl -u retrosyn -f
+```
+
+Docker 部署无需手写 systemd：用 `--restart unless-stopped`（compose 已默认）配合 `sudo systemctl enable --now docker` 即可开机自动拉起容器，见 [`DOCKER.md`](DOCKER.md)。
 
 ---
 

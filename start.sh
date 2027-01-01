@@ -383,6 +383,7 @@ run_install() {
       [ -n "$MIRROR" ] && set -- "$@" --mirror="$MIRROR"
       [ -n "$MODELS_DIR" ] && set -- "$@" --models-dir="$MODELS_DIR"
       [ -n "$AUTO" ] && set -- --auto "$@"
+      [ -n "$NO_OPEN" ] && set -- --no-open "$@"
       ;;
   esac
   run_bootstrap "$@"

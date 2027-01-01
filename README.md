@@ -141,6 +141,7 @@ docker build -t retrosyn-infer:local .
 - 容器内自动识别环境：**前台运行（日志直出 `docker logs`）、监听 `0.0.0.0`、不弹浏览器、不创建托盘图标**；`--background` / `--tray` 自动忽略。
 - 持久化：挂载 `/app/models`（模型权重）与 `/app/data`（管理密码、API Key、设置、日志）；首次启动按 `RETROSIN_AUTO_DOWNLOAD_MODELS` 自动下载模型，设为 `none` 可关闭并在后台「安装模型」页处理。
 - 镜像为 `linux/amd64` CPU 版，已预装全部依赖；宿主机浏览器访问 `http://127.0.0.1:8001/admin`。
+- 看进度 / 日志：`docker logs -f retrosyn-infer`（模型下载进度与启动日志直出）；`--restart unless-stopped`（compose 已默认）让容器在退出或宿主机重启后自动拉起。
 - 不构建镜像时，也可把源码挂载进任意 Linux 容器执行 `./start.sh --install=direct --mode=cpu --auto`，容器检测会自动选择直接安装 + 前台运行（见 `docs/DOCKER.md` 第 8 节）。
 
 ---

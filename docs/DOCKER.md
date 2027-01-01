@@ -54,6 +54,12 @@ docker compose ps
 docker compose logs -f
 ```
 
+### 2.3 查看进度、访问地址与自动运行
+
+- **看进度 / 日志**：`docker logs -f retrosyn-infer`。首次启动先自动下载模型，下载进度在日志中刷新（如 `uspto50k 12.3/271.7 MB 4.5% 2.1 MB/s`），完成后依次出现 `下载完成：…`、`校验 MD5 … 通过`、`[完成] uspto50k 已安装：…`、`启动配置：0.0.0.0:8001…`、`非回环监听：…`。容器内不需要也无法交互选择安装方式（依赖已预装）。
+- **Web 访问地址**：启动日志会打印 `http://127.0.0.1:8001/admin`（容器内端口 8001）以及容器环境提示；若用 `-p 8002:8001` 映射到其他宿主端口，宿主机改访问 `http://127.0.0.1:8002/admin`。
+- **自动运行**：镜像入口自动下载模型后前台启动网关，`docker run -d` 即后台常驻；`--restart unless-stopped`（compose 已默认）使容器异常退出或宿主机重启后自动拉起。宿主机重启后 Docker 服务需自启：`sudo systemctl enable --now docker`。停止 / 重启：`docker stop retrosyn-infer` / `docker restart retrosyn-infer`。
+
 ## 3. 容器内的自动行为
 
 容器入口 [`docker/entrypoint.sh`](../docker/entrypoint.sh) 与 `start.sh` / `app/envprobe.py` 会自动识别容器环境（`/.dockerenv`、`/run/.containerenv`、cgroup 标记或 `RETROSIN_CONTAINER=1`），无需手动指定参数：
@@ -62,7 +68,7 @@ docker compose logs -f
 | --- | --- |
 | 运行方式 | 前台运行，PID 1 为 Python（网关），标准输出直出 `docker logs`；`--background` / `--tray` 会被忽略（容器主进程必须保持前台） |
 | 监听地址 | 默认 `0.0.0.0:8001`，`docker run -p 8001:8001` 即可从宿主机访问（显式 `RETROSIN_HOST` / `--host` 优先） |
-| 浏览器 | 不尝试打开浏览器；启动日志直接打印宿主机访问地址与 `-p` 映射提示 |
+| 浏览器 | 不尝试打开浏览器；启动日志打印访问地址（容器内 8001）与容器环境提示，宿主机按映射端口访问 |
 | 托盘图标 | 不创建（容器无桌面会话）；有图形界面的系统才会显示托盘 / 菜单栏图标 |
 | 模型权重 | 首次启动自动下载 `RETROSIN_AUTO_DOWNLOAD_MODELS` 指定模型（默认 `uspto50k`，约 272 MB）；已安装的模型自动跳过 |
 | 数据目录 | `/app/data`（SQLite 设置、管理密码、API Key、日志） |

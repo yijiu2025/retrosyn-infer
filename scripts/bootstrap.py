@@ -4119,6 +4119,33 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, b'{"ok": true}', "application/json")
 
 
+def _desktop_gui() -> bool:
+    """当前是否为可拉起浏览器的图形桌面会话（容器 / SSH / 无 DISPLAY 的服务器为 False）。"""
+    try:
+        root = str(ROOT)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from app.envprobe import gui_session
+
+        return gui_session()
+    except Exception:  # noqa: BLE001
+        if sys.platform == "win32":
+            return True
+        if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
+            return False
+        if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+            return False
+        if sys.platform == "darwin":
+            return True
+        if sys.platform.startswith("linux"):
+            return bool(
+                os.environ.get("DISPLAY")
+                or os.environ.get("WAYLAND_DISPLAY")
+                or os.environ.get("XDG_CURRENT_DESKTOP")
+            )
+        return False
+
+
 def _wait_and_open(port: int, path: str = "/", timeout: float = 45.0) -> int:
     """等待本机端口就绪后打开浏览器，避免打开过早显示「无法访问」。"""
     import socket
@@ -4168,8 +4195,8 @@ def serve(open_browser: bool = True) -> None:
             raise SystemExit(42)
         raise
     log("安装进度页已打开：http://127.0.0.1:" + str(port))
-    # Windows 双击 start.bat 时自动打开安装确认页；Linux 无桌面只打印 URL
-    if sys.platform == "win32" and not REHEARSE and open_browser:
+    # 图形桌面（Windows / macOS / Linux 桌面）自动打开安装确认页；无桌面、SSH、容器只打印 URL
+    if not REHEARSE and open_browser and _desktop_gui():
         threading.Thread(target=_wait_and_open, args=(port, "/"), daemon=True).start()
 
     def _watch_page_closed() -> None:

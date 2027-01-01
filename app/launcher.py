@@ -409,6 +409,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         _open_admin_once(port)
     elif not loop:
         _log(f"非回环监听：请在浏览器访问 http://127.0.0.1:{port}/admin 或 http://{host}:{port}/admin")
+        if is_container():
+            _log(f"容器环境：不打开浏览器；请在宿主机访问 http://127.0.0.1:<映射端口>/admin（容器内监听 {port}）")
     _serve(host, port, tray=False)
 
 

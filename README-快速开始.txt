@@ -56,6 +56,8 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   或仓库根目录：docker compose pull && docker compose up -d
   · 容器内自动：前台运行（日志 docker logs）、监听 0.0.0.0、不弹浏览器、不建托盘；
     首次启动自动下载 uspto50k 权重（RETROSIN_AUTO_DOWNLOAD_MODELS=none 可关闭）
+  · 看进度 / 日志：docker logs -f retrosyn-infer（模型下载进度与启动日志直出）；
+    --restart unless-stopped（compose 已默认）使容器退出或宿主重启后自动拉起
   · 挂载 /app/models（权重）与 /app/data（密码、Key、设置、日志）；宿主机访问 http://127.0.0.1:8001/admin
   · 本地构建：docker build -t retrosyn-infer:local .
   · 详细说明（环境变量、离线权重、远程访问、故障排查）：docs/DOCKER.md
@@ -98,7 +100,7 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   检测到需要安装时，Linux / macOS 交互终端会直接让你选（10 秒不输入默认 2；
   无图形桌面 / SSH / 容器环境默认 1 直接安装，不需要浏览器）：
     1) 直接安装   当前终端直接装，实时显示百分比/步骤/下载文件，无需浏览器（服务器 / SSH 推荐）
-    2) 网页安装页 启动安装确认页，在浏览器里点「确定安装」后装
+    2) 网页安装页 启动安装确认页，在浏览器里点「确定安装」后装（有图形桌面时自动打开，无桌面/SSH 只打印链接）
     3) 进管理后台 先只装最小网关依赖（约 60MB），进后台后在「设置 → 运行环境」补装
   选了「直接安装」后还会接着问 PyTorch 版本（10 秒不输入默认 1 自动）：
     1) 自动（推荐） 有可用 NVIDIA GPU 就装 GPU 版（CUDA 12.1，约 2.3GB），否则 CPU 版（约 143MB）
