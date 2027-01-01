@@ -88,7 +88,7 @@ function openCloudLogin() {
 
 function showDefaultKeyModal(key) {
   openModal('默认 API Key 已创建',
-    '<p class="row"><span class="grow">管理密码已生效。已自动创建一把默认 API Key（仅展示这一次），可直接填到客户端；也可在「Key 管理中心」随时新建或轮换。</span></p>' +
+    '<p class="row"><span class="grow">已创建默认 API Key（仅显示这一次），请复制保存。</span></p>' +
     '<div class="key-reveal"><div class="grow"><code>' + esc(key) + '</code></div><button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '<span>复制</span></button></div>' +
     '<div class="small muted">调用记录会按 Key 计入「用量统计」。</div>',
     '<button class="btn primary" data-nav="users">前往 Key 管理中心</button>');

@@ -35,7 +35,7 @@ async function toggleAutoSync(enabled) {
 }
 
 export function logoutCloud() {
-  confirmDialog('退出云端账号', '退出后本机将切换为仅本地模式，云端同步停止，服务端节点共享与托管令牌同步撤销。本地推理与 API Key 不受影响。', '确认退出', true, async () => {
+  confirmDialog('退出云端账号', '退出后停止云端同步并撤销节点凭证；本地推理与 API Key 不受影响。', '确认退出', true, async () => {
     const c = await api('/admin/api/cloud/logout', { method: 'POST' });
     state.cloud = c; updateCloudTopbar();
     toast('已退出云端账号', 'ok');
@@ -103,11 +103,11 @@ function loggedOutHtml(c) {
       (version ? '<div class="ac-ver">v' + esc(version) + '</div>' : '') +
     '</div>' +
     '<div class="ac-list">' +
-      rowHtml(labelHtml('本地推理', '模型、API Key 与用量统计全部保留在本机'), '<span class="pill green">正常可用</span>') +
-      rowHtml(labelHtml('云端记录', '算力贡献与积分不会记入任何账号'), '<span class="pill orange">不会归属</span>') +
-      rowHtml(labelHtml('本机设备码', '把设备码发给开发者即可检索该设备日志'),
+      rowHtml(labelHtml('本地推理', '模型与 Key 全部保留在本机'), '<span class="pill green">正常可用</span>') +
+      rowHtml(labelHtml('云端记录', '不计入任何账号'), '<span class="pill orange">不会归属</span>') +
+      rowHtml(labelHtml('本机设备码', '发给开发者可检索设备日志'),
         '<code class="mono">' + esc(c.device_code || '—') + '</code><button class="btn sm" data-ac="copy-device-code">' + icon('copy') + '<span>复制</span></button>') +
-      rowHtml(labelHtml('共享算力', '免登录也可共享（匿名，不计积分）；登录后自动换发账号凭证，贡献计入积分'),
+      rowHtml(labelHtml('共享算力', '免登录匿名共享，登录后计入积分'),
         '<button class="btn sm ghost" data-nav="provider">算力共享 ' + icon('arrow') + '</button>') +
     '</div>';
 }
@@ -159,7 +159,7 @@ function loggedInHtml(c) {
         c.provider_bound ? '<span class="pill green">自动绑定</span>' : (c.provider_anonymous ? '<span class="pill">匿名共享</span>' : '<span class="pill orange">未绑定</span>')) +
     '</div>' +
     '<div class="ac-list">' +
-      rowHtml(labelHtml('设备码', '同一账号可部署多台模型服务，登录即按设备码自动归属'),
+      rowHtml(labelHtml('设备码', '登录时按设备码自动归属'),
         '<code class="mono">' + esc(c.device_code || '—') + '</code><button class="btn sm" data-ac="copy-device-code">' + icon('copy') + '<span>复制</span></button>') +
       rowHtml(labelHtml('归属状态', ''), ownerTag) +
       rowHtml(labelHtml('我的设备', devices.length
@@ -170,7 +170,7 @@ function loggedInHtml(c) {
     '</div>' +
     '<div class="ac-list">' +
       rowHtml(labelHtml('节点 ID', '登录后由系统自动签发并绑定'), '<span class="mono small">' + esc(c.node_public_id || (c.logged_in ? '签发中…' : '登录后自动签发')) + '</span>') +
-      rowHtml(labelHtml('绑定方式', ''), '<span class="small">' + (c.provider_bound_mode === 'managed' ? '由登录流程自动签发并绑定，贡献计入积分' : (c.provider_bound_mode === 'anonymous' ? '匿名共享中：登录后自动换发账号凭证，贡献计入积分' : '登录后自动签发，贡献计入积分')) + '</span>') +
+      rowHtml(labelHtml('绑定方式', ''), '<span class="small">' + (c.provider_bound_mode === 'managed' ? '自动签发并绑定' : (c.provider_bound_mode === 'anonymous' ? '匿名共享，登录后计入积分' : '登录后自动签发')) + '</span>') +
       rowHtml(labelHtml('云端节点', ''), providers.length
         ? providers.map(p => '<span class="pill ' + (p.status === 'online' ? 'green' : '') + '">' + esc(p.name || p.publicId) + ' · ' + esc(p.status || 'offline') + '</span>').join(' ')
         : '<span class="small muted">暂无节点</span>') +

@@ -330,15 +330,13 @@ ERROR_CODES: List[Dict[str, str]] = [
     {"code": "504 TIMEOUT", "desc": "同步请求等待超时，作业已取消"},
 ]
 
-AUTH_NOTE = (
-    "本地直连 POST /v1/* 必须携带 API Key（Authorization: Bearer <API Key> 或 X-API-Key）；"
-    "可在管理后台「Key 管理中心」创建/停用 Key 并查看按 Key 用量。"
-    "共享算力节点不是用户调用方：节点用自签发节点令牌（nsk_ / 匿名 nsk_anon_，由云端登录流程或匿名节点接口签发）"
-    "主动轮询 /api/retrosyn/v1/provider/* 领取任务、上报进度与结果，不需要本地 API Key，也不占用 Key 配额；"
-    "与云端账号相关凭据一律通过主动登录获取，不在本地填写。"
-    "本地发布的 API Key 可选启用独立「Key 积分」（管理后台 Key 管理页开关，默认关闭）：开启后余额为 0 即拒绝调用（402 INSUFFICIENT_CREDITS），"
-    "仅本地 Key 生效，云端账号积分不计入、不互通；设备令牌、本机匿名、管理调试与社区任务不计费。"
-)
+# 管理后台「API 使用文档」顶部摘要：一句话讲清，详细规则按需展开（见 auth.rules）
+AUTH_NOTE = "本地调用需带 API Key；共享算力节点用自动签发的节点令牌，不需要 API Key。"
+AUTH_RULES = [
+    "本地调用需带 Authorization: Bearer <API Key> 或 X-API-Key，在「Key 管理」创建与停用。",
+    "共享算力用自动签发的节点令牌（nsk_ / nsk_anon_）领取任务并上报，不占 Key 配额。",
+    "Key 积分（可选）仅本地 Key 计费，余额为 0 拒绝调用（402）；云端积分不互通，调试 / 社区任务不计费。",
+]
 
 
 
@@ -438,10 +436,11 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
                 "enabled": bool(runtime_config.get("key_credit_enabled")),
                 "cost": int(runtime_config.get("key_credit_cost") or 0),
                 "unit": "积分/次",
-                "note": "仅本地发布的 API Key 计费；云端账号积分不计入、不互通；可在管理后台「Key 管理」充值/扣减并查看流水",
+                "note": "仅本地 Key 生效，与云端积分不互通",
             },
             "note": AUTH_NOTE,
-            "provider_note": "共享算力节点使用自签发节点令牌（nsk_ / 匿名 nsk_anon_），经 /api/retrosyn/v1/provider/register|heartbeat|claim|jobs/:id/progress|result|fail|release 主动轮询与上报，不需要本地 API Key",
+            "rules": AUTH_RULES,
+            "provider_note": "节点令牌自动签发，无需本地 API Key",
         },
         "default_model": default,
         "allow_model_switch": access_policy.allow_switch(),

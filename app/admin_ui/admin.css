@@ -947,6 +947,11 @@ table.md-tbl tr.md-sec-row .pill { padding: 1px 7px; font-size: 11px; margin-rig
 .doc-mode-hint b { color: var(--text); font-weight: 500; }
 .doc-mode-hint .pill { padding: 1px 9px; font-size: 11px; }
 .doc-inline-hint { margin: 2px 0 12px; line-height: 1.6; }
+/* API 文档顶部：鉴权/计费细则默认收起，避免概览被大段文字占满 */
+.doc-auth-more { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-2); font-size: var(--fs-sm); color: var(--text-2); }
+.doc-auth-more summary { cursor: pointer; color: var(--primary); user-select: none; }
+.doc-auth-more ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.7; }
+.doc-auth-more li + li { margin-top: 3px; }
 
 /* ---------- 账号中心（苹果设置式） ---------- */
 .ac-profile { text-align: center; padding: 26px 20px 22px; }
@@ -1378,7 +1383,7 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 .pv-stats .stat-big .pill { font-size: 13px; }
 
 /* ---------- 关于页（v0.6.11）：品牌卡 + 更新状态行 + 自动更新开关 + 外链按钮 + Star 横幅 ---------- */
-.ab-wrap { max-width: 620px; }
+.ab-wrap { max-width: 680px; }
 .ab-hero {
   display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
   padding: 18px 20px; margin-bottom: var(--sp-2);
@@ -1401,8 +1406,7 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 .ab-update-btn {
   min-height: 36px; padding: 8px 16px; border-radius: 10px; font-weight: 500; font-size: var(--fs-base);
 }
-.ab-update-btn.primary { box-shadow: 0 2px 8px rgba(79, 110, 247, .26); }
-/* 发现新版本：橙色主按钮（与「极客风」对比：浅橙底 + 橙边 + 橙字；hover 转实心） */
+/* 发现新版本：橙色主按钮 */
 .ab-update-btn.ab-new {
   background: #e8452c; border-color: #e8452c; color: #fff;
   box-shadow: 0 2px 8px rgba(232, 69, 44, .3);
@@ -1421,7 +1425,7 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 .ab-ver-line .ab-ver-sep { width: 3px; height: 3px; border-radius: 50%; background: #c6cad2; flex: 0 0 3px; }
 .ab-ver-line .link-btn { font-size: var(--fs-sm); color: var(--primary); }
 
-/* 设置行列表（自动下载更新 / 项目信息 / 外链） */
+/* 设置行列表（自动下载更新 / 运行环境） */
 .ab-list {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
   margin-bottom: var(--sp-2); overflow: hidden;
@@ -1433,20 +1437,14 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 .ab-row:first-child { border-top: 0; }
 .ab-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 180px; flex-wrap: wrap; }
 .ab-row-label { font-size: var(--fs-base); color: var(--text); line-height: 1.45; }
-.ab-row-hint { width: 100%; font-size: var(--fs-sm); color: var(--muted); line-height: 1.5; word-break: break-word; }
-.ab-row-hint b { color: var(--text-2); font-weight: 500; }
 .ab-row-val { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex: 0 1 auto; min-width: 0; }
-.ab-row-val .small { line-height: 1.45; }
-.ab-row-val .mono { font-size: var(--fs-sm); color: var(--text-2); }
+.ab-row-val .small { line-height: 1.45; color: var(--text-2); }
 .ab-q {
   width: 18px; height: 18px; flex: 0 0 18px; border: 1px solid var(--border); border-radius: 50%;
   background: var(--panel-2); color: var(--muted); display: inline-flex; align-items: center; justify-content: center;
   font-size: 11px; line-height: 1; cursor: help; user-select: none; font-family: inherit;
 }
 .ab-q:hover { border-color: #cfd4dc; color: var(--text-2); }
-/* 自动更新「即将生效」的小提示（开启时显示在开关下方） */
-.ab-row-hint.ab-warn { color: var(--orange); }
-.ab-row-hint.ab-warn b { color: var(--orange); }
 
 /* 外链按钮行 */
 .ab-links {
@@ -1479,15 +1477,19 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 
 /* 关于页底部说明 */
 .ab-foot { margin-top: 4px; font-size: var(--fs-sm); color: var(--muted); line-height: 1.6; }
+.ab-foot a { color: var(--muted); }
+.ab-foot a:hover { color: var(--primary); }
 
 @media (max-width: 760px) {
   .ab-hero { padding: 14px 14px; }
   .ab-actions-main { width: 100%; }
   .ab-actions-main .btn { flex: 1 1 auto; justify-content: center; }
-  /* 窄屏：开关与标题同行靠右，说明文字独占整行，避免说明被挤成竖条 */
-  .ab-row { position: relative; padding: 11px 54px 11px 14px; }
-  .ab-row-main { flex: 1 1 100%; }
-  .ab-row-val { position: absolute; top: 11px; right: 14px; flex: 0 0 auto; justify-content: flex-end; }
+  .ab-row { padding: 11px 14px; flex-wrap: wrap; }
+  .ab-row-main { flex: 1 1 auto; }
+  .ab-row-val { flex: 0 0 auto; justify-content: flex-end; }
+  /* 窄屏开关行：开关与标题同行靠右 */
+  .ab-row-switch { position: relative; padding-right: 54px; }
+  .ab-row-switch .ab-row-val { position: absolute; top: 11px; right: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ab-update-btn { transition: none; }

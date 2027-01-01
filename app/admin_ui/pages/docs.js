@@ -98,16 +98,18 @@ export function paint(data) {
     '<div class="doc-entry"><code class="endpoint-chip" title="' + esc(endpointUrl || 'POST /') + '">' +
     '<span class="endpoint-method">POST</span>' +
     (endpointUrl ? '<span class="endpoint-url-text">' + esc(endpointUrl) + '</span>' : '<span>/</span>') + '</code>' +
-    '<span class="small muted">本地接入地址 · 同一个入口，按 <code>action</code> 参数选择服务</span>' +
+    '<span class="small muted">统一入口，按 <code>action</code> 选择服务</span>' +
     '<button class="btn primary sm" data-doc-copy="curl_infer">' + icon('copy') + '<span>复制 cURL 示例</span></button></div><div class="sep"></div>' +
-    '<div class="kv small"><span class="k">鉴权方式</span><span class="mono">' + esc(auth.header || '无需鉴权') + ' / ' + esc(auth.alt_header || '—') + '</span>' +
+    '<div class="kv small"><span class="k">鉴权方式</span><span class="mono">' + (auth.required ? esc(auth.header || '需 API Key') + ' / ' + esc(auth.alt_header || '—') : '免鉴权') + '</span>' +
     '<span class="k">默认模型</span><span><code class="api-code">' + esc(d.default_model || '—') + '</code> · 允许切换：' + (d.allow_model_switch ? '是' : '否') + '</span>' +
     '<span class="k">模型可用性</span><span>已就绪 <code>' + ((d.available_models || []).join(' / ') || '无') + '</code>' +
-      ((d.lazy_models || []).length ? ' · 可懒加载 <code>' + esc((d.lazy_models || []).join(' / ')) + '</code>' : '') +
-      ' · ' + ((d.auth && d.auth.note) ? esc(d.auth.note) : '') + '</span>' +
+      ((d.lazy_models || []).length ? ' · 可懒加载 <code>' + esc((d.lazy_models || []).join(' / ')) + '</code>' : '') + '</span>' +
     (d.auth && d.auth.provider_note ? '<span class="k">共享算力</span><span>' + esc(d.auth.provider_note) + '</span>' : '') +
     '<span class="k">当前设备</span><span>' + esc(d.device_summary || '—') + '</span>' +
-    '<span class="k">相关入口</span><span><button class="link-btn" data-doc-nav="users">Key 管理中心</button> · <button class="link-btn" data-doc-nav="usage">用量管理</button> · <button class="link-btn" data-doc-nav="access">接入指南</button></span></div></div>');
+    '<span class="k">相关入口</span><span><button class="link-btn" data-doc-nav="users">Key 管理</button> · <button class="link-btn" data-doc-nav="usage">用量管理</button> · <button class="link-btn" data-doc-nav="access">接入指南</button></span></div>' +
+    (auth.rules && auth.rules.length ? '<details class="doc-auth-more"><summary>鉴权与计费说明</summary><ul>' +
+      auth.rules.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul></details>' : '') +
+    '</div>');
 
   paintZone('#docNav', '<div class="doc-tabs">' + DOC_TABS.map(t =>
     '<button class="doc-tab ' + (state.docsTab === t[0] ? 'active' : '') + '" data-doc-tab="' + t[0] + '">' + t[1] + '</button>'
@@ -133,7 +135,7 @@ export function paint(data) {
       '<span class="pill">适用模型 ' + esc(activeMode.default_model || '—') + '</span></div></div>' +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>字段</th><th>类型</th><th>默认值</th><th>取值约束</th><th>说明</th></tr></thead><tbody>' +
       (activeMode.params || []).map(p => '<tr><td class="mono"><b>' + esc(p.name) + '</b></td><td class="mono small">' + esc(p.type) + '</td><td>' + docDefaultCell(p) + '</td><td class="small">' + esc(docParamCell(p)) + '</td><td>' + esc(p.desc) + '</td></tr>').join('') +
-      '</tbody></table></div><div class="sep"></div><div class="small muted">顶层信封：<code>action</code>（默认 infer）、<code>mode</code>、<code>model</code>、<code>client_request_id</code>（幂等去重）；异步作业用 <code>action=jobs</code>。所有服务均走同一个 <code>POST ' + esc(endpointUrl || '/') + '</code>，仅通过参数区分。</div></div>';
+      '</tbody></table></div><div class="sep"></div><div class="small muted">顶层字段：<code>action</code>（默认 infer）、<code>mode</code>、<code>model</code>、<code>client_request_id</code>（幂等去重）；异步用 <code>action=jobs</code>。</div></div>';
   } else if (state.docsTab === 'response') {
     const env = d.envelope || {};
     body = '<div class="card"><div class="card-head"><h3 class="card-title">统一响应信封</h3></div><div class="table-wrap"><table class="tbl"><thead><tr><th>字段</th><th>说明</th></tr></thead><tbody>' +
@@ -150,7 +152,7 @@ export function paint(data) {
       '<div class="sep"></div><div class="small muted">SSE：<code>action=job/events</code> + <code>job_id</code> 推送 snapshot / progress / log / done|failed|cancelled，支持 <code>Last-Event-ID</code> 续传。</div></div>';
   } else if (state.docsTab === 'endpoints') {
     body = '<div class="card"><div class="card-head"><h3 class="card-title">唯一接口与服务参数</h3><span class="card-sub">' + esc(endpointUrl || 'POST /') + '（所有服务共用）</span></div>' +
-      '<div class="small muted doc-inline-hint">所有服务通过同一个 <code>POST ' + esc(endpointUrl || '/') + '</code> 调用，请求体用 <code>action</code> 参数选择服务；其余参数随服务变化，无需记忆多个地址。</div>' +
+      '<div class="small muted doc-inline-hint">用 <code>action</code> 参数选择服务，其余参数随服务变化。</div>' +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>action 参数</th><th>API Key</th><th>说明</th></tr></thead><tbody>' +
       (d.actions || []).map(ep => '<tr><td class="mono"><b>' + esc(ep.action) + '</b></td><td>' + esc(ep.auth) + '</td><td>' + esc(ep.desc) + '</td></tr>').join('') +
       '</tbody></table></div></div>';

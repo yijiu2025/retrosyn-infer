@@ -272,7 +272,7 @@ export function updateCloudNotice() {
   el.innerHTML = icon('cloud') +
     '<div class="cloud-notice-text">' +
       '<b class="cloud-notice-title">未登录云端账号</b>' +
-      '<span class="cloud-notice-desc">当前未登录：本地推理、Key 与用量统计正常可用；可直接开启共享算力（匿名提供，不归属账号、不计积分），登录后自动换发账号凭证，贡献与积分计入账号。</span>' +
+      '<span class="cloud-notice-desc">本地推理与 Key 正常可用；登录后可同步积分与贡献。</span>' +
     '</div>' +
     '<div class="cloud-notice-actions">' +
       '<button class="btn primary sm" data-global="cloud-login">登录云端账号</button>' +

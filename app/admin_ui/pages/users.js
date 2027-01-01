@@ -53,8 +53,8 @@ export function paint(data) {
       '<button class="btn ghost sm" data-nav="usage">查看用量明细 ' + icon('arrow') + '</button>' +
       '<button class="btn primary" id="uNew">' + icon('plus') + '<span>新建 API Key</span></button></div></div>' + reveal +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>名称 / 密钥</th><th>状态</th><th class="num">每日配额</th><th class="num">Key 积分</th><th>今日用量</th><th class="num">累计请求</th><th class="num">今日成功</th><th>最近使用</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-      '<div class="card-foot small muted">Key 积分是本地独立积分：开启后仅本地发布的 API Key 调用按次扣分，余额为 0 拒绝调用；云端账号积分不计入、不互通，设备令牌 / 本机匿名 / 调试 / 社区任务不计费。' +
-      (creditOn ? ' 当前每次成功调用扣 ' + creditCost + ' 分。<button class="btn sm ghost" id="setKeyCreditCost">修改扣分</button>' : '') + '</div></div>';
+      '<div class="card-foot small muted">Key 积分仅本地 Key 有效，与云端积分不互通；调试 / 社区任务不计费。' +
+      (creditOn ? ' 每次成功调用扣 ' + creditCost + ' 分。<button class="btn sm ghost" id="setKeyCreditCost">修改扣分</button>' : '') + '</div></div>';
 
   $('#keyRevealedClose')?.addEventListener('click', () => { state._revealedKey = ''; paint(data); });
   $('#uNew').addEventListener('click', () => openNewUserModal());
@@ -70,8 +70,8 @@ export function paint(data) {
   });
   $('#toggleKeyCredit')?.addEventListener('click', () => {
     const msg = creditOn
-      ? '关闭后本地 API Key 不再扣积分、余额为 0 也可继续调用（已充值的积分保留，重新开启后继续生效）。确定关闭？'
-      : '开启后每次成功的本地 Key 调用扣 ' + creditCost + ' 分，余额为 0 时拒绝调用（只影响本地 API Key，云端账号积分不计入）。确定开启？';
+      ? '关闭后本地 Key 不再扣积分，余额为 0 也可调用（已充值积分保留）。确定关闭？'
+      : '开启后本地 Key 每次成功调用扣 ' + creditCost + ' 分，余额为 0 拒绝调用。确定开启？';
     confirmDialog(creditOn ? '关闭 Key 积分' : '开启 Key 积分', msg, '确定', false, async () => {
       await api('/admin/api/settings', { method: 'PUT', body: { key_credit_enabled: !creditOn } });
       toast(creditOn ? '已关闭 Key 积分' : '已开启 Key 积分', 'ok');
@@ -124,7 +124,7 @@ function openCreditModal(id, name, balance) {
   openModal('Key 积分充值 · ' + name,
     '<div class="field"><label for="crAmount">积分数量（正数 = 充值，负数 = 扣减）</label><input type="number" id="crAmount" step="1" min="-100000000" max="100000000" value="100" placeholder="例如 1000"></div>' +
     '<div class="field"><label for="crNote">备注（可选，写入积分流水）</label><input type="text" id="crNote" maxlength="200" placeholder="例如 月卡充值 / 活动赠送"></div>' +
-    '<p class="small muted">当前余额：<b>' + fmtInt(balance) + '</b> 积分。Key 积分仅本地有效，与云端账号积分互不相通。</p>',
+    '<p class="small muted">当前余额：<b>' + fmtInt(balance) + '</b> 积分（仅本地有效）</p>',
     '<button class="btn" data-modal-close>取消</button><button class="btn primary" id="crSubmit">确认</button>');
   $('#crSubmit').addEventListener('click', async () => {
     const raw = $('#crAmount').value.trim();

@@ -39,13 +39,13 @@ const ERROR_HINTS = {
   MISSING_STEPS: 'feasibility 需要 steps，或同时填写产物与前体 SMILES。',
   BAD_STEPS: 'steps 需要是对象数组，每步包含 product 与 reactants。',
   BAD_PARAM: '有参数取值不合法，请检查数字或 JSON 格式。',
-  MODEL_LOAD_FAILED: '模型加载失败：请查看模型池中的错误信息、运行日志，或检查显存 / 内存是否充足。',
-  FORWARD_LOAD_FAILED: '正向模型加载失败：请查看模型池中 forward_pistachio 的错误信息。',
-  FORWARD_LOAD_TIMEOUT: '正向模型加载超时（>180 秒）：请稍后重试或查看模型池状态。',
-  TIMEOUT: '等待超时并已取消作业：可适当降低 time_limit / max_calls 后重试。',
-  JOB_FAILED: '作业执行失败：展开下方作业日志查看具体原因。',
+  MODEL_LOAD_FAILED: '模型加载失败：查看模型池错误或运行日志，检查显存 / 内存。',
+  FORWARD_LOAD_FAILED: '正向模型加载失败：查看模型池中 forward_pistachio 的错误。',
+  FORWARD_LOAD_TIMEOUT: '正向模型加载超时（>180 秒），请稍后重试。',
+  TIMEOUT: '等待超时并已取消作业：可减小 time_limit / max_calls 后重试。',
+  JOB_FAILED: '作业执行失败：展开下方作业日志查看原因。',
   INTERNAL: '服务内部错误：请查看运行日志。',
-  CANCELLED: '已停止等待本次响应。同步请求可能仍在后台执行，可在「任务中心」按来源「调试调用」查看或取消。',
+  CANCELLED: '已停止等待；同步请求可能仍在后台执行，可在「任务中心」查看或取消。',
   REQUEST_FAILED: '请求没有正常返回：请检查本机模型服务是否在线。'
 };
 
@@ -252,12 +252,12 @@ function modeFieldsHtml(mode) {
         '<div class="field"><label for="dbgCalls">调用上限 max_calls</label><input type="number" id="dbgCalls" min="5" max="400" step="5" value="60"></div>' +
       '</div>' +
       '<label class="switch dbg-switch"><input type="checkbox" id="dbgFwdFilter"><span class="track"></span>' +
-      '<span><b>正向模型过滤 use_forward_filter</b><br><span class="small muted">用 forward_pistachio 过滤候选反应并返回通过率；首次会自动加载正向模型</span></span></label>';
+      '<span><b>正向模型过滤 use_forward_filter</b><br><span class="small muted">用 forward_pistachio 过滤候选反应，首次自动加载</span></span></label>';
   }
   if (mode === 'feasibility') {
     return '<div class="field"><label for="dbgSteps">路线步骤 steps <span class="muted">（JSON 数组，可选）</span></label>' +
       '<textarea id="dbgSteps" spellcheck="false" placeholder="' + esc(STEPS_PLACEHOLDER) + '"></textarea>' +
-      '<div class="field-hint">每步一个对象：product（产物）+ reactants（前体数组）；steps 为空时改用下方的单步快捷填写</div></div>' +
+      '<div class="field-hint">每步含 product 与 reactants；留空则用下方快捷填写</div></div>' +
       '<div class="dbg-subhead">单步快捷填写（steps 为空时生效）</div>' +
       '<div class="field"><label for="dbgSmiles">产物 SMILES</label>' +
       '<input type="text" id="dbgSmiles" class="mono" spellcheck="false" autocomplete="off" placeholder="例如 CC(=O)Oc1ccccc1C(=O)O"></div>' +
@@ -779,7 +779,7 @@ function modelPoolHtml(d) {
   }).join('') : '<tr><td colspan="7"><div class="empty">暂无模型</div></td></tr>';
   return '<div class="card"><div class="card-head"><div><h3 class="card-title">模型池与 Worker 健康</h3>' +
     '<div class="card-sub">共 ' + models.length + ' 个模型 · 已就绪 ' + num(counts.loaded) + ' · 加载中 ' + num(counts.loading) + ' · 失败 ' + num(counts.failed) +
-    ' · Worker 列为实时探测结果；加载 / 卸载与「模型管理」页等效</div></div>' +
+    ' · 与「模型管理」等效，Worker 列实时探测</div></div>' +
     '<button class="btn sm ghost" data-nav="models">模型管理 ' + icon('arrow') + '</button></div>' +
     '<div class="table-wrap"><table class="tbl dbg-models"><thead><tr><th>模型</th><th>状态</th><th>Worker</th><th>启动耗时</th><th>上次耗时</th><th>最近使用</th><th>操作</th></tr></thead><tbody>' +
     rows + '</tbody></table></div></div>';

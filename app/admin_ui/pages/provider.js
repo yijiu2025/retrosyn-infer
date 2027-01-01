@@ -33,7 +33,7 @@ export function paint(data) {
 
   const banner = data.last_error
     ? '<div class="banner warn">' + esc(cleanMsg(data.message || data.last_error)) + '</div>'
-    : (data.status === 'unauthorized' ? '<div class="banner err">算力节点凭证已失效：会自动重新签发并重连（未登录为匿名凭证，登录后计入账号积分）；也可点击「重新绑定本机节点」立即修复。</div>' : '');
+    : (data.status === 'unauthorized' ? '<div class="banner err">节点凭证已失效，正在自动重签；可点「重新绑定本机节点」立即修复。</div>' : '');
 
   const activeHtml = activeList.length ? activeList.map(j =>
     '<tr><td class="mono small">' + esc(j.provider_job_id) + '</td><td>' + esc(j.kind) + '</td><td>' + esc(j.model) + '</td>' +
@@ -50,16 +50,11 @@ export function paint(data) {
   const loggedIn = !!cloud.logged_in;
   const boundMode = cloud.provider_bound_mode || 'none';
   const hasNode = !!(data.provider_bound || data.token_set || loggedIn);
-  // 节点凭证自动签发：未登录为匿名算力（不归属、不计积分），登录后自动换发账号节点凭证（计入积分）
+  // 节点凭证自动签发：未登录匿名不计积分，登录后计入账号积分
   const nodeStateText = !loggedIn
-    ? (boundMode === 'anonymous'
-      ? '当前未登录：匿名提供算力（不归属账号、不计积分）；登录云端账号后会自动换发账号节点凭证，贡献与积分计入该账号'
-      : '未登录也能开启共享算力：会自动签发匿名节点凭证（不归属账号、不计积分）；登录云端账号后自动换发账号节点凭证，贡献与积分计入该账号')
-    : (boundMode === 'managed'
-      ? '已由当前云端账号自动签发并绑定节点凭证，贡献与积分计入该账号'
-      : (boundMode === 'legacy_manual'
-        ? '检测到旧版手动令牌：重新登录云端账号后自动替换为账号签发的节点凭证'
-        : '已登录，开启共享算力后将自动签发并绑定节点凭证，贡献与积分计入该账号'));
+    ? (boundMode === 'anonymous' ? '匿名共享中，不计积分；登录后可计入积分。' : '开启后自动签发匿名凭证，不计积分。')
+    : (boundMode === 'managed' ? '已绑定当前账号，贡献计入积分。'
+      : (boundMode === 'legacy_manual' ? '旧版手动令牌，重新登录即自动替换。' : '开启后自动绑定当前账号并计入积分。'));
   const nodeStatePill = !loggedIn
     ? (boundMode === 'anonymous'
       ? '<span class="pill">匿名算力 · 不计积分</span>'
@@ -118,7 +113,7 @@ export function paint(data) {
       '<div class="stat"><div class="stat-label">最近心跳 / 接单</div><div class="stat-big">' + (data.last_heartbeat_at ? fmtAgo(data.last_heartbeat_at) : '—') + '</div><div class="stat-foot"><span>接单 <b>' + (data.last_claim_at ? fmtAgo(data.last_claim_at) : '—') + '</b></span><span>可接单 <b>' + (data.accepting ? '是' : '否') + '</b></span></div></div>' +
       '<div class="stat"><div class="stat-label">今日社区任务</div><div class="stat-big">' + num(today.claimed) + '<small>接单</small></div><div class="stat-foot"><span>完成 <b>' + num(today.done) + '</b></span><span>失败 <b>' + num(today.failed) + '</b></span></div></div></div>' +
     '<div class="card"><div class="card-head"><div><h3 class="card-title">调度与负载</h3>' +
-      '<div class="card-sub">执行推理（本地调用 / 模型加载 / 社区任务）时会实时上报繁忙度；云端据此把新任务优先派给更闲的节点</div></div>' +
+      '<div class="card-sub">繁忙度实时上报，云端优先派给空闲节点</div></div>' +
       '<span class="card-sub">动态压力 <b>' + num(busy.effort).toFixed(1) + '</b></span></div>' +
       '<div class="pv-load-grid">' +
         '<div class="pv-load-item"><span class="pv-load-k">接单状态</span><span class="pv-load-v">' + busyPill + '</span></div>' +
@@ -138,29 +133,26 @@ export function paint(data) {
       '<div class="pv-form">' +
         '<div class="pv-sec">' +
           '<div class="pv-sec-title">接入</div>' +
-          '<div class="pv-switch-row"><span class="pv-switch-main"><b>启用共享算力</b><span class="pv-switch-sub">默认开启；未登录自动申请匿名节点凭证（不计积分），登录后自动换发账号凭证（计入积分），后台地址跟随云端账号</span></span>' +
+          '<div class="pv-switch-row"><span class="pv-switch-main"><b>启用共享算力</b><span class="pv-switch-sub">默认开启，凭证自动签发</span></span>' +
             '<label class="switch"><input type="checkbox" id="pvEnabled"' + (enabled ? ' checked' : '') + '><span class="track"></span></label></div>' +
           '<div class="pv-field"><div class="pv-field-label"><span>节点凭证</span>' + nodeStatePill + '</div>' +
-            '<div class="pv-field-sub">' + esc(nodeStateText) +
+            '<div class="pv-field-sub">' + esc(nodeStateText) + '凭证自动签发，无需填写；节点主动领任务并上报，不占 API Key 配额。' +
             (!loggedIn ? ' <button class="btn sm" data-global="cloud-login">登录云端账号</button>' : '') + '</div></div>' +
-          '<div class="pv-field"><div class="pv-field-label"><span>绑定方式</span><span class="pill">自动</span></div>' +
-            '<div class="pv-field-sub">节点凭证由流程自动签发，不展示、不可手动填写：未登录为匿名算力（不归属、不计积分），登录后自动换发账号节点凭证（贡献计入积分）；关闭共享或退出登录会自动撤销。共享算力使用节点令牌而非本地 API Key：节点主动轮询领取任务，结果完成后主动上报，不需要本地 API Key。</div></div>' +
         '</div>' +
         '<div class="pv-sec">' +
           '<div class="pv-sec-title">节点</div>' +
           '<div class="pv-field"><div class="pv-field-label"><span>节点名称</span><span class="pill">系统分配</span></div>' +
-            '<div class="pv-field-value"><b>' + esc(data.node_name || '本机算力节点') + '</b></div>' +
-            '<div class="pv-field-sub">由系统统一分配（主机名），不支持自定义。</div></div>' +
-          '<div class="pv-switch-row"><span class="pv-switch-main"><b>仅空闲时接单</b><span class="pv-switch-sub">本机有推理任务时暂停领取社区任务</span></span>' +
+            '<div class="pv-field-value"><b>' + esc(data.node_name || '本机算力节点') + '</b></div></div>' +
+          '<div class="pv-switch-row"><span class="pv-switch-main"><b>仅空闲时接单</b><span class="pv-switch-sub">本机有任务时暂停接单</span></span>' +
             '<label class="switch"><input type="checkbox" id="pvIdleOnly"' + (data.idle_only ? ' checked' : '') + '><span class="track"></span></label></div>' +
           '<div class="field"><label for="pvMax">社区任务并发上限</label><input type="number" id="pvMax" min="1" max="2" value="' + num(Math.min(2, Math.max(1, num(data.max_concurrency) || 1))) + '">' +
-            '<div class="field-hint">上限 2：一次最多同时执行 2 个社区任务，防止接太多占着不执行、耽误时间。</div></div>' +
+            '<div class="field-hint">最多同时执行 2 个社区任务</div></div>' +
           '<div class="field"><label for="pvQueue">社区任务排队缓冲</label><input type="number" id="pvQueue" min="0" max="8" value="' + num(Math.min(8, Math.max(0, num(busy.max_queue !== undefined ? busy.max_queue : 0)))) + '">' +
-            '<div class="field-hint">已领取但尚未开始执行的社区任务缓冲数（0 ~ 8）。0 = 并发槽满即暂停接单，把任务留给其他设备；缓冲越大本机持有越多（在途压力会一并上报云端用于均衡派单）。</div></div>' +
+            '<div class="field-hint">并发满时可暂存的任务数（0~8）；0 表示直接让给其他设备。</div></div>' +
         '</div>' +
         '<div class="pv-sec pv-sec-wide">' +
           '<div class="pv-sec-title">共享算力模型<span class="pv-sec-sub">由模型服务配置统一决定</span></div>' +
-          '<div class="pv-field-sub">不再单独勾选「共享的模型」：节点自动上报当前<b>运行中</b>的模型，以及（懒加载开启时）<b>支持懒加载启动</b>的模型；后台优先只派运行中的模型，懒加载模型仅在无可用算力时兜底，极少数情况才派发。可调用范围与懒加载在「<button class="btn sm ghost" data-nav="models">模型管理 → 模型服务配置</button>」中设置，避免重复配置。</div>' +
+          '<div class="pv-field-sub">自动上报运行中模型；开启懒加载时也可按需接单。可调用范围在「<button class="btn sm ghost" data-nav="models">模型管理 → 模型服务配置</button>」中设置。</div>' +
         '</div>' +
       '</div></div>' +
     '<div class="card"><div class="card-head"><h3 class="card-title">执行中的社区任务</h3><span class="card-sub">' + activeList.length + ' 个</span></div>' +
@@ -187,7 +179,7 @@ function bindEvents() {
       return;
     }
     if (e.target.closest('#pvUnbind')) {
-      confirmDialog('解绑本机节点', '将关闭共享算力、释放执行中的社区任务、关闭服务端节点共享并撤销本机节点凭证；之后重新开启共享会自动重新签发（登录后计入账号积分）。', '确认解绑', true, async () => {
+      confirmDialog('解绑本机节点', '将关闭共享算力、撤销节点凭证并释放社区任务；重新开启后自动签发。', '确认解绑', true, async () => {
         await api('/admin/api/cloud/node/unbind', { method: 'POST' });
         toast('已解绑节点并关闭共享算力', 'ok');
         await refreshCloudStatus();

@@ -90,22 +90,24 @@ function modelTitle(data, key) {
 
 const IDLE_RANGE_MAX = 86400;
 function idleHintText(sec, lazyOn) {
-  if (sec > 0) {
-    return '空闲超过 ' + sec + ' 秒后自动卸载（默认模型同样适用）；已联动开启懒加载，下次请求会自动重新加载';
-  }
+  if (sec > 0) return '空闲 ' + sec + ' 秒后自动卸载，下次请求自动加载';
   return lazyOn
-    ? '关闭自动卸载：模型常驻直到手动卸载或超出常驻上限'
-    : '关闭自动卸载：模型常驻直到手动卸载或超出常驻上限。空闲卸载依赖懒加载，开启懒加载后才能设置空闲卸载';
+    ? '模型常驻，直到手动卸载或超出常驻上限'
+    : '模型常驻；空闲卸载需先开启懒加载';
 }
 
 /** 懒加载 + 空闲卸载是绑定关系：空闲卸载 > 0 时懒加载必须开启；懒加载关闭时空闲卸载归 0 */
 function lazyHintText(lazyOn, idle) {
   if (lazyOn) {
     return idle > 0
-      ? '已开启：请求未启动但已安装且硬件可运行的模型时，入队后自动加载再执行（同步与异步作业均支持）。与空闲卸载联动：空闲 ' + idle + ' 秒后自动卸载，下次请求自动加载。'
-      : '已开启：请求未启动但已安装且硬件可运行的模型时，入队后自动加载再执行（同步与异步作业均支持）。';
+      ? '请求未加载模型时自动加载；空闲 ' + idle + ' 秒后自动卸载'
+      : '请求未加载模型时自动加载后再执行';
   }
-  return '已关闭：请求未加载模型时直接报错（403 / 503），且空闲卸载同步关闭。开启后才能设置空闲卸载。';
+  return '未加载模型直接报错（403 / 503）';
+}
+
+function localHintText() {
+  return '已加载模型可直接调用；开启懒加载后，未加载模型按需自动加载。';
 }
 
 /** 模型当前状态是否属于「可被懒加载按需启动」（与后端 access.lazy_models 规则一致：已安装且硬件可运行、当前未加载） */
@@ -207,7 +209,7 @@ function renderConfig(data, force = false) {
     '<div class="card md-cfg" id="mdCfgCard">' +
       '<div class="card-head">' +
         '<div><h3 class="card-title">' + icon('settings') + ' 模型服务配置</h3>' +
-          '<div class="card-sub">修改后点击「保存配置」生效；只影响之后的加载 / 调用决策，不会重启或卸载正在运行的模型。</div></div>' +
+          '<div class="card-sub">保存后立即生效，不影响已运行模型。</div></div>' +
         '<button class="btn sm" id="mdReloadSettings" title="放弃未保存的修改，恢复为当前生效的配置">' + icon('refresh') + '<span>还原为当前配置</span></button>' +
       '</div>' +
 
@@ -258,8 +260,8 @@ function renderConfig(data, force = false) {
                 '<span class="cfg-switch-state">' + (st.allow_model_switch ? '允许' : '仅默认') + '</span>' +
               '</label>' +
             '</div>' +
-            '<div class="field-hint">开启后可在可用模型间切换（<span id="mdSwitchLazyTip">' + (st.lazy_load ? '含懒加载开启时可按需自动加载的模型' : '当前仅已加载模型，未加载模型直接报错') + '</span>）。关闭后所有请求只使用默认模型 <b class="mono" id="mdDefaultName">' +
-              esc(data.default_model || data.settings && data.settings.default_model || '—') + '</b>（在下方模型列表行内「设为默认」）。</div>' +
+            '<div class="field-hint">可按 <code>model</code> 参数切换（<span id="mdSwitchLazyTip">' + (st.lazy_load ? '含懒加载模型' : '仅已加载模型') + '</span>）；关闭后只用默认模型 <b class="mono" id="mdDefaultName">' +
+              esc(data.default_model || data.settings && data.settings.default_model || '—') + '</b>。</div>' +
           '</div>' +
           '<div class="cfg-cell">' +
             '<div class="cfg-label"><span>未加载模型</span></div>' +
@@ -283,19 +285,15 @@ function renderConfig(data, force = false) {
             '<div class="wl-status-title">' + (state_ready ? '已就绪 <span class="wl-status-tag">' + readyCount + ' 个</span>' : '当前无已加载模型 <span class="wl-status-tag">待机</span>') + '</div>' +
             '<div class="wl-status-desc">' +
               (state_ready
-                ? '已加载且可调用的模型如下；未加载的模型在懒加载开启时可按需自动加载。'
+                ? '已加载模型可直接调用；未加载模型在懒加载开启时按需加载。'
                 : (st.lazy_load
-                  ? '当前没有已加载模型；懒加载已开启，本地请求支持懒加载的模型时会自动加载后执行。'
-                  : '当前没有已加载模型，且懒加载已关闭：本地调用会直接报错，请在下方模型列表手动加载。')) +
+                  ? '暂无已加载模型；请求时会自动加载支持懒加载的模型。'
+                  : '暂无已加载模型且未开懒加载，本地调用会报错，请先加载。')) +
             '</div>' +
           '</div>' +
           '<div class="wl-status-eff" id="mdAvail">' + availHtml(available, lazyList) + '</div>' +
         '</div>' +
-        '<div class="cfg-hint" id="mdLocalHint">可调用范围由「模型加载 + 懒加载 + 允许切换」决定：已加载模型直接可调用' +
-          (st.lazy_load
-            ? '；<b>懒加载已开启</b>，支持懒加载启动的模型会在请求执行前自动加载。'
-            : '；开启懒加载后，支持懒加载的模型可按需自动加载。') +
-          '仅在③「调用策略」允许切换时才支持按参数选择不同模型。</div>' +
+        '<div class="cfg-hint" id="mdLocalHint">' + localHintText() + '</div>' +
       '</div>' +
 
       '<div class="cfg-foot">' +
@@ -388,21 +386,17 @@ function refreshWhitelistUi(data) {
         '<div class="wl-status-title">' + (readyCount ? '已就绪 <span class="wl-status-tag">' + readyCount + ' 个</span>' : '当前无已加载模型 <span class="wl-status-tag">待机</span>') + '</div>' +
         '<div class="wl-status-desc">' +
           (readyCount
-            ? '已加载且可调用的模型如下；未加载的模型在懒加载开启时可按需自动加载。'
+            ? '已加载模型可直接调用；未加载模型在懒加载开启时按需加载。'
             : (cfgState(data).lazy_load
-              ? '当前没有已加载模型；懒加载已开启，本地请求支持懒加载的模型时会自动加载后执行。'
-              : '当前没有已加载模型，且懒加载已关闭：本地调用会直接报错，请在下方模型列表手动加载。')) +
+              ? '暂无已加载模型；请求时会自动加载支持懒加载的模型。'
+              : '暂无已加载模型且未开懒加载，本地调用会报错，请先加载。')) +
         '</div>' +
       '</div>' +
       '<div class="wl-status-eff" id="mdAvail">' + availHtml(available, lazyList) + '</div>';
   }
   const hint = $('#mdLocalHint');
   if (hint) {
-    hint.innerHTML = '可调用范围由「模型加载 + 懒加载 + 允许切换」决定：已加载模型直接可调用' +
-      (cfgState(data).lazy_load
-        ? '；<b>懒加载已开启</b>，支持懒加载启动的模型会在请求执行前自动加载。'
-        : '；开启懒加载后，支持懒加载的模型可按需自动加载。') +
-      '仅在③「调用策略」允许切换时才支持按参数选择不同模型。';
+    hint.innerHTML = localHintText();
   }
 }
 
@@ -533,15 +527,9 @@ function syncLazyIdleUi() {
   const lazyHint = $('#mdLazyHint');
   if (lazyHint) lazyHint.textContent = lazyHintText(lazyOn, idleVal);
   const swTip = $('#mdSwitchLazyTip');
-  if (swTip) swTip.textContent = lazyOn ? '含懒加载开启时可按需自动加载的模型' : '当前仅已加载模型，未加载模型直接报错';
+  if (swTip) swTip.textContent = lazyOn ? '含懒加载模型' : '仅已加载模型';
   const localHint = $('#mdLocalHint');
-  if (localHint) {
-    localHint.innerHTML = '可调用范围由「模型加载 + 懒加载 + 允许切换」决定：已加载模型直接可调用' +
-      (lazyOn
-        ? '；<b>懒加载已开启</b>，支持懒加载启动的模型会在请求执行前自动加载。'
-        : '；开启懒加载后，支持懒加载的模型可按需自动加载。') +
-      '仅在③「调用策略」允许切换时才支持按参数选择不同模型。';
-  }
+  if (localHint) localHint.innerHTML = localHintText();
 }
 
 function bindEvents() {

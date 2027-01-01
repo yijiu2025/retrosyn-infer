@@ -68,7 +68,7 @@ function dirCardHtml() {
   const draft = ui.dirDirty ? ui.dirDraft : eff;
   return '<div class="card"><div class="card-head">' +
       '<div><h3 class="card-title">模型权重目录</h3>' +
-      '<div class="card-sub">下载与 zip 导入的模型都会解压到这里（每个模型一个子目录）；改目录后需重启服务生效。</div></div>' +
+      '<div class="card-sub">模型解压目录；修改后需重启生效。</div></div>' +
       '<div class="btn-row">' +
         '<button class="btn sm" id="inPickDir">选择目录</button>' +
         '<button class="btn sm" id="inSaveDir">保存目录</button>' +
@@ -308,14 +308,14 @@ export async function load() {
     box.innerHTML = '<div id="instRoot">' +
       '<div class="card"><div class="card-head">' +
         '<div><h3 class="card-title">安装模型权重</h3>' +
-        '<div class="card-sub">权重体积较大（0.2～4.4 GB），不会随安装包自动下载。可对每个模型直接在线下载，或用官方 zip 离线导入；装好后到「模型管理」加载即可调用。</div></div>' +
+        '<div class="card-sub">在线下载或导入官方 zip，装好后到「模型管理」加载。</div></div>' +
         '<div class="btn-row">' +
           '<button class="btn sm" id="instRefresh">' + icon('refresh') + '<span>刷新状态</span></button>' +
           '<button class="btn sm ghost" data-nav="models">模型管理 ' + icon('arrow') + '</button>' +
         '</div>' +
       '</div>' +
       '<div class="banner info" style="margin-bottom:0">' + icon('info') +
-        '<span class="grow">推荐优先安装 <b>USPTO-50K</b>（约 284 MB，最快可用）；性能更强的 <b>Pistachio</b> 压缩包约 4.2 GB。下载支持断点续传，取消后分片保留；在线下载与 zip 导入互斥，一次只跑一个任务。</span>' +
+        '<span class="grow">推荐先装 <b>USPTO-50K</b>（约 284 MB，最快可用）；支持断点续传，一次只跑一个下载 / 导入任务。</span>' +
       '</div></div>' +
       '<div id="instDirCard"></div>' +
       '<div id="instStatus" class="inst-status"></div>' +
@@ -499,7 +499,7 @@ async function pickDir() {
 }
 
 async function restartService() {
-  if (!confirm('模型权重目录已修改，需要重启服务后生效。重启会短暂中断服务与正在运行的模型（约 2~3 秒后自动恢复），继续？')) return;
+  if (!confirm('模型目录已修改，需重启服务生效（约 2~3 秒中断），继续？')) return;
   try {
     const out = await api('/admin/api/service/restart', { method: 'POST', body: {} });
     if (out && out.restarting) {

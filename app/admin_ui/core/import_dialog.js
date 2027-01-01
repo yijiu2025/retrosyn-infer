@@ -392,8 +392,8 @@ async function restartService() {
   const cur = ui;
   if (!cur || cur.restarting) return;
   const msg = cur.changedDir
-    ? '模型权重目录已修改，需要重启服务后生效。重启会短暂中断服务与正在运行的模型（约 2~3 秒后自动恢复），继续？'
-    : '重启服务会短暂中断服务与正在运行的模型（约 2~3 秒后自动恢复），继续？';
+    ? '模型目录已修改，需重启服务生效（约 2~3 秒中断），继续？'
+    : '重启服务约中断 2~3 秒，继续？';
   if (!confirm(msg)) return;
   cur.restarting = true;
   cur.msg = '';
