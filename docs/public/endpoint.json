@@ -1,18 +1,18 @@
 {
   "version": 1,
-  "updated_at": "2027-01-02T00:46:22+08:00",
+  "updated_at": "2027-01-02T01:07:26+08:00",
   "api_base": "http://103.236.82.211:5005",
   "oauth_base": "http://103.236.82.211:5005/api/oauth2.1",
   "admin_base": "http://103.236.82.211:5007",
   "notice": "",
   "release": {
-    "version": "0.3.18",
+    "version": "0.3.19",
     "min_version": "",
-    "published_at": "2027-01-02T00:46:22+08:00",
-    "notes": "管理后台聚合读 + SSE 增量事件，轮询降幅 >95%；登录独立客户端 model-retrosyn 支持多设备不互踢；后台性能与安全修复",
-    "download_url": "https://github.com/yijiu2025/retrosyn-infer/releases/download/v0.3.18/RetroSyn-Node-0.3.18.zip",
-    "sha256": "6a2be822fb4d887d4247aa1b3cdff55daed162e97d1ffa767c7067c1d721b736",
-    "size": "1088092",
+    "published_at": "2027-01-02T01:07:26+08:00",
+    "notes": "修复云端账号登录即时掉线误弹本地管理密码门；退出登录彻底吊销 sid_r，杜绝刷新复活；登出校验返回码并收敛 sid_r 暴露",
+    "download_url": "https://github.com/yijiu2025/retrosyn-infer/releases/download/v0.3.19/RetroSyn-Node-0.3.19.zip",
+    "sha256": "4f20d35bd9ad9ca88cde250c88f90da951a49b9e087e3050e3b8895cdb8026d3",
+    "size": "1088537",
     "force": false,
     "channel": "stable"
   }
