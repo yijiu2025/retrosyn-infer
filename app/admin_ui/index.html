@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f6ef7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-size='13' font-weight='600' fill='white'%3ERS%3C/text%3E%3C/svg%3E">
 <title>RetroSyn 模型服务 · 管理后台</title>
-<link rel="stylesheet" href="/admin/assets/admin.css?v=0.6.10">
+<link rel="stylesheet" href="/admin/assets/admin.css?v=0.6.11">
 </head>
 <body>
 <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -43,6 +43,7 @@
 <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/></symbol>
 <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
 <symbol id="i-bug" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="13" rx="5"/><path d="M9 7V5a3 3 0 0 1 6 0v2M3 13h4M17 13h4M4 19l4-3M20 19l-4-3M4 7l4 3M20 7l-4 3"/></symbol>
+<symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9L12 3Z"/></symbol>
 </svg>
 
 <div id="app">
@@ -73,6 +74,7 @@
       <div class="nav-group">系统</div>
       <a class="nav-item" data-page="logs"><svg class="ico"><use href="#i-logs"></use></svg><span class="nav-label">运行日志</span></a>
       <a class="nav-item" data-page="settings"><svg class="ico"><use href="#i-settings"></use></svg><span class="nav-label">系统设置</span></a>
+      <a class="nav-item" data-page="about"><svg class="ico"><use href="#i-info"></use></svg><span class="nav-label">关于</span></a>
     </nav>
     <div class="sidebar-foot">
       <div class="dot-row"><span class="dot" id="sideDot"></span><span id="sideStatus">连接中…</span></div>
@@ -131,6 +133,6 @@
   </div>
 </div>
 
-<script type="module" src="/admin/assets/core/app.js?v=0.6.10"></script>
+<script type="module" src="/admin/assets/core/app.js?v=0.6.11"></script>
 </body>
 </html>

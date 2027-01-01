@@ -523,6 +523,8 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "provider_models": {"label": "注册上报的模型", "desc": "向共享服务端注册的模型（空 = 按硬件推荐自动注册）；上报「运行中」与「支持懒加载」的模型，服务端据此调度", "group": "provider", "type": "multi"},
     "provider_max_concurrency": {"label": "社区任务并发上限", "desc": "同时执行的社区任务数（1 ~ 2，防止一次接太多任务占着不执行）", "group": "provider", "type": "int", "min": 1, "max": 2},
     "provider_max_queue": {"label": "社区任务排队缓冲", "desc": "已领取但尚未开始的社区任务缓冲数（0 ~ 8，0=执行槽满即暂停接单；繁忙度会随之上报云端，调度更均衡）", "group": "provider", "type": "int", "min": 0, "max": 8},
+    # 关于页「自动下载更新」：默认关闭；仅执行自动下载/替换（仍会校验 sha256、失败回滚），不强制重启
+    "auto_update": {"label": "自动下载更新", "desc": "开启后后台定时检查发现新版本时自动下载并替换文件（仍会校验 sha256、失败自动回滚）；默认关闭", "group": "system", "type": "bool"},
 }
 
 
@@ -1472,6 +1474,48 @@ def update_notify() -> dict:
             "notes": st.get("notes", ""), "download_url": st.get("download_url", ""),
             "published_at": st.get("published_at", ""), "offline": bool(st.get("offline")),
             "current": str(config.VERSION)}
+
+
+# ---------------------------------------------------------------------------
+# about（关于页：版本、运行环境摘要、项目外链、更新相关状态）
+# ---------------------------------------------------------------------------
+#: 仅公网官方地址，界面不展示任何服务器 / 内网地址
+ABOUT_LINKS = {
+    "website": "https://yijiu2025.github.io/retrosyn-infer/",
+    "docs": "https://yijiu2025.github.io/retrosyn-infer/guide/admin",
+    "repository": "https://github.com/yijiu2025/retrosyn-infer",
+    "releases": "https://github.com/yijiu2025/retrosyn-infer/releases",
+    "issues": "https://github.com/yijiu2025/retrosyn-infer/issues",
+}
+
+
+@router.get("/about")
+def about() -> dict:
+    """关于页数据：版本与运行环境摘要、外链、更新检查与自动下载开关状态。
+
+    不返回下载地址 / 镜像地址等服务端细节；更新详情仍走 /admin/api/update/check。
+    """
+    from app.services import self_update
+
+    ep = endpoint_discovery.snapshot()
+    release = ep.get("release") if isinstance(ep.get("release"), dict) else {}
+    return {
+        "ok": True,
+        "version": config.VERSION,
+        "protocol_version": config.PROTOCOL_VERSION,
+        "platform": runtime_info.platform_info(),
+        "hostname": runtime_info.hostname(),
+        "launcher_managed": os.environ.get("RETROSIN_LAUNCHER") == "1",
+        "auto_update": bool(runtime_config.get("auto_update")),
+        "update": {
+            "latest": str(release.get("version") or "").strip(),
+            "published_at": str(release.get("published_at") or ""),
+            "notes": str(release.get("notes") or ""),
+            "channel": str(release.get("channel") or "stable"),
+            "checked_at": int(self_update.check_state().get("checked_at") or 0),
+        },
+        "links": dict(ABOUT_LINKS),
+    }
 
 
 @router.get("/environment")

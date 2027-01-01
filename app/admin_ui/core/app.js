@@ -16,9 +16,10 @@ import * as docs from '../pages/docs.js';
 import * as debug from '../pages/debug.js';
 import * as logs from '../pages/logs.js';
 import * as settings from '../pages/settings.js';
+import * as about from '../pages/about.js';
 
 setPages({
-  overview, usage, models, install, jobs, account, provider, access, users, docs, debug, logs, settings
+  overview, usage, models, install, jobs, account, provider, access, users, docs, debug, logs, settings, about
 });
 
 let ssoHandler = null;

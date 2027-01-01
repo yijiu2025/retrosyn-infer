@@ -4,7 +4,7 @@ import { esc, num, fmtInt, fmtNum, fmtPct, fmtMs, fmtBytes, fmtDuration, fmtAgo,
 export const PAGE_TITLES = {
   overview: '概览', usage: '用量统计', models: '模型管理', install: '安装模型', jobs: '任务中心',
   account: '账号与同步', provider: '算力共享', access: '接入指南', users: 'Key 管理',
-  docs: '接口文档', debug: '模型调试', logs: '运行日志', settings: '系统设置'
+  docs: '接口文档', debug: '模型调试', logs: '运行日志', settings: '系统设置', about: '关于'
 };
 export const MODEL_STATE = {
   ready: { label: '已就绪', cls: 'green', dot: 'green' },

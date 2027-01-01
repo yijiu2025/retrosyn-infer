@@ -1376,3 +1376,119 @@ button.up-chip:hover { filter: brightness(.97); box-shadow: 0 0 0 1px rgba(16, 2
 .pv-queue-tbl td { padding-top: 7px; padding-bottom: 7px; }
 .pv-queue-tbl tr:last-child td { border-bottom: 0; }
 .pv-stats .stat-big .pill { font-size: 13px; }
+
+/* ---------- 关于页（v0.6.11）：品牌卡 + 更新状态行 + 自动更新开关 + 外链按钮 + Star 横幅 ---------- */
+.ab-wrap { max-width: 620px; }
+.ab-hero {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding: 18px 20px; margin-bottom: var(--sp-2);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+}
+.ab-brand { display: flex; align-items: center; gap: 14px; min-width: 0; flex: 1 1 220px; }
+.ab-logo {
+  width: 56px; height: 56px; flex: 0 0 56px; border-radius: 14px;
+  background: linear-gradient(135deg, #6b8afd 0%, var(--primary) 100%);
+  color: #fff; display: flex; align-items: center; justify-content: center;
+  font-size: 20px; font-weight: 600; letter-spacing: .5px; user-select: none;
+  box-shadow: 0 3px 10px rgba(79, 110, 247, .28);
+}
+.ab-name { min-width: 0; }
+.ab-title { font-size: 16px; font-weight: 600; line-height: 1.35; color: var(--text); word-break: break-word; }
+.ab-sub { margin-top: 2px; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; }
+.ab-ver { margin-top: 4px; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; font-variant-numeric: tabular-nums; }
+.ab-ver b { color: var(--text-2); font-weight: 500; }
+.ab-actions-main { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.ab-update-btn {
+  min-height: 36px; padding: 8px 16px; border-radius: 10px; font-weight: 500; font-size: var(--fs-base);
+}
+.ab-update-btn.primary { box-shadow: 0 2px 8px rgba(79, 110, 247, .26); }
+/* 发现新版本：橙色主按钮（与「极客风」对比：浅橙底 + 橙边 + 橙字；hover 转实心） */
+.ab-update-btn.ab-new {
+  background: #e8452c; border-color: #e8452c; color: #fff;
+  box-shadow: 0 2px 8px rgba(232, 69, 44, .3);
+}
+.ab-update-btn.ab-new:hover { background: #d63a22; border-color: #d63a22; }
+
+.ab-ver-line {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 6px; padding: 0 2px;
+  font-size: var(--fs-sm); color: var(--text-2); line-height: 1.5;
+}
+.ab-ver-line .ico { width: 14px; height: 14px; flex: 0 0 14px; color: var(--muted); }
+.ab-ver-line.ab-has .ico { color: var(--orange); }
+.ab-ver-line.ab-has b { color: #c4471c; font-weight: 500; }
+.ab-ver-line b { font-weight: 500; color: var(--text); }
+.ab-ver-line .ab-ver-sep { width: 3px; height: 3px; border-radius: 50%; background: #c6cad2; flex: 0 0 3px; }
+.ab-ver-line .link-btn { font-size: var(--fs-sm); color: var(--primary); }
+
+/* 设置行列表（自动下载更新 / 项目信息 / 外链） */
+.ab-list {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  margin-bottom: var(--sp-2); overflow: hidden;
+}
+.ab-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 18px; border-top: 1px solid var(--border-2);
+}
+.ab-row:first-child { border-top: 0; }
+.ab-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 180px; flex-wrap: wrap; }
+.ab-row-label { font-size: var(--fs-base); color: var(--text); line-height: 1.45; }
+.ab-row-hint { width: 100%; font-size: var(--fs-sm); color: var(--muted); line-height: 1.5; word-break: break-word; }
+.ab-row-hint b { color: var(--text-2); font-weight: 500; }
+.ab-row-val { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex: 0 1 auto; min-width: 0; }
+.ab-row-val .small { line-height: 1.45; }
+.ab-row-val .mono { font-size: var(--fs-sm); color: var(--text-2); }
+.ab-q {
+  width: 18px; height: 18px; flex: 0 0 18px; border: 1px solid var(--border); border-radius: 50%;
+  background: var(--panel-2); color: var(--muted); display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; line-height: 1; cursor: help; user-select: none; font-family: inherit;
+}
+.ab-q:hover { border-color: #cfd4dc; color: var(--text-2); }
+/* 自动更新「即将生效」的小提示（开启时显示在开关下方） */
+.ab-row-hint.ab-warn { color: var(--orange); }
+.ab-row-hint.ab-warn b { color: var(--orange); }
+
+/* 外链按钮行 */
+.ab-links {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: var(--sp-2);
+}
+.ab-links .btn { min-height: 34px; padding: 6px 14px; gap: 6px; }
+.ab-links .btn .ico { width: 14px; height: 14px; flex: 0 0 14px; color: var(--text-2); }
+
+/* 底部 Star 横幅（浅蓝紫底 + 星标 + 文案 + 去点 Star + 关闭） */
+.ab-star {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 16px; margin-bottom: var(--sp-2);
+  border: 1px solid #d6ddfb; border-radius: 12px;
+  background: linear-gradient(180deg, #f7f9ff 0%, #eef2ff 100%);
+  color: #31457c; font-size: var(--fs-base); line-height: 1.5;
+}
+.ab-star .ico.ab-star-ico { width: 18px; height: 18px; flex: 0 0 18px; color: #f0a020; fill: #f0a020; stroke: #f0a020; }
+.ab-star-text { flex: 1 1 200px; min-width: 0; }
+.ab-star-text b { font-weight: 500; color: #17368a; }
+.ab-star .btn { flex: 0 0 auto; background: #fff; border-color: #bccdfa; color: #24429b; }
+.ab-star .btn .ico { width: 14px; height: 14px; flex: 0 0 14px; color: #f0a020; fill: #f0a020; stroke: #f0a020; }
+.ab-star .btn:hover { background: #f7f9ff; border-color: #9db5f6; }
+.ab-star-close {
+  width: 26px; height: 26px; flex: 0 0 26px; border: 0; background: transparent; border-radius: 6px;
+  color: #6b7fa8; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.ab-star-close:hover { background: #dbe5ff; color: #17368a; }
+.ab-star-close .ico { width: 14px; height: 14px; flex: 0 0 14px; }
+
+/* 关于页底部说明 */
+.ab-foot { margin-top: 4px; font-size: var(--fs-sm); color: var(--muted); line-height: 1.6; }
+
+@media (max-width: 760px) {
+  .ab-hero { padding: 14px 14px; }
+  .ab-actions-main { width: 100%; }
+  .ab-actions-main .btn { flex: 1 1 auto; justify-content: center; }
+  /* 窄屏：开关与标题同行靠右，说明文字独占整行，避免说明被挤成竖条 */
+  .ab-row { position: relative; padding: 11px 54px 11px 14px; }
+  .ab-row-main { flex: 1 1 100%; }
+  .ab-row-val { position: absolute; top: 11px; right: 14px; flex: 0 0 auto; justify-content: flex-end; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ab-update-btn { transition: none; }
+}

@@ -5,6 +5,10 @@
 - 可选 sha256 强校验；zip 必须包含 app/main.py，且拒绝路径穿越与覆盖 data/models/runtime/.env；
 - 更新前完整备份受管文件，任意步骤失败或用户终止即回滚并清理临时文件，不留半安装状态；
 - 成功更新后保留最近一份备份供「回退到上一版本」，其余备份与下载包自动清理。
+
+自动更新：默认只在后台检查并提示，不自动安装；仅当用户在管理后台「关于」页主动开启
+「自动下载更新」（runtime_config.auto_update）时，后台定时检查发现新版本后才会自动执行
+begin_update()（仍走同一套下载/校验/备份/回滚/重启流程，且每个版本只自动尝试一次）。
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from app import config
-from app.services import diagnostics, endpoint_discovery, event_log
+from app.services import diagnostics, endpoint_discovery, event_log, runtime_config
 
 MANAGED_DIRS = ("app", "core", "guide", "scripts")
 MANAGED_FILES = ("start.bat", "start.sh", "requirements.txt", "README.md", "README.en.md")
@@ -179,10 +183,11 @@ def candidate_urls(url: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 定时检查更新（只发现并提示，绝不自动安装）
+# 定时检查更新（默认只发现并提示；开启 auto_update 后才自动下载替换）
 # ---------------------------------------------------------------------------
 CHECK_INTERVAL_S = 6 * 3600  # 每 6 小时检查一次
 _check_started = False
+_auto_attempted: Dict[str, float] = {}  # 每个版本只自动尝试一次（失败不循环重试，避免反复重启）
 _check_state: Dict[str, Any] = {
     "checked_at": 0.0,
     "latest": "",
@@ -257,7 +262,11 @@ def check_state() -> Dict[str, Any]:
 
 
 def start_checker() -> None:
-    """后台线程定时检查更新；发现新版本时写一条事件日志，供前端轮询后弹出更新提示。"""
+    """后台线程定时检查更新；发现新版本时写一条事件日志，供前端轮询后弹出更新提示。
+
+    若设置里开启「自动下载更新」（默认为关），发现新版本且可自动更新时自动开始下载并替换文件；
+    每个版本只自动尝试一次，失败不循环重试；下载后仍可手动终止或回退。
+    """
     global _check_started
     with _check_lock:
         if _check_started:
@@ -273,11 +282,41 @@ def start_checker() -> None:
                 info = check_info(force=True)
                 if info.get("update_available") and (not prev.get("update_available") or prev.get("latest") != info.get("latest")):
                     event_log.log_event("info", "update", f"发现新版本 v{info['latest']}（当前 v{info['current']}），可在后台确认后更新")
+                    _maybe_auto_update(info)
             except Exception as exc:  # noqa: BLE001
                 _log_warning(f"定时检查更新异常: {exc}")
             time.sleep(CHECK_INTERVAL_S)
 
     threading.Thread(target=_run, name="self-update-checker", daemon=True).start()
+
+
+def _maybe_auto_update(info: Dict[str, Any]) -> bool:
+    """「自动下载更新」开启时后台自动执行更新（发现新版即开始，不等待用户在后台确认）。"""
+    if not info or not info.get("update_available"):
+        return False
+    try:
+        if not bool(runtime_config.get("auto_update")):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    if not info.get("can_auto_update") or not info.get("download_url"):
+        return False
+    latest = str(info.get("latest") or "")
+    if latest in _auto_attempted:
+        return False
+    _auto_attempted[latest] = time.time()
+    try:
+        out = begin_update(force=False)
+    except Exception as exc:  # noqa: BLE001
+        event_log.log_event("warn", "update", f"自动更新启动失败：{type(exc).__name__}: {exc}")
+        return False
+    if out.get("ok"):
+        event_log.log_event("info", "update", f"已开启「自动下载更新」，正在自动更新到 v{latest}")
+        return True
+    reason = out.get("reason") or ""
+    if not out.get("busy"):
+        event_log.log_event("warn", "update", f"自动更新未启动：{reason}")
+    return False
 
 
 def _log_warning(msg: str) -> None:

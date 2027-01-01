@@ -36,6 +36,8 @@ SCHEMA: Dict[str, tuple] = {
     "provider_max_concurrency": ("RETROSIN_PROVIDER_MAX_CONCURRENCY", 1, "int"),
     "provider_max_queue": ("RETROSIN_PROVIDER_MAX_QUEUE", 0, "int"),
     "node_name": ("RETROSIN_NODE_NAME", "", "str"),
+    # 自动下载更新：默认关闭；开启后后台定时检查发现新版本会自动下载并替换文件
+    "auto_update": ("RETROSIN_AUTO_UPDATE", False, "bool"),
 }
 
 # 只允许后台改这些键（模型/共享/节点）
@@ -58,6 +60,7 @@ EDITABLE = {
     "provider_models",
     "provider_max_concurrency",
     "provider_max_queue",
+    "auto_update",
 }
 
 
