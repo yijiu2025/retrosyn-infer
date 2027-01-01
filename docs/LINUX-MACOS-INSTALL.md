@@ -32,7 +32,7 @@ chmod +x start.sh scripts/*.sh
 ### Linux
 
 ```bash
-cd /你的路径/model-backend
+cd retrosyn-infer
 chmod +x start.sh scripts/*.sh
 ./start.sh
 ```
@@ -68,7 +68,7 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 
 - `--mode=auto|gpu|cpu`：PyTorch 方案，`auto` = 有可用 GPU 时装 GPU 版否则 CPU
 - `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像，`auto` = 测速选最快
-- `--models-dir=/path`：固定模型权重目录（不传默认是应用目录下 `models/`，本机权重已经在这里）
+- `--models-dir=/path`：固定模型权重目录（不传默认是应用目录下 `models/`，权重放这里即可）
 - `--auto`：全自动，不等页面确认直接开始安装（网页模式和命令行都生效）
 - 这些参数现在都会真正传给 `scripts/bootstrap.py`（以前在 `start.sh` 里被吃掉，`--auto` 也只是打印个链接等浏览器来点）
 
