@@ -16,28 +16,59 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   装好后在后台常驻运行（不保留控制台窗口），右下角系统托盘显示图标：
   左键单击打开管理后台，右键菜单可「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。
   已运行时再次双击 start.bat 不会重复启动，直接打开管理后台。
-  Linux / macOS：终端执行 ./start.sh（先 chmod +x start.sh scripts/*.sh），
+  Linux / macOS：终端执行 ./start.sh（先 chmod +x start.sh scripts/*.sh），命令两边完全一样；
   无桌面环境时不会尝试打开浏览器，请按终端提示的地址在浏览器访问，
-  支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动。
+  支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动；装好后按设备环境自动选运行方式
+  （macOS 桌面→菜单栏后台；Linux 桌面→后台+浏览器；Linux 服务器/SSH→后台且不弹浏览器）。
   Linux 需系统 Python ≥ 3.7 或能自举便携 Python 3.10（会自动下载 ~35MB 便携包）；
   安装确认页打开后请保持页面/终端在，安装期间页面会轮询 /api/status 作为心跳。
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
-【macOS 后台运行 / 菜单栏图标 / 卸载】
-  ./start.sh --tray       装好环境后后台常驻并返回命令行（可关闭终端），屏幕右上角菜单栏出现
-                          RetroSyn 图标，点击可：打开管理后台 / 复制管理地址 / 重启服务 / 退出服务
-  ./start.sh --background 纯后台运行（无菜单栏图标），同样可关闭终端
-  ./start.sh --tray --no-open  后台运行且不自动弹浏览器
-  日志：data/launcher.log、data/gateway.log；退出：菜单栏「退出服务」或 kill $(cat data/launcher.pid)
-  卸载：./scripts/uninstall.sh（删 runtime/ 与 data/，保留 models/ 权重；加 --with-models 连权重删；
-        --yes 跳过确认；也可 pkill -f "$PWD/runtime/" 后 rm -rf runtime data）
-  说明：macOS 没有右下角系统托盘，对应位置是顶部菜单栏；菜单栏图标由 --tray-host 宿主进程
-        在主线程显示，网关在 --background 子进程运行。
-  正版 macOS：
-    · 正版 Intel Mac（x86_64）：与本机一致的 CPU 版开箱可用（任何 Mac 都没有 NVIDIA CUDA）。
-    · 正版 Apple Silicon（arm64）：PyG 扩展只有 x86_64 轮子，安装器自动改用 x86_64 便携 Python
-      + Rosetta 2（先执行一次 softwareupdate --install-rosetta --agree-to-license）；CPU 推理可用。
+【运行方式自动选择（Linux / macOS 命令完全一致）】
+  Linux 与 macOS 共用同一份 start.sh，命令完全一样；装好环境后直接执行 ./start.sh 会按设备环境自动选择：
+    · macOS 桌面会话        → 后台常驻 + 屏幕右上角菜单栏图标（等同 ./start.sh --tray），自动开一次浏览器
+    · macOS 无桌面 / SSH    → 纯后台常驻且不弹浏览器（等同 ./start.sh --background --no-open）
+    · Linux 桌面（有 DISPLAY/Wayland）→ 后台常驻（无托盘图标），自动开一次浏览器（等同 --background）
+    · Linux 服务器 / SSH / 容器 → 纯后台常驻且不自动打开浏览器（等同 --background --no-open），只打印地址
+  也可手动指定（两种系统通用）：
+    ./start.sh --tray             后台常驻 + macOS 顶部菜单栏图标（Linux 自动转纯后台）
+    ./start.sh --background       纯后台常驻（无图标；服务器 / SSH 推荐）
+    ./start.sh --tray --no-open   后台常驻且不自动打开浏览器
+    ./start.sh --foreground       强制前台运行（保留终端，Ctrl+C 停止）
+    ./start.sh --no-open          不自动弹浏览器
+    ./start.sh --host=0.0.0.0     监听所有网卡供远程访问（等同 RETROSIN_HOST=0.0.0.0）
+  日志：data/launcher.log、data/gateway.log；停止后台：kill $(cat data/launcher.pid)
+        （macOS 也可点菜单栏「退出服务」）
+  说明：macOS 没有右下角系统托盘，对应位置是屏幕右上角菜单栏；点击 RetroSyn 图标可
+        「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」；菜单栏图标由 --tray-host
+        宿主进程在主线程显示，网关在 --background 子进程运行。
+
+【Linux 服务器 / 远程访问（不会自动打开浏览器）】
+  检测到 SSH 或没有图形桌面时：不调用 xdg-open，只打印 http://127.0.0.1:8001/admin 与指引。
+  服务默认只监听 127.0.0.1，远程访问二选一：
+    1) SSH 隧道（推荐）：在本机执行 ssh -L 8001:127.0.0.1:8001 用户名@服务器IP
+       然后本机浏览器打开 http://127.0.0.1:8001/admin
+    2) 对外开放：RETROSIN_HOST=0.0.0.0 ./start.sh --background（或 --host=0.0.0.0）
+       浏览器访问 http://服务器IP:8001/admin（注意防火墙与访问安全）
+  停止后台：kill $(cat data/launcher.pid)；日志：data/launcher.log、data/gateway.log
+
+【GPU 选择兜底 & Apple 芯片 MPS】
+  · macOS 或 Linux 没有可用 NVIDIA GPU 时选了 GPU 版不会报错中断：安装器说明原因后自动回退
+    CPU 版并继续安装；管理后台「切换 GPU 版」在不可用时置灰并提示原因，不会破坏当前环境。
+  · Apple 芯片 MPS：macOS 版 PyTorch 自带 MPS；真正的 Apple 芯片 Mac 上模型自动优先用 MPS
+    （cuda → mps → cpu），加载时自检、失败自动回退 CPU 重试；Intel/黑苹果默认不自动启用
+    （实测该环境 MPS 驱动不稳定）。可用 RETROSIN_DEVICE=cpu 固定 CPU，日志显示「推理设备：cpu/mps」。
+
+【卸载】
+  ./scripts/uninstall.sh（删 runtime/ 与 data/，保留 models/ 权重；加 --with-models 连权重删；
+  --yes 跳过确认；也可 pkill -f "$PWD/runtime/" 后 rm -rf runtime data）
+
+【正版 macOS 兼容性】
+  · 正版 Intel Mac（x86_64）：与本机一致的 CPU 版开箱可用（任何 Mac 都没有 NVIDIA CUDA）。
+  · 正版 Apple Silicon（arm64）：PyG 扩展只有 x86_64 轮子，安装器自动改用 x86_64 便携 Python
+    + Rosetta 2（先执行一次 softwareupdate --install-rosetta --agree-to-license）；CPU 推理可用；
+    MPS 可用时自动尝试加速（失败自动回退 CPU）。
 
 【macOS 与运行环境修复（实测）】
   macOS 上 ./start.sh 已兼容自带 bash 3.2；完整安装会用官方 torch==2.2.2 / torchvision==0.17.2
@@ -48,13 +79,14 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   data/bootstrap/repair-status.json（status/percent/step/detail/error）与 data/bootstrap/install.log。
 
 【安装方式选择（Linux / macOS）】
-  检测到需要安装时，Linux / macOS 交互终端会直接让你选（10 秒不输入默认 2）：
+  检测到需要安装时，Linux / macOS 交互终端会直接让你选（10 秒不输入默认 2；
+  无图形桌面 / SSH / 容器环境默认 1 直接安装，不需要浏览器）：
     1) 直接安装   当前终端直接装，实时显示百分比/步骤/下载文件，无需浏览器（服务器 / SSH 推荐）
     2) 网页安装页 启动安装确认页，在浏览器里点「确定安装」后装
     3) 进管理后台 先只装最小网关依赖（约 60MB），进后台后在「设置 → 运行环境」补装
   选了「直接安装」后还会接着问 PyTorch 版本（10 秒不输入默认 1 自动）：
     1) 自动（推荐） 有可用 NVIDIA GPU 就装 GPU 版（CUDA 12.1，约 2.3GB），否则 CPU 版（约 143MB）
-    2) GPU 版      强制 GPU 版；本机不可用时明确提示并回退 CPU 版
+    2) GPU 版      强制 GPU 版；本机不可用时明确提示并自动回退 CPU 版继续安装（不会失败）
     3) CPU 版      强制 CPU 版，无需显卡
   也可以直接用参数指定（脚本 / 无人值守 / 新用户全自动安装推荐）：
     ./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models

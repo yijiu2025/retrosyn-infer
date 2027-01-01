@@ -1048,6 +1048,10 @@ class ModelHost:
         #:   而不是拿「总耗时」直接套 —— 总耗时含前面阶段的时长，直接除会让
         #:   阶段一进来就跳一截（实测 model 阶段一进就 30%+）。
         self._stage_started_at = 0.0
+        #: 实际推理设备（cuda:0 / mps / cpu）；MPS 自检失败后自动回退 CPU 并记录 cpu。
+        self.device = ""
+        #: 一旦 MPS 运行失败回退 CPU，后续重载都直接用 CPU，不再反复尝试 MPS。
+        self._force_device = ""
 
         # 正向模型已拆分为独立进程（app.workers.forward_worker），本宿主只通过
         # HTTP 代理调用，不再持有正向权重与状态。
@@ -1101,15 +1105,58 @@ class ModelHost:
             fix_loky_executable()
         except Exception:  # noqa: BLE001
             pass
+        # MPS 遇到不支持的算子时允许 PyTorch 自动把该算子放回 CPU 执行（须在 import torch 前设置）
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         import torch
 
         if torch.cuda.is_available():
             # RTX 30/40 系启用 TF32 张量核，精度损失极小、矩阵乘明显提速
             torch.set_float32_matmul_precision("high")
+        from retrochimera.utils.device import resolve_device
         from retrochimera import RetroChimeraModel
 
         _phase("model", f"加载模型权重：{os.path.basename(path)}")
-        model = RetroChimeraModel(model_dir=path)
+
+        def _build_model(dev: str) -> Any:
+            return RetroChimeraModel(model_dir=path, device=dev)
+
+        want_device = "cpu" if self._force_device == "cpu" else resolve_device()
+        model: Any = None
+        if want_device == "mps":
+            # macOS / Apple 芯片：优先尝试 MPS；加载后先做一次极小自检推理，
+            # 遇到不支持算子或驱动异常自动回退 CPU，保证模型一定能用。
+            try:
+                print("[worker] 检测到 Apple MPS，尝试使用 MPS 加速推理…", flush=True)
+                model = _build_model("mps")
+                from syntheseus import Molecule
+
+                smoke = model([Molecule("CCO")], num_results=1)
+                if not smoke or not smoke[0]:
+                    raise RuntimeError("MPS 自检未返回候选结果")
+                print("[worker] MPS 自检通过，模型将以 MPS 加速运行", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[worker] MPS 不可用（{type(exc).__name__}: {str(exc)[:200]}），自动回退 CPU 运行", flush=True)
+                if model is not None:
+                    try:
+                        shutdown_rule_servers(model)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    model = None
+                try:
+                    import gc
+
+                    gc.collect()
+                    if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                        torch.mps.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._force_device = "cpu"
+                want_device = "cpu"
+                model = _build_model("cpu")
+        else:
+            model = _build_model(want_device)
+        self.device = want_device
+        print(f"[worker] 推理设备：{self.device}", flush=True)
 
         _phase("rules", "启动规则应用子进程")
         self._model = model
@@ -1131,6 +1178,7 @@ class ModelHost:
             self.ready_at = 0.0
             self.progress = 0.0
             self._stage_started_at = 0.0
+            self.device = ""
 
     # ---------- 推理 / 搜索 ----------
     def _require(self):
@@ -1142,12 +1190,35 @@ class ModelHost:
             )
         return self._model
 
+    def _switch_to_cpu(self) -> None:
+        """MPS 运行期失败时自动切回 CPU：卸载当前模型并用 CPU 重新加载一次。"""
+        if not (self.device or "").startswith("mps"):
+            return
+        key = self.model_key
+        print("[worker] MPS 推理失败，自动切换 CPU 重新加载模型后重试…", flush=True)
+        self._force_device = "cpu"
+        try:
+            self.unload()
+        except Exception:  # noqa: BLE001
+            pass
+        self.load(key)
+
+    def _call_model(self, fn):
+        """执行模型调用；若在 MPS 上抛错则自动回退 CPU 重载并重试一次。"""
+        try:
+            return fn(self._require())
+        except Exception as exc:  # noqa: BLE001
+            if not (self.device or "").startswith("mps"):
+                raise
+            print(f"[worker] MPS 运行异常（{type(exc).__name__}: {str(exc)[:200]}），回退 CPU 重试", flush=True)
+            self._switch_to_cpu()
+            return fn(self._require())
+
     def predict(self, smiles: str, num_results: int) -> list:
         """单步逆合成预测。返回 [{reaction, probability}, ...]。"""
         from syntheseus import Molecule
 
-        model = self._require()
-        preds = model([Molecule(smiles)], num_results=num_results)
+        preds = self._call_model(lambda model: model([Molecule(smiles)], num_results=num_results))
         # 🔴 str(p) 是**反应 SMILES**（reactants>>product），不是纯前体；
         #    反应物侧的拆解在上层（jobhub 的 runner）做（reaction -> precursor_list）。
         return [
@@ -1177,7 +1248,7 @@ class ModelHost:
         else:
             params["forward_model"] = None
         backend = str(params.pop("search_backend", "resident") or "resident").strip().lower()
-        out = run_retro_search(model, **params)
+        out = self._call_model(lambda m: run_retro_search(m, **params))
         if backend == "cli":
             out["search_backend"] = "cli"
         return out
@@ -1191,6 +1262,7 @@ class ModelHost:
             "error": self.error,
             "load_seconds": self.load_seconds,
             "progress": self._progress_now(),
+            "device": self.device or "",
         }
         if self.started_at:
             if self.state == "loading":

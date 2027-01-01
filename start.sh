@@ -15,11 +15,15 @@ mkdir -p models data
 #   ./start.sh                                                      # 交互菜单：先选安装方式，再选 PyTorch 版本
 #   ./start.sh --install=web --auto                                # 网页安装页，自动确认
 #   ./start.sh --install=skip                                      # 跳过完整安装，先进入管理后台
-#   ./start.sh --tray                                              # 装好后后台运行 + macOS 顶部菜单栏图标（Windows 为托盘），可关闭终端
+#   ./start.sh                                                     # 自动选运行方式：macOS 桌面→菜单栏后台；Linux 桌面→后台+浏览器；Linux 服务器/SSH→后台且不弹浏览器
+#   ./start.sh --tray                                              # 后台运行 + macOS 顶部菜单栏图标，可关闭终端（Linux 未适配托盘时自动转纯后台）
 #   ./start.sh --background                                        # 纯后台运行（无托盘/菜单栏图标），可关闭终端
+#   ./start.sh --tray --no-open                                    # 后台运行且不自动打开浏览器
+#   ./start.sh --foreground                                        # 强制前台运行（保持终端窗口；Ctrl+C 停止）
+#   ./start.sh --host=0.0.0.0                                      # 监听所有网卡（Linux 服务器远程访问；等同 RETROSIN_HOST=0.0.0.0）
 #   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
 # Linux 固定模型目录：默认应用目录内 models/，也可由 --models-dir 或链接指定。
-QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""; RUN_MODE=""; NO_OPEN=""
+QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""; RUN_MODE=""; NO_OPEN=""; HOST_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --models-dir=*) MODELS_DIR="${1#--models-dir=}"; shift ;;
@@ -36,6 +40,9 @@ while [ $# -gt 0 ]; do
     --query=*) QUERY="${1#--query=}"; shift ;;
     --tray|--menubar) RUN_MODE=tray; shift ;;
     --background|--bg|--daemon) RUN_MODE=background; shift ;;
+    --foreground|--fg) RUN_MODE=foreground; shift ;;
+    --host=*) HOST_ARG="${1#--host=}"; shift ;;
+    --host) HOST_ARG="${2:-}"; shift 2 ;;
     --no-open) NO_OPEN=1; shift ;;
     \?*) QUERY="${1#\?}"; shift ;;
     http://127.0.0.1:*|http://localhost:*)
@@ -43,6 +50,9 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+if [ -n "$HOST_ARG" ]; then
+  export RETROSIN_HOST="$HOST_ARG"
+fi
 case "$INSTALL" in
   direct|web|skip|"") ;;
   *)
@@ -88,24 +98,83 @@ else
   fi
 fi
 
-open_url() {
-  local url="$1"
-  # Linux 服务器 / SSH / 容器通常没有桌面会话：只打印地址，不尝试拉起浏览器
+is_ssh_session() {
+  [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CLIENT:-}" ]
+}
+
+has_gui_session() {
+  # 是否有可用的图形桌面会话（SSH / 容器 / 无 DISPLAY 的 Linux 服务器都算无桌面）
+  if is_ssh_session; then return 1; fi
   case "$(uname -s)" in
+    Darwin)
+      if command -v launchctl >/dev/null 2>&1; then
+        local mgr
+        mgr="$(launchctl managername 2>/dev/null || true)"
+        [ "$mgr" = "Aqua" ] && return 0
+        [ -n "$mgr" ] && return 1
+      fi
+      return 0
+      ;;
     Linux)
       if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${XDG_CURRENT_DESKTOP:-}" ]; then
-        (command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1 &) || true
+        return 0
       fi
-      echo "[RetroSyn] 请在浏览器打开：$url"
+      return 1
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+open_url() {
+  local url="$1"
+  if [ -n "$NO_OPEN" ]; then
+    echo "[RetroSyn] 已指定 --no-open：请在浏览器手动打开：$url"
+    return 0
+  fi
+  if is_ssh_session; then
+    echo "[RetroSyn] 检测到 SSH 远程会话：不会在远端打开浏览器，请在本地浏览器访问：$url"
+    return 0
+  fi
+  # Linux 服务器 / 容器 / 无桌面环境：只打印地址，不尝试拉起浏览器
+  case "$(uname -s)" in
+    Linux)
+      if has_gui_session; then
+        (command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1 &) || true
+        echo "[RetroSyn] 已尝试打开浏览器：$url"
+      else
+        echo "[RetroSyn] 未检测到桌面环境（服务器 / 容器），不自动打开浏览器"
+        echo "[RetroSyn] 请在浏览器访问：$url"
+      fi
       ;;
     Darwin)
-      (command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1 &) || true
+      if has_gui_session; then
+        (command -v open >/dev/null 2>&1 && open "$url" >/dev/null 2>&1 &) || true
+      fi
       echo "[RetroSyn] 请在浏览器打开：$url"
       ;;
     *)
       echo "[RetroSyn] 请在浏览器打开：$url"
       ;;
   esac
+}
+
+print_remote_hint() {
+  local port="$1"
+  local bind="${RETROSIN_HOST:-127.0.0.1}"
+  echo "[RetroSyn] 无图形桌面/SSH 服务器：不会自动打开浏览器，请手动访问管理后台"
+  if [ "$bind" = "127.0.0.1" ] || [ "$bind" = "localhost" ] || [ "$bind" = "::1" ]; then
+    echo "[RetroSyn]   本机/转发后访问：http://127.0.0.1:${port}/admin"
+    echo "[RetroSyn]   当前只监听 127.0.0.1，远程直接访问不到；两种远程访问方式："
+    echo "[RetroSyn]     1) SSH 隧道（推荐）：在你自己的电脑执行"
+    echo "[RetroSyn]        ssh -L ${port}:127.0.0.1:${port} 用户名@服务器IP"
+    echo "[RetroSyn]        然后浏览器打开 http://127.0.0.1:${port}/admin"
+    echo "[RetroSyn]     2) 对外开放监听：使用 RETROSIN_HOST=0.0.0.0 ./start.sh --background"
+    echo "[RetroSyn]        （或 ./start.sh --host=0.0.0.0 --background）"
+    echo "[RetroSyn]        然后浏览器访问 http://服务器IP:${port}/admin（注意防火墙与访问安全）"
+  else
+    echo "[RetroSyn]   已在 ${bind} 上监听：请访问 http://服务器IP:${port}/admin（或 http://127.0.0.1:${port}/admin 本机）"
+  fi
+  echo "[RetroSyn]   日志：data/launcher.log、data/gateway.log；停止：kill \$(cat data/launcher.pid)"
 }
 
 url_encode() {
@@ -210,13 +279,19 @@ ask_install_mode() {
   echo "  1) 直接安装     在当前终端直接安装并实时显示进度（无需浏览器，适合服务器 / SSH / 容器）"
   echo "  2) 网页安装页   启动安装确认页，在浏览器里确认后安装（有桌面环境时自动打开）"
   echo "  3) 进管理后台   先跳过完整安装（仅最小网关依赖），进管理后台后在「设置 → 运行环境」补装"
-  printf "[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 2）："
+  local def="2"
+  if ! has_gui_session; then
+    def="1"
+    echo "[RetroSyn] 未检测到图形桌面（服务器 / SSH / 容器）：默认 1) 直接安装，无需浏览器"
+  fi
+  printf "[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 %s）：" "$def"
   local ans=""
   read -r -t 10 ans || true
   echo ""
   case "$ans" in
     1) INSTALL=direct ;;
     3) INSTALL=skip ;;
+    "") if [ "$def" = "1" ]; then INSTALL=direct; else INSTALL=web; fi ;;
     *) INSTALL=web ;;
   esac
   echo "[RetroSyn] 已选择安装方式：${INSTALL}"
@@ -238,11 +313,11 @@ ask_torch_variant() {
     hint="检测到可用 NVIDIA GPU：${name:-未知型号}（CUDA ≥ 12.1），推荐 GPU 版"
     gpu_opt="2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
   elif [ "$sys_name" = "Darwin" ]; then
-    hint="${reason:-macOS 不支持 NVIDIA CUDA 加速，将安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行}"
-    gpu_opt="2) GPU 版：仅 Windows / Linux 可用（macOS 不支持 CUDA，选此项也会回退 CPU 版）"
+    hint="${reason:-macOS 不支持 NVIDIA CUDA 加速，将安装 macOS 版 PyTorch（CPU 运行；Apple 芯片可用时自动启用 MPS 加速）}"
+    gpu_opt="2) GPU 版：仅 Windows / Linux 可用（macOS 不支持 CUDA，选此项会自动改为 CPU 版并继续安装，不会失败）"
   else
     hint="${reason:-未检测到可用 NVIDIA GPU，将安装 CPU 版}"
-    gpu_opt="2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
+    gpu_opt="2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；本机不可用时自动回退 CPU 版并继续安装）"
   fi
   echo ""
   echo "[RetroSyn] ${hint}"
@@ -259,6 +334,9 @@ ask_torch_variant() {
     3) MODE=cpu ;;
     *) MODE=auto ;;
   esac
+  if [ "$MODE" = "gpu" ] && [ "$can" != "1" ]; then
+    echo "[RetroSyn] 提示：本机未检测到可用 NVIDIA GPU，安装时会自动回退 CPU 版并继续安装（无需手动处理）"
+  fi
   echo "[RetroSyn] 已选择 PyTorch 版本：${MODE}"
 }
 
@@ -415,6 +493,43 @@ health_ok() {
   "$PY" -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/v1/health', timeout=1.5).status==200 else 1)" "$PORT" >/dev/null 2>&1
 }
 
+resolve_run_mode() {
+  # 未显式指定运行方式时按设备环境自动选择：
+  # - macOS 桌面会话 → --tray（后台常驻 + 顶部菜单栏图标）
+  # - macOS 无桌面/SSH → --background --no-open
+  # - Linux 桌面 → --background（自动打开浏览器）
+  # - Linux 服务器/SSH/容器 → --background --no-open（只打印地址，手动远程访问）
+  # - 其他（如 Windows Git Bash）→ --foreground
+  if [ -n "$RUN_MODE" ]; then return 0; fi
+  local auto_msg=""
+  case "$(uname -s)" in
+    Darwin)
+      if has_gui_session; then
+        RUN_MODE=tray
+        auto_msg="macOS 桌面会话 → 后台常驻 + 顶部菜单栏图标（等同 --tray）"
+      else
+        RUN_MODE=background
+        NO_OPEN=1
+        auto_msg="macOS 无桌面/SSH 会话 → 纯后台运行且不弹浏览器（等同 --background --no-open）"
+      fi
+      ;;
+    Linux)
+      RUN_MODE=background
+      if has_gui_session; then
+        auto_msg="Linux 桌面会话 → 后台运行并自动打开浏览器（等同 --background）"
+      else
+        NO_OPEN=1
+        auto_msg="Linux 服务器/SSH/容器（无桌面）→ 纯后台运行且不自动打开浏览器（等同 --background --no-open）"
+      fi
+      ;;
+    *)
+      RUN_MODE=foreground
+      auto_msg="当前平台 → 前台运行（等同 --foreground；停止请按 Ctrl+C）"
+      ;;
+  esac
+  echo "[RetroSyn] 自动选择运行方式：${auto_msg}"
+}
+
 launch_detached() {
   # 后台常驻（可关闭终端）：macOS 顶部菜单栏图标 + 网关子进程；其余情况纯后台
   mkdir -p data
@@ -422,7 +537,7 @@ launch_detached() {
   local mode="$RUN_MODE"
   if [ "$mode" = "tray" ]; then
     if [ "$(uname -s)" != "Darwin" ]; then
-      echo "[RetroSyn] 当前系统未适配桌面托盘图标，改为纯后台运行（无托盘）"
+      echo "[RetroSyn] 当前系统暂未适配托盘/菜单栏图标，已改为纯后台运行（--background）"
       mode="background"
     fi
   fi
@@ -443,17 +558,27 @@ launch_detached() {
     echo "[RetroSyn] 服务已在后台运行（PID ${pid}）· 管理界面：http://127.0.0.1:${PORT}/admin"
     if [ "$mode" = "tray" ]; then
       echo "[RetroSyn] 可以关闭本终端；屏幕右上角菜单栏会出现 RetroSyn 图标（打开管理后台 / 重启服务 / 退出服务）"
+      echo "[RetroSyn] 停止服务：菜单栏「退出服务」或 kill \$(cat data/launcher.pid)"
+    elif has_gui_session && [ -z "$NO_OPEN" ]; then
+      echo "[RetroSyn] 可以关闭本终端；停止服务：kill \$(cat data/launcher.pid)"
+      open_url "http://127.0.0.1:${PORT}/admin"
     else
       echo "[RetroSyn] 可以关闭本终端；停止服务：kill \$(cat data/launcher.pid)"
+      if has_gui_session; then
+        echo "[RetroSyn] 已指定 --no-open：未自动打开浏览器，请手动访问 http://127.0.0.1:${PORT}/admin"
+      else
+        print_remote_hint "$PORT"
+      fi
     fi
   else
     echo "[RetroSyn] 后台启动未确认就绪（PID ${pid}），请查看 ${log} 与 data/gateway.log"
   fi
 }
 
+resolve_run_mode
 echo "[RetroSyn] 环境就绪 · 管理界面地址：http://127.0.0.1:$PORT/admin"
 echo "[RetroSyn] 所有配置均在 Web「设置」页修改，无需编辑 .env 或任何环境变量"
-if [ -n "$RUN_MODE" ]; then
+if [ -n "$RUN_MODE" ] && [ "$RUN_MODE" != "foreground" ]; then
   launch_detached
   exit 0
 fi

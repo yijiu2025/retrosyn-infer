@@ -831,13 +831,15 @@ def detect_gpu() -> Dict[str, Any]:
             if names:
                 info["name"] = names[0]
                 info["reason"] = (
-                    "检测到 %s，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 GPU 加速，"
-                    "只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行" % names[0]
+                    "检测到 %s，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 NVIDIA GPU 加速；"
+                    "将安装 macOS 版 PyTorch（Apple 芯片可用时自动启用 MPS 加速，否则 CPU 运行）；"
+                    "如需 NVIDIA GPU 加速请在 Linux 或 Windows 上运行" % names[0]
                 )
             else:
                 info["reason"] = (
-                    "macOS 不支持 NVIDIA CUDA 加速（仅 Apple 芯片的 MPS 可用，且本项目推理未启用），"
-                    "只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行"
+                    "macOS 不支持 NVIDIA CUDA 加速，将安装 macOS 版 PyTorch"
+                    "（Apple 芯片 MPS 可用时自动启用，否则 CPU 运行）；"
+                    "如需 NVIDIA GPU 加速请在 Linux 或 Windows 上运行"
                 )
             return info
         if sys.platform.startswith("linux"):
@@ -3167,10 +3169,16 @@ def switch_torch(variant: str) -> int:
     try:
         if variant == "gpu":
             if sys.platform == "darwin":
-                raise RuntimeError("macOS 不支持 CUDA 版 PyTorch（不支持 GPU 版切换）")
+                raise RuntimeError(
+                    "macOS 不支持 CUDA 版 PyTorch，无法切换到 GPU 版（当前环境保持不变；"
+                    "Apple 芯片的 MPS 加速会在 macOS 版 PyTorch 上自动启用，无需切换）"
+                )
             gpu = detect_gpu()
             if not gpu.get("can_gpu", gpu.get("available")):
-                raise RuntimeError("本机未检测到可用 NVIDIA GPU（或驱动 CUDA < 12.1），无法安装 GPU 版")
+                raise RuntimeError(
+                    "本机未检测到可用 NVIDIA GPU（或驱动 CUDA < 12.1），无法安装 GPU 版；"
+                    "当前版本保持不变，继续使用 CPU 版即可"
+                )
             _pip_run(py, ["uninstall", "-y"] + ["torch", "torchvision"] + pyg_names,
                      8.0, 20.0, "卸载 CPU 版 PyTorch 与 PyG 扩展")
             src = pick_torch_index("gpu")
@@ -4237,7 +4245,8 @@ def direct_install(mode: str = "auto", mirror: str = "auto", models_dir: str = "
             why = "已指定 GPU 版（CUDA 12.1）"
         else:
             chosen = "cpu"
-            why = "指定了 GPU 版，但本机不可用（" + str(gpu.get("reason") or "未检测到可用 NVIDIA GPU") + "），已回退 CPU 版"
+            why = ("指定了 GPU 版，但本机不可用（" + str(gpu.get("reason") or "未检测到可用 NVIDIA GPU") +
+                   "），已自动回退 CPU 版并继续安装（无需手动处理）")
     else:
         chosen = "gpu" if can_gpu else "cpu"
         why = ("自动选择 GPU 版：" if can_gpu else "自动选择 CPU 版：") + str(gpu.get("reason") or "")

@@ -53,10 +53,18 @@ class TemplateLocalizationModel(RuleBasedRetrosynthesizer, ExternalBackwardReact
 
         # Unpack the rewrite atom outputs by rule ID. The `batch_idx` tensor is sorted, so we find
         # group boundaries with `unique_consecutive` and then split.
-        _, counts = torch.unique_consecutive(self.model.all_rewrites_batch_idx, return_counts=True)
-        self.all_rewrites_atom_outputs_list: list[torch.Tensor] = list(
-            torch.split(self.model.all_rewrites_atom_outputs, counts.tolist())
-        )
+        _batch_idx = self.model.all_rewrites_batch_idx
+        _atom_out = self.model.all_rewrites_atom_outputs
+        if _batch_idx.device.type != "cpu":
+            # MPS 等非 CPU 设备上 unique_consecutive / split 行为不稳定（会得到错误的
+            # split_sizes 并报错），先在 CPU 上分组再搬回设备。
+            _, counts = torch.unique_consecutive(_batch_idx.cpu(), return_counts=True)
+            self.all_rewrites_atom_outputs_list: list[torch.Tensor] = [
+                chunk.to(self.device) for chunk in torch.split(_atom_out.cpu(), counts.tolist())
+            ]
+        else:
+            _, counts = torch.unique_consecutive(_batch_idx, return_counts=True)
+            self.all_rewrites_atom_outputs_list = list(torch.split(_atom_out, counts.tolist()))
 
     @property
     def _rule_application_server_kwargs(self) -> dict[str, Any]:

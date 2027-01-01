@@ -102,6 +102,12 @@ def _already_running(port: int) -> bool:
 
 
 def _open_url(url: str) -> None:
+    # 无桌面 / SSH / 远程服务器：不尝试拉起浏览器（由 start.sh 打印地址让用户手动访问）
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
+        return
+    if sys.platform.startswith("linux"):
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_CURRENT_DESKTOP")):
+            return
     try:
         webbrowser.open(url)
     except Exception:  # noqa: BLE001

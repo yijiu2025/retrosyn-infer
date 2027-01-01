@@ -12,6 +12,7 @@ from syntheseus.interface.reaction import ReactionMetaData
 from syntheseus.reaction_prediction.inference_base import ExternalBackwardReactionModel
 
 from retrochimera import inference
+from retrochimera.utils.device import resolve_device
 from retrochimera.utils.logging import get_logger
 from retrochimera.utils.misc import lookup_by_name
 
@@ -28,6 +29,7 @@ class RetroChimeraModel(ExternalBackwardReactionModel):
         probability_from_score_temperature: float = 8.0,
         consensus_only: bool = False,
         call_submodels_in_parallel: bool = True,
+        device: Optional[str] = None,
         **kwargs,
     ) -> None:
         """Initializes the RetroChimera model wrapper.
@@ -55,8 +57,12 @@ class RetroChimeraModel(ExternalBackwardReactionModel):
                 model_kwargs[key] = value
                 del kwargs[key]
 
+        # 设备选择：显式 device > 环境变量 RETROSIN_DEVICE > 自动（CUDA → MPS → CPU）；
+        # 指定设备不可用时回退 CPU，避免在无 CUDA 的机器上直接按 cuda 加载报错。
+        resolved_device = resolve_device(device)
+
         # Having removed kwargs meant for constituent models we can now call base class `__init__`.
-        super().__init__(*args, model_dir=model_dir, **kwargs)
+        super().__init__(*args, model_dir=model_dir, device=resolved_device, **kwargs)
 
         self._init_from_dir(model_dir=model_dir, model_data=model_data, model_kwargs=model_kwargs)
         self.probability_from_score_temperature = probability_from_score_temperature

@@ -1789,7 +1789,11 @@ def _torch_switch_check(variant: str, probe_net: bool = True) -> Dict[str, Any]:
     gpu_supported = False
     if variant == "gpu":
         if not gpu_name:
-            msg = "本机未检测到 NVIDIA GPU，无法安装 GPU 版 PyTorch（请使用 CPU 版）"
+            if sys.platform == "darwin":
+                msg = ("macOS 不支持 CUDA 版 PyTorch，无法切换到 GPU 版（继续使用当前版本即可；"
+                       "Apple 芯片上 macOS 版 PyTorch 会自动启用 MPS 加速，无需切换）")
+            else:
+                msg = "本机未检测到 NVIDIA GPU，无法安装 GPU 版 PyTorch（继续使用 CPU 版即可，无需其他操作）"
             _add("设备支持", False, msg)
             problems.append(msg)
         else:

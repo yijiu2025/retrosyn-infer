@@ -19,6 +19,8 @@ cd retrosyn-infer
 
 仓库文件名是 `retrosyn-infer`；下文命令里的目录名按你实际克隆后的目录执行即可。
 
+> **Linux 与 macOS 的命令完全一致**：两边都执行 `./start.sh`（同一份 bash 脚本，参数通用）；Windows 才用 `start.bat`。
+
 ### macOS
 
 ```bash
@@ -35,34 +37,47 @@ chmod +x start.sh scripts/*.sh
 ./start.sh --install=direct --mode=auto   # 自动：检测到可用 NVIDIA GPU 装 GPU 版，否则 CPU 版
 ```
 
-> `--mode=gpu` 在没检测到可用 NVIDIA GPU 时会明确提示并回退 CPU 版（不会静默装错）。
+> `--mode=gpu` 在没检测到可用 NVIDIA GPU 时会明确提示并**自动回退 CPU 版继续安装**（不会静默装错，也不会失败中断）。
 
 **macOS 与 Linux 的 GPU 检测提示不一样（按平台区分）**
 
 | 平台 | 检测依据 | 没有可用 GPU 时的提示 |
 |---|---|---|
-| macOS | 系统本身不支持 NVIDIA CUDA，只会用 `system_profiler` 读取显卡型号用于说明 | 有 NVIDIA 显卡：「检测到 NVIDIA GeForce RTX 4070，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 GPU 加速，只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行」；无 NVIDIA 显卡：「macOS 不支持 NVIDIA CUDA 加速……只能安装 CPU 版」。直接安装菜单里 GPU 版标注「仅 Windows / Linux 可用（选此项也会回退 CPU 版）」 |
+| macOS | 系统本身不支持 NVIDIA CUDA，只会用 `system_profiler` 读取显卡型号用于说明 | 有 NVIDIA 显卡：「检测到 NVIDIA GeForce RTX 4070，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 NVIDIA GPU 加速；将安装 macOS 版 PyTorch（Apple 芯片可用时自动启用 MPS 加速，否则 CPU 运行）；如需 NVIDIA GPU 加速请在 Linux 或 Windows 上运行」；无 NVIDIA 显卡：「macOS 不支持 NVIDIA CUDA 加速，将安装 macOS 版 PyTorch（Apple 芯片 MPS 可用时自动启用，否则 CPU 运行）……」。直接安装菜单里 GPU 版标注「仅 Windows / Linux 可用（选此项会自动改为 CPU 版并继续安装，不会失败）」 |
 | Linux | `nvidia-smi`（PATH 找不到时兜底 `/usr/bin`、`/usr/local/bin`、`/usr/local/nvidia/bin`、`/opt/nvidia/bin`、`/usr/lib/wsl/lib`）+ `lspci` 判断是否有 NVIDIA 显卡 | 有显卡但没驱动：「检测到 NVIDIA 显卡（NVIDIA GeForce RTX 4070），但未找到 nvidia-smi：NVIDIA 驱动未安装或不在 PATH，将安装 CPU 版；安装驱动（CUDA ≥ 12.1）后重新运行 ./start.sh 即可自动识别 GPU」；无显卡：「未检测到 NVIDIA 显卡与 nvidia-smi，将安装 CPU 版」 |
 | Windows | `nvidia-smi`（PATH + `System32` / `NVIDIA Corporation\NVSMI` 兜底） | 「未检测到 nvidia-smi（未安装 NVIDIA 显卡驱动），将安装 CPU 版」 |
 
 Linux 上驱动 CUDA < 12.1 时提示「驱动 CUDA 版本低于 12.1，GPU 版不可用（将安装 CPU 版）」；检测到可用 GPU 时提示「检测到可用 NVIDIA GPU：型号（CUDA ≥ 12.1），推荐 GPU 版」。
 
-### macOS 后台运行（菜单栏图标，不必一直开终端）
+### 运行方式自动选择（Linux / macOS 通用）
 
-装好环境后不想保留终端窗口，可以让服务后台常驻：
+装好环境后直接执行 `./start.sh`（首次 `./start.sh --install=direct` 装完也会自动接续），会按当前设备环境自动选择运行方式，不必记参数：
+
+| 设备环境 | `./start.sh` 自动行为 | 等效显式命令 | 浏览器 |
+|---|---|---|---|
+| macOS 桌面会话 | 后台常驻 + 屏幕右上角菜单栏 RetroSyn 图标，可关闭终端 | `./start.sh --tray` | 自动打开一次 |
+| macOS 无桌面 / SSH | 纯后台常驻，不弹浏览器 | `./start.sh --background --no-open` | 不打开 |
+| Linux 桌面（`DISPLAY` / Wayland） | 后台常驻（Linux 暂未适配托盘图标），可关闭终端 | `./start.sh --background` | 自动打开一次 |
+| Linux 服务器 / SSH / 容器 | 纯后台常驻，**不自动打开浏览器**，只打印地址与远程访问方法 | `./start.sh --background --no-open` | 不打开，手动访问 |
+
+手动指定（Linux / macOS 一模一样）：
 
 ```bash
-./start.sh --tray          # 后台运行 + 菜单栏图标（返回命令行，可关闭终端）
-./start.sh --background    # 纯后台运行，无图标
-./start.sh --tray --no-open   # 后台运行且不自动弹浏览器
+./start.sh --tray              # 后台常驻 + macOS 顶部菜单栏图标（Linux 自动转纯后台并提示）
+./start.sh --tray --no-open    # 后台常驻且不自动弹浏览器
+./start.sh --background        # 纯后台常驻（无图标；服务器/SSH 推荐）
+./start.sh --foreground        # 强制前台运行（保留终端窗口，Ctrl+C 停止）
+./start.sh --no-open           # 不自动打开浏览器（可与任意模式组合）
+./start.sh --host=0.0.0.0      # 监听所有网卡供远程访问（等同 RETROSIN_HOST=0.0.0.0）
 ```
 
-- macOS 没有 Windows 的「右下角系统托盘」，对应位置是**屏幕右上角菜单栏**：点击 RetroSyn 图标弹出菜单
-  「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。
-- 菜单栏图标由 `--tray-host` 宿主进程显示（Cocoa 要求主线程），网关在 `--background` 子进程运行；
-  设置页「重启生效」/ 自更新导致子进程退出码 42 时宿主会自动重新拉起。
-- 查看日志：`data/launcher.log`、`data/gateway.log`；退出：菜单栏「退出服务」或 `kill $(cat data/launcher.pid)`。
-- 如果首次运行 `--tray` 时环境还没装，仍会先走安装流程（终端直接安装 / 网页安装页），装完自动转入后台。
+- **macOS 菜单栏图标**：macOS 没有 Windows 的「右下角系统托盘」，对应位置是**屏幕右上角菜单栏**；点击 RetroSyn 图标弹出「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。菜单栏图标由 `--tray-host` 宿主进程显示（Cocoa 要求主线程），网关在 `--background` 子进程运行；设置页「重启生效」/ 自更新导致子进程退出码 42 时宿主自动重新拉起。
+- **Linux 服务器不会自动打开浏览器**：检测到 SSH（`SSH_CONNECTION` / `SSH_TTY`）或没有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP` 时不会调用 `xdg-open`，只打印访问地址和远程访问指引。
+- **Linux 远程访问（默认只监听 `127.0.0.1`）**，二选一：
+  1. **SSH 隧道（推荐）**：在你自己的电脑执行 `ssh -L 8001:127.0.0.1:8001 用户名@服务器IP`，然后本机浏览器打开 `http://127.0.0.1:8001/admin`；
+  2. **对外开放监听**：`RETROSIN_HOST=0.0.0.0 ./start.sh --background`（或 `./start.sh --host=0.0.0.0 --background`），再访问 `http://服务器IP:8001/admin`（注意防火墙与访问安全，公网建议 TLS 反向代理）。
+- 日志：`data/launcher.log`、`data/gateway.log`；停止后台服务：`kill $(cat data/launcher.pid)`（macOS 也可菜单栏「退出服务」）。
+- 如果首次运行时环境还没装，仍会先走安装流程（终端直接安装 / 网页安装页 / 跳过进后台），装完自动按上表转入对应运行方式。
 
 ### Linux
 
@@ -72,7 +87,7 @@ chmod +x start.sh scripts/*.sh
 ./start.sh
 ```
 
-Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入默认 2）：
+Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入默认 2；无桌面 / SSH / 容器环境默认 1 直接安装）：
 
 ```
 [RetroSyn] 检测到运行环境尚未安装，请选择安装方式：
@@ -101,8 +116,10 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 ./start.sh --install=direct --mode=cpu      # 直接装 CPU 版
 ```
 
+无图形桌面 / SSH / 容器环境（交互终端）默认选项为 `1` 直接安装（不需要浏览器）；有桌面的交互终端默认 `2` 网页安装页；
 非交互环境（管道 / `nohup` / 无 TTY）不会弹菜单，默认走网页安装页；
 服务器/无人值守请显式加 `--install=direct`（不带 `--mode` 时等同 `--mode=auto`，有 GPU 就装 GPU 版）或 `--auto`。
+装好后 Linux 默认自动后台运行（桌面环境自动开浏览器；服务器/SSH 不打开浏览器，只打印地址与远程访问指引）。
 
 ### 三种安装方式对照
 
@@ -114,7 +131,7 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 
 参数说明：
 
-- `--mode=auto|gpu|cpu`：PyTorch 方案，`auto` = 有可用 GPU 时装 GPU 版否则 CPU；`gpu` = 强制 GPU 版（本机不可用时提示并回退 CPU）；`cpu` = 强制 CPU 版。直接安装时不给 `--mode` 会在终端里询问选哪个
+- `--mode=auto|gpu|cpu`：PyTorch 方案，`auto` = 有可用 GPU 时装 GPU 版否则 CPU；`gpu` = 强制 GPU 版（本机不可用时提示并自动回退 CPU 版继续安装）；`cpu` = 强制 CPU 版。直接安装时不给 `--mode` 会在终端里询问选哪个
 - `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像，`auto` = 测速选最快
 - `--models-dir=/path`：固定模型权重目录（不传默认是应用目录下 `models/`，权重放这里即可）
 - `--auto`：全自动，不等页面确认直接开始安装（网页模式和命令行都生效）
@@ -203,9 +220,13 @@ curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
   - `install_url()` 正常打印带参数的直达安装链接
   - `--auto` 直接开始安装，无浏览器也不会一直停在「等待确认」
   - 识别 `manylinux` 轮子；torch 多线程分片下载到 `data/bootstrap/wheels/`，失败回退 pip 直连
+- **GPU 版本选择 / Apple 芯片 MPS 自动兜底**
+  - macOS 或 Linux 没有可用 NVIDIA GPU 时选了 GPU 版（`--mode=gpu` / 菜单选 2 / 网页选 GPU）：打印原因并**自动回退 CPU 版继续安装**，不会报错中断；后台「切换 GPU 版」不可用时直接置灰并提示，不会卸载当前可用版本；Linux 有 GPU 但 CUDA 轮子下载失败也自动改装 CPU 版
+  - Apple 芯片 MPS：macOS 版 PyTorch 自带 MPS；真正的 Apple 芯片 Mac 上模型自动优先用 MPS（`cuda` → `mps` → `cpu`），加载时自检、遇到不支持算子或驱动异常自动回退 CPU 重试；Intel/黑苹果默认不自动启用（实测该环境 MPS 驱动不稳定）；`RETROSIN_DEVICE=cpu` 可固定 CPU；worker 日志显示 `推理设备：mps/cpu`
 - **通用**
   - 模型 worker 加载失败会自动回收子进程并清 pid（不会残留占用 `8111` 导致下次 `address already in use`）
   - 模型卡片「环境缺失」可一键跳到「系统设置 → 运行环境」修复；接口返回 `503 ENV_NOT_READY`
+  - 运行方式按环境自动选择（macOS 桌面菜单栏后台 / Linux 桌面后台+浏览器 / Linux 服务器后台且不弹浏览器），详见第 1 节
 
 ---
 
@@ -240,21 +261,24 @@ rm -rf runtime data
 | 下载慢 / 镜像超时 | 指定 `--mirror=tsinghua`（或 ustc / aliyun / tencent / pypi），或重跑（会复用已下载文件） |
 | 提示端口 8001 被占用 | 先关掉占用程序，或在已装好后的后台「设置」里改端口；安装阶段可用 `lsof -nP -iTCP:8001` 查看占用进程 |
 | 终端输出「安装器退出（代码 1）」 | 看 `data/bootstrap/bootstrap-py.error` 末尾 20 行与 `data/bootstrap/install.log` 最后几十行，常见为网络中断或磁盘空间不足 |
-| 想在 Linux 上后台长跑 | `tmux`/`screen` 里执行 `./start.sh --install=direct ...`；装完后服务本身前台常驻，可用 systemd 托管 |
+| 想在 Linux 上后台长跑 | 直接 `./start.sh` 会自动后台常驻（服务器/SSH 不弹浏览器，只打印地址）；也可显式 `./start.sh --background` 或 `--background --no-open`；配合 systemd 时可先用 `./start.sh --install=direct --mode=auto` 装完，之后用 `./start.sh --background` 启动，日志看 `data/gateway.log` |
+| Linux 服务器打不开管理后台 / 远程访问 | 默认只监听 `127.0.0.1`。用 SSH 隧道：本地 `ssh -L 8001:127.0.0.1:8001 用户@服务器IP` 后打开 `http://127.0.0.1:8001/admin`；或 `./start.sh --host=0.0.0.0 --background`（等同 `RETROSIN_HOST=0.0.0.0`）后访问 `http://服务器IP:8001/admin`（注意防火墙/安全） |
+| 选了 GPU 版但本机是 macOS / 没有 NVIDIA 显卡 | 不会失败：安装器说明原因后自动回退 CPU 版继续安装；管理后台切 GPU 版会置灰并提示。Apple 芯片 Mac 会自动尝试 MPS（失败回退 CPU），可用 `RETROSIN_DEVICE=cpu` 固定 CPU |
 | 模型加载报 `503 ENV_NOT_READY` / 卡片显示「环境缺失」 | 说明依赖没装全：后台「设置 → 运行环境」点「补装运行环境 / 校验并修复环境」，或重新执行 `./start.sh --install=direct` |
 
 ---
 
 ## 7. 正版 macOS 能跑吗？
 
-能，但只有 CPU 版（macOS 上任何机器都没有可用的 NVIDIA CUDA）：
+能，但 macOS 上任何机器都没有可用的 NVIDIA CUDA；Apple 芯片可自动尝试 MPS 加速（失败自动回退 CPU）：
 
 | 机器 | 能否跑 | 说明 |
 |---|---|---|
-| 正版 Intel Mac（x86_64） | ✅ 开箱可用 | 与本机流程完全一致，装 CPU 版即可；检测到 NVIDIA 显卡也只会在提示里说明 macOS 不支持 CUDA |
-| 正版 Apple Silicon Mac（arm64） | ✅ 需 Rosetta 2 | `torch_scatter / torch_sparse / torch_cluster` 只有 `macosx_11_0_x86_64` 预编译轮子、没有 arm64 轮子（源码编译需 Xcode 工具链）。安装器会自动使用 **x86_64 便携 Python + Rosetta 2**；先执行一次 `softwareupdate --install-rosetta --agree-to-license`，之后 `./start.sh --install=direct --mode=cpu` 即可；CPU 推理经过 Rosetta 会慢一些 |
-| Apple 芯片想用 GPU（MPS） | ❌ 暂不支持 | 本项目推理链路只支持 `cuda` / `cpu` 设备，且 PyG 稀疏扩展在 MPS 上不可用；未做 MPS 适配 |
+| 正版 Intel Mac（x86_64） | ✅ 开箱可用（CPU） | 与本机流程一致，装 CPU 版即可；检测到 NVIDIA 显卡也只会提示 macOS 不支持 CUDA；MPS 默认不自动启用 |
+| 正版 Apple Silicon Mac（arm64） | ✅ 需 Rosetta 2 | `torch_scatter / torch_sparse / torch_cluster` 只有 `macosx_11_0_x86_64` 预编译轮子、没有 arm64 轮子（源码编译需 Xcode 工具链）。安装器自动使用 **x86_64 便携 Python + Rosetta 2**；先执行一次 `softwareupdate --install-rosetta --agree-to-license`，之后 `./start.sh --install=direct --mode=cpu` 即可；CPU 推理经过 Rosetta 会慢一些 |
+| Apple 芯片想用 GPU（MPS） | ⚙️ 自动尝试，失败回退 CPU | macOS 版 PyTorch 自带 MPS；真正的 Apple 芯片 Mac 上模型自动按 `cuda → mps → cpu` 选设备，加载时先自检，不支持算子/驱动异常自动回退 CPU 重试；`RETROSIN_DEVICE=cpu` 固定 CPU、`RETROSIN_DEVICE=mps` 强制尝试 |
 | NVIDIA GPU 加速 | ❌ 任何 macOS 都不行 | macOS 没有 NVIDIA 驱动与 CUDA；需要 GPU 请用 Linux / Windows（见第 8 节在 macOS 上测试 Linux 版） |
+| 选 GPU 版但本机不支持 | ✅ 自动回退 CPU | 安装器提示原因并自动改装 CPU 版继续安装，不会失败；后台切 GPU 版按钮会置灰提示 |
 
 另外，全新 Mac 若没有系统 Python，`start.sh` 的自举现在会按系统下载对应的 macOS 便携 Python（x86_64 / Apple 芯片走 Rosetta 的 x86_64）。
 
@@ -262,7 +286,7 @@ rm -rf runtime data
 
 ## 8. 在 macOS 上测试 Linux 版（可选）
 
-macOS 不能运行 Linux 版安装流程（`start.sh` 的菜单与依赖解析在两边不同），也不能把 NVIDIA 显卡透传给虚拟机/容器。
+Linux 与 macOS 的 `start.sh` 命令完全一样，但依赖轮子不同（macOS 没有 CUDA / manylinux），且 macOS 不能把 NVIDIA 显卡透传给虚拟机/容器。
 想在这台 Mac 上验证 Linux 版，按能验证的范围选一种：
 
 ### 方式 A：Docker 容器（最快，验证 Linux 安装/推理全流程，CPU）
