@@ -110,6 +110,7 @@ Linux / macOS 共用同一份 `start.sh`（bash），教程里的所有命令两
 ```
 
 - 后台模式命令会返回终端；日志在 `data/launcher.log`、`data/gateway.log`；停止服务：`kill $(cat data/launcher.pid)`（macOS 也可点菜单栏「退出服务」）。
+- **macOS 图形界面下菜单栏图标强制显示**：只要有桌面会话（Aqua，非 SSH），即使传 `--background` / `--foreground` 也会自动改成 `--tray`（后台常驻 + 右上角菜单栏图标）；只有无图形界面的 macOS（SSH / 无 Aqua 会话）才允许纯后台或前台运行。Linux 桌面/服务器行为不变。
 - **Linux 服务器没有浏览器自动打开这一说**：检测到 SSH（`SSH_CONNECTION` / `SSH_TTY`）或没有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP` 时不会调用 `xdg-open`，直接在终端打印访问地址与指引。服务默认只监听 `127.0.0.1`，远程访问两选一：
   1. **SSH 隧道（推荐）**：在你自己的电脑执行 `ssh -L 8001:127.0.0.1:8001 用户名@服务器IP`，然后本地浏览器打开 `http://127.0.0.1:8001/admin`；
   2. **对外开放监听**：`RETROSIN_HOST=0.0.0.0 ./start.sh --background`（或 `./start.sh --host=0.0.0.0 --background`），再访问 `http://服务器IP:8001/admin`（注意防火墙与访问安全，公网请置于 TLS 反向代理后）。

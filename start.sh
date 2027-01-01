@@ -500,8 +500,18 @@ resolve_run_mode() {
   # - Linux 桌面 → --background（自动打开浏览器）
   # - Linux 服务器/SSH/容器 → --background --no-open（只打印地址，手动远程访问）
   # - 其他（如 Windows Git Bash）→ --foreground
-  if [ -n "$RUN_MODE" ]; then return 0; fi
   local auto_msg=""
+  # macOS 有图形界面时必须显示顶部菜单栏图标：即使传了 --background/--foreground 也改走 --tray；
+  # 只有无图形界面的 macOS（SSH / 无 Aqua 会话）才允许纯后台或前台运行
+  if [ "$(uname -s)" = "Darwin" ] && has_gui_session; then
+    if [ -n "$RUN_MODE" ] && [ "$RUN_MODE" != "tray" ]; then
+      echo "[RetroSyn] macOS 图形界面：已强制启用顶部菜单栏图标（--${RUN_MODE} → --tray）"
+    fi
+    RUN_MODE=tray
+    echo "[RetroSyn] 自动选择运行方式：macOS 桌面会话 → 后台常驻 + 顶部菜单栏图标"
+    return 0
+  fi
+  if [ -n "$RUN_MODE" ]; then return 0; fi
   case "$(uname -s)" in
     Darwin)
       if has_gui_session; then

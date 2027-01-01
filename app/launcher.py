@@ -101,6 +101,19 @@ def _already_running(port: int) -> bool:
         return False
 
 
+def _darwin_gui_session() -> bool:
+    """macOS 是否处于图形桌面会话（非 SSH、非无 Aqua 的后台会话）。"""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
+        return False
+    try:
+        out = subprocess.run(
+            ["launchctl", "managername"], capture_output=True, text=True, timeout=3
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001
+        return False
+    return out == "Aqua"
+
+
 def _open_url(url: str) -> None:
     # 无桌面 / SSH / 远程服务器：不尝试拉起浏览器（由 start.sh 打印地址让用户手动访问）
     if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
@@ -346,6 +359,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         if sys.platform == "darwin":
             raise SystemExit(_run_host_darwin(open_browser=not no_open))
         raise SystemExit(_run_host(open_browser=not no_open))
+    # macOS 图形桌面会话：必须显示顶部菜单栏图标。即使以 --background / 前台直接调用，
+    # 也统一进入「菜单栏宿主 + 网关子进程」模式；只有菜单栏宿主拉起的网关子进程
+    # （带 RETROSIN_LAUNCHER=1）或无图形界面的 SSH/无 Aqua 会话才按原方式运行。
+    if (
+        sys.platform == "darwin"
+        and "--tray" not in args
+        and "--probe-open" not in args
+        and os.environ.get("RETROSIN_LAUNCHER") != "1"
+        and _darwin_gui_session()
+    ):
+        raise SystemExit(_run_host_darwin(open_browser=not no_open))
     tray = "--tray" in args
     if tray and sys.platform == "darwin":
         # macOS 的菜单栏图标必须在主线程运行：自动切换到「菜单栏宿主 + 网关子进程」模式
