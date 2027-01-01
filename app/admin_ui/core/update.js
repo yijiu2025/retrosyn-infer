@@ -1,6 +1,6 @@
 /* 版本更新检查、醒目更新提示、独立更新页与一键更新/终止/回退/残留清理：与 App 共用 endpoint.json 的 release 段 */
 import { $, esc, icon, fmtBytes, toast } from './util.js';
-import { api } from './api.js';
+import { api, VIEW_BUNDLE_ENABLED } from './api.js';
 
 const DISMISS_KEY = 'rs_admin_update_dismissed';
 const NOTICE_STACK_BELOW = 880; // 与 core/state.js / admin.css 的提醒条单列阈值一致（主区宽度 < 880px 切单列）
@@ -874,7 +874,7 @@ export function startUpdateNotify() {
       }
     } catch (e) { /* 静默：轮询失败不影响使用 */ }
   };
-  notifyTimer = setInterval(tick, 60 * 1000);
+  notifyTimer = setInterval(tick, VIEW_BUNDLE_ENABLED ? 5 * 60 * 1000 : 60 * 1000);
   tick();
 }
 

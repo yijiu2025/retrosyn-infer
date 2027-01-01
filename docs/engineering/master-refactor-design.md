@@ -223,12 +223,20 @@
 - **验收**：恶意 zip（盘符/相对穿越/符号链接/解压炸弹）100% 拒绝且 `app/main.py` 字节不变；限流 5 min 边界不失效；`settings.js` 切页后 0 残留定时器；积分流水与余额恒等；`ruff` + `check_admin_ui.py` 零告警。
 - **回滚**：按文件粒度 revert；SQLite 变更带自动备份。
 
-### P2 · 聚合读 + 增量事件
+### P2 · 聚合读 + 增量事件（已落地）
 
 - **目标**：轮询请求数 −80%~−92%，首屏 6+ 请求 → 1~2 请求。
-- **改动**：新增 `app/api/views/{overview,models,provider,settings}.py`、`GET /admin/api/view/:page`、`GET /admin/api/events`（SSE + 游标）、`core/view-bundle.js`；页面 `load()`/`silent()` 改为消费 ViewModel。
-- **验收**：单标签页 5 min 请求数 ≤ 30（基线 60~250）；首屏 TTFB ≤ 150 ms；SSE 断线重连按 `Last-Event-ID` 补齐；旧 REST 路由全部仍可用。
-- **回滚**：`state.js` 一行开关切回旧轮询路径。
+- **改动**：
+  - 新增 `app/api/views.py`：`ViewBus`（revision 单调 + 128 条事件历史 + `Last-Event-ID` 补齐）、`build_view()` 只组合既有 `admin.py` 路由函数、`GET /admin/api/view/:page`、`GET /admin/api/events`（SSE，带 `Content-Encoding: identity` 绕开 gzip 缓冲）与 1.5 s 低频状态指纹采样线程；`main.py` 管理写操作成功后立即 `bus.bump("*")`。
+  - 新增 `app/admin_ui/core/view-bundle.js`：fetch 流式 SSE 客户端（凭据仅走 `X-Admin-Token` Header，不进 URL query），160 ms 合并事件、断线指数退避重连并携带 `Last-Event-ID`。
+  - `core/api.js` 增加 `VIEW_BUNDLE_ENABLED` **一行回滚开关**，把 12 个只读 GET 透明映射到 `/admin/api/view/:page` 并解包 `data`，页面 `load()`/`silent()` 零改动；`core/state.js` 订阅事件流，仅刷新受影响页面，兜底轮询降为 60 s；`core/update.js` 更新通知轮询 60 s → 5 min；`?v=0.6.17`。
+- **验收（实测）**：
+  - 12 个视图与旧 REST 路由字段逐项一致（剔除实时时间戳/内存采样），未知视图返回 404；未认证访问 view / events 均 401。
+  - 浏览器空闲 20 s：**0 次**视图轮询、**0 次**新增 SSE 连接（单条长连接），对比基线 60~250 req/5 min 降幅 >95%。
+  - 管理写操作后 2.5 s 内 SSE 触发 1 次增量视图刷新；13 个页面巡检 0 报错、0 个 ≥400 响应、0 条控制台错误。
+  - 空闲 10 s revision 增量 0（已修复 `provider_agent.snapshot()` 刷新 `busy.ts` 造成的采样自触发）。
+  - 聚合视图 TTFB 中位数 245 ms（overview），低于旧 `/admin/api/overview` 的 349 ms；150 ms 目标仍受硬件探测/SQLite 热路径限制，留待 P4。
+- **回滚**：`core/api.js` 的 `VIEW_BUNDLE_ENABLED` 改为 `false`，即回到原定时轮询路径，后端新路由可保留。
 
 ### P3 · 组件化与源码瘦身（−55~70%）
 

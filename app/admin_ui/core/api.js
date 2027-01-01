@@ -3,6 +3,34 @@ import { $ } from './util.js';
 
 const TOKEN_KEY = 'rs_admin_token';
 const TIMEOUT_MS = 12000;
+/* 一行回滚开关：true=聚合读 + SSE 增量事件；false=回到逐接口定时轮询 */
+export const VIEW_BUNDLE_ENABLED = true;
+
+/* 只读 GET 路由 → 聚合视图页；视图层只组合既有路由，响应字段逐项一致 */
+const VIEW_ROUTES = [
+  ['/admin/api/overview', 'overview'],
+  ['/admin/api/models', 'models'],
+  ['/admin/api/provider', 'provider'],
+  ['/admin/api/debug/status', 'debug'],
+  ['/admin/api/settings', 'settings'],
+  ['/admin/api/cloud/status', 'cloud'],
+  ['/admin/api/usage', 'usage'],
+  ['/admin/api/users', 'users'],
+  ['/admin/api/about', 'about'],
+  ['/admin/api/update/notify', 'update-notify'],
+  ['/admin/api/jobs', 'jobs'],
+  ['/admin/api/logs', 'logs'],
+];
+function viewTarget(path) {
+  if (!VIEW_BUNDLE_ENABLED) return null;
+  const q = path.indexOf('?');
+  const base = q < 0 ? path : path.slice(0, q);
+  const query = q < 0 ? '' : path.slice(q);
+  for (const [prefix, page] of VIEW_ROUTES) {
+    if (base === prefix) return '/admin/api/view/' + page + query;
+  }
+  return null;
+}
 
 export function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ''; }
 export function setToken(token) {
@@ -34,6 +62,8 @@ export function hideGate() {
 
 export async function api(path, options = {}) {
   if (!String(path).startsWith('/admin/api/')) throw new Error('非法请求路径');
+  const mapped = (!options.method || options.method === 'GET') ? viewTarget(path) : null;
+  if (mapped) path = mapped;
   const headers = { Accept: 'application/json' };
   if (getToken()) headers['X-Admin-Token'] = getToken();
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -71,5 +101,6 @@ export async function api(path, options = {}) {
     err.status = res.status;
     throw err;
   }
+  if (mapped && data && data.ok && Object.prototype.hasOwnProperty.call(data, 'data')) return data.data;
   return data;
 }

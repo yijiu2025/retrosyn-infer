@@ -184,6 +184,21 @@ def create_app() -> FastAPI:
     app.add_middleware(rate_limit.RateLimitMiddleware)
     # 静态资源 gzip（CSS/JS 压缩率 71%~80%）；不压缩已压缩的权重/图片
     app.add_middleware(GZipMiddleware, minimum_size=512)
+
+    @app.middleware("http")
+    async def _admin_write_bump(request: Request, call_next):
+        """管理后台写操作成功后立即广播变更，UI 无需等下一次采样。"""
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/admin/api/") and request.method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= response.status_code < 300:
+            try:
+                from app.api.views import bus
+
+                bus.bump("*")
+            except Exception:  # noqa: BLE001
+                pass
+        return response
+
     # 不注册 CORS：本地管理页与登录页同源（127.0.0.1:<PORT>），无需跨域白名单
 
     # ---- 统一错误处理 ----
@@ -234,6 +249,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=500, content={"ok": False, "error": msg, "message": msg, "detail": msg, "code": "INTERNAL_ERROR"})
 
     # ---- 路由 ----
+    from app.api.views import router as views_router
     from app.api.routes.admin import router as admin_router
     from app.api.routes.chem import router as chem_router
     from app.api.routes.health import router as health_router
@@ -248,6 +264,7 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router, include_in_schema=False)
     app.include_router(chem_router, include_in_schema=False)
     app.include_router(admin_router, include_in_schema=False)
+    app.include_router(views_router, include_in_schema=False)
 
     # ---- 管理后台静态页面 ----
     if ADMIN_UI_DIR.is_dir():
@@ -375,6 +392,9 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     def _on_startup() -> None:
+        from app.api.views import start_view_clock
+
+        start_view_clock()
         threading.Thread(target=_bootstrap, name="gateway-bootstrap", daemon=True).start()
 
     return app

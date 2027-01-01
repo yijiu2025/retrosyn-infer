@@ -1,7 +1,10 @@
 /* 全局状态、页面调度、签名去重与自动刷新 */
 import { $, $$, esc, loadingLabel, toast, icon } from './util.js';
-import { api, getToken, showGate } from './api.js';
+import { api, getToken, showGate, VIEW_BUNDLE_ENABLED } from './api.js';
+import { startViewBundle } from './view-bundle.js';
 import { PAGE_TITLES, statePill } from './ui.js';
+
+const SAFETY_POLL_MS = 60000;  // SSE 活跃时的兜底轮询间隔（防事件流长时间静默）
 
 /* 提醒条「单列 / 横排」判定阈值（与 admin.css 的 @container toparea 保持一致）：
  * 主区宽度 < 880px（标题 + 说明 + 两个按钮 + 关闭一行放不下）时切到单列排布；
@@ -168,6 +171,7 @@ export async function loadPage() {
   try {
     await pages[page].load(box);
     state.pollFails = 0;
+    if (VIEW_BUNDLE_ENABLED) startViewBundle(onViewChange);
     if (seq !== state.reqSeq[page] || state.page !== page) return;
   } catch (e) {
     if (seq !== state.reqSeq[page] || state.page !== page || e.status === 401) return;
@@ -181,14 +185,28 @@ function scheduleRefresh(page) {
   const live = ['overview', 'models', 'provider', 'jobs', 'logs', 'debug'];
   if (!live.includes(page)) return;
   const anyLoading = ((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading');
-  const interval = page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000));
+  const interval = VIEW_BUNDLE_ENABLED ? SAFETY_POLL_MS : (page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000)));
   state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
+}
+const VIEW_PAGES = { overview: 1, models: 1, provider: 1, jobs: 1, logs: 1, debug: 1 };
+function onViewChange(evt) {
+  if (document.hidden || state.switching) return;
+  const page = state.page;
+  const changed = evt.pages || ['*'];
+  if (!changed.includes('*') && !changed.includes(page)) return;
+  if (!VIEW_PAGES[page] || typeof pages[page]?.silent !== 'function') {
+    // 非订阅页（如设置 / 账号）：标记签名失效，切回时重绘
+    state.sig[page] = '';
+    return;
+  }
+  silentRefresh();
 }
 export async function silentRefresh() {
   const page = state.page;
   const fn = pages[page];
   if (!fn || !fn.silent) return;
-  const interval = page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading') ? 1200 : 5000));
+  const anyLoading = ((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading');
+  const interval = VIEW_BUNDLE_ENABLED ? SAFETY_POLL_MS : (page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000)));
   const seq = (state.reqSeq[page] || 0) + 1;
   state.reqSeq[page] = seq;
   try {
@@ -315,12 +333,10 @@ bindCloudNoticeLayout();
 
 // 标签页重新可见时立即补一次刷新，不必等退避计时器走完
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.timer) {
-    clearTimeout(state.timer);
-    state.timer = null;
-    state.pollFails = 0;
-    silentRefresh();
-  }
+  if (document.hidden) return;
+  if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  state.pollFails = 0;
+  silentRefresh();
 });
 
 export function installPointerGuards() {
