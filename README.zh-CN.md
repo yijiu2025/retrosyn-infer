@@ -12,8 +12,6 @@
 
 > 📖 **文档站**：<https://yijiu2025.github.io/retrosyn-infer/>（指南 / 参考 / 工程，VitePress 构建；本地 `npm run docs:dev`，配置见 `docs/.vitepress/config.mjs`）
 
-> 📖 **文档站**：<https://yijiu2025.github.io/retrosyn-infer/>（指南 / 参考 / 工程，VitePress 构建；本地 `npm run docs:dev`，配置见 `docs/.vitepress/config.mjs`）
-
 RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.env`、零环境变量配置，从 GitHub 拉取后双击脚本即可在线装好运行环境与依赖。
 
 - 逆合成单步预测、多步路线搜索、正向可行性、独立正向预测、RDKit 化学工具
