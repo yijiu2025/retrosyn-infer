@@ -31,7 +31,7 @@ function openCloudLogin() {
   stopSsoLogin();
   const clientId = (state.cloud && state.cloud.client_id) || 'model-retrosyn';
   const url = '/auth/mini-login?client_id=' + encodeURIComponent(clientId) +
-    '&appName=' + encodeURIComponent('RetroSyn') + '&lang=zh_cn&rnd=' + Date.now();
+    '&appName=' + encodeURIComponent('模型服务后台') + '&lang=zh_cn&rnd=' + Date.now();
   openModal('登录云端账号 · OAuth 2.1 统一登录',
     '<div class="sso-wrap"><div id="ssoLoading" class="sso-loading">正在加载统一登录界面…</div>' +
     '<iframe id="ssoFrame" class="sso-frame" src="' + esc(url) + '" title="OAuth 2.1 统一登录"></iframe></div>' +
