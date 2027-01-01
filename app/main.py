@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
 import time
 import urllib.parse
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 os.environ.setdefault("PYTHONUTF8", "1")
@@ -39,6 +41,38 @@ from app.services import cloud_sync, event_log, model_manager, provider_agent, r
 ADMIN_UI_DIR = Path(__file__).resolve().parent / "admin_ui"
 # 同源 /api 代理共享连接池（keep-alive 复用；超时与重定向策略保持不变）
 _proxy_client = httpx.AsyncClient(timeout=25.0, follow_redirects=False)
+# 云端时间 - 本机时间（毫秒）：由上游响应 Date 头持续校准，供客户端时钟不准时修正登录时间戳
+_CLOUD_CLOCK_OFFSET_MS: int | None = None
+_TIME_ERR_BYTES = "请求时间戳异常".encode("utf-8")
+
+
+def _http_date_ms(value: str) -> int | None:
+    """把 HTTP Date 头解析为毫秒时间戳（缺失 / 非法返回 None）。"""
+    try:
+        dt = parsedate_to_datetime(value)
+        if dt.tzinfo is None:
+            return None
+        return int(dt.timestamp() * 1000)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _shift_body_timestamp(raw: bytes, delta_ms: int) -> bytes | None:
+    """仅对 JSON 且含毫秒 timestamp 的 oauth2.1 请求做时钟偏移校正。
+
+    只改外层 timestamp（云端 decrypt.service 用它做 ±30s 窗口校验）；
+    nonce 原子去重、RSA 解密、CSRF 校验全部保持原样，不削弱防重放。
+    """
+    if not delta_ms or abs(delta_ms) < 5000:
+        return raw
+    try:
+        obj = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("timestamp"), (int, float)) or isinstance(obj.get("timestamp"), bool):
+        return None
+    obj["timestamp"] = int(obj["timestamp"]) + delta_ms
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 
 def _auto_configure_first_boot() -> None:
@@ -268,6 +302,7 @@ def create_app() -> FastAPI:
     # 只转发到 cloud_sync.server()（由固定公开地址发现控制），不接受任意目标 URL。
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False)
     async def cloud_api_proxy(rest: str, request: Request):
+        global _CLOUD_CLOCK_OFFSET_MS
         # 登录前端埋点上报：云端无对应端点，本地直接吞掉，避免控制台无意义 404
         if rest.strip("/") == "v1/client-error":
             return Response(status_code=204)
@@ -290,11 +325,29 @@ def create_app() -> FastAPI:
         proxy_client = cloud_sync.ADMIN_LOGIN_CLIENT if _is_admin_login_api(rest) else cloud_sync.LOGIN_CLIENT
         headers.setdefault("x-retrosyn-client", proxy_client)
         body = await request.body()
-        try:
-            # 复用模块级连接池，避免每条 /api/* 请求重新握手
-            resp = await _proxy_client.request(request.method, target, headers=headers, content=body)
-        except httpx.HTTPError as exc:
-            return JSONResponse(status_code=502, content={"ok": False, "error": f"云端连接失败：{type(exc).__name__}"})
+        is_oauth_json = ("/" + rest.strip("/")).startswith("/oauth2.1/") and "json" in headers.get("content-type", "").lower()
+        retried = False
+        for _ in range(2):
+            offset = _CLOUD_CLOCK_OFFSET_MS if is_oauth_json else 0
+            send_body = (_shift_body_timestamp(body, offset or 0) or body) if is_oauth_json else body
+            t0 = time.time()
+            try:
+                # 复用模块级连接池，避免每条 /api/* 请求重新握手
+                resp = await _proxy_client.request(request.method, target, headers=headers, content=send_body)
+            except httpx.HTTPError as exc:
+                return JSONResponse(status_code=502, content={"ok": False, "error": f"云端连接失败：{type(exc).__name__}"})
+            date_ms = _http_date_ms(resp.headers.get("date", ""))
+            if date_ms is not None:
+                # HTTP Date 精度 1 秒，用半程 RTT 抵消网络延迟，持续校准云端时钟偏移
+                _CLOUD_CLOCK_OFFSET_MS = date_ms + int((time.time() - t0) * 500) - int(time.time() * 1000)
+            # 客户端时钟偏差导致 400 时，按响应 Date 校正时间戳后自动重试一次。
+            # timestamp 校验发生在 nonce 写库之前，同一 nonce 可安全复用；防重放强度不变。
+            if (is_oauth_json and not retried and resp.status_code == 400
+                    and date_ms is not None and _TIME_ERR_BYTES in resp.content
+                    and _shift_body_timestamp(body, _CLOUD_CLOCK_OFFSET_MS or 0)):
+                retried = True
+                continue
+            break
         out = [
             (k.encode("latin-1"), v.encode("latin-1"))
             for k, v in resp.headers.items()
