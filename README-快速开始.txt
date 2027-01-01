@@ -10,7 +10,7 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   # ③ 浏览器打开 http://127.0.0.1:8001/admin 设置管理密码
   # ④ 「安装模型」页对 uspto50k 点「在线下载」直接下载并部署（或「选择 zip 导入」）→
   #    「模型管理」点「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
-  （Windows 双击 start.bat 后同 ②③④；详见 README.zh-CN.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
+  （Windows 双击 start.bat 后同 ②③④；详见 README.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
 
 【启动】
   Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，

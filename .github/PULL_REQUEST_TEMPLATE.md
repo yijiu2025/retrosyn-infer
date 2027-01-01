@@ -49,7 +49,7 @@ UI 改动请附截图（`/admin` 桌面 + 窄屏）：
 - [ ] 未提交 `runtime/`、`data/`、`models/`、`*.zip` 或任何密钥
 - [ ] 未改动 `core/` 上游源码的许可 / 归属声明
 - [ ] 依赖改动已同步 `scripts/bootstrap.py` 与 `Dockerfile`（版本与索引地址一致）
-- [ ] 文档已同步：`README.md`（英文）与 `README.zh-CN.md`（中文）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md`
+- [ ] 文档已同步：`README.md`（中文）与 `README.en.md`（英文）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md`
 - [ ] 新增 / 修改的文本无敏感信息（API Key、管理密码、设备码等）
 - [ ] 提交信息遵循 Conventional Commits，一次提交只做一件事
 

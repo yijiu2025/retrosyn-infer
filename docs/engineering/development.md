@@ -72,7 +72,7 @@ Windows 直接双击 `start.bat`。`runtime/`、`data/`、`models/` 不进 git�
 - **Python 3.10**；网关入口不 `import torch`（模型只能在 worker 子进程加载，保证 `:8001` 秒起）；改依赖时保持 `scripts/bootstrap.py` 与 `Dockerfile` 一致。
 - **前端资源**（`app/admin_ui/`）：原生 ES 模块、无构建步骤；改完 `node --check app/admin_ui/core/app.js`（及改到的 JS）并递增 `index.html` 里的 `?v=` 查询串。
 - **脚本**：`start.sh` 与 `scripts/bootstrap.py` 是跨平台入口，改动后至少 `bash -n start.sh`、`python -m py_compile scripts/bootstrap.py scripts/build-portable.py`。
-- **文档**：改行为请同步更新 `README.md`（英文）与 `README.zh-CN.md`（中文）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md` 与本文件对应章节。
+- **文档**：改行为请同步更新 `README.md`（中文）与 `README.en.md`（英文）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md` 与本文件对应章节。
 
 ## 提交规范
 

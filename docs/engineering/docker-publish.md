@@ -96,4 +96,4 @@ docker pull ghcr.io/yijiu2025/retrosyn-infer:latest
 
 ## 文档站部署（同仓库另一条 workflow）
 
-`.github/workflows/docs-pages.yml` 在 `docs/**`、`README.md`、`package.json`、`package-lock.json` 或自身变更时运行：Node 22 → `npm ci` → `npm run docs:build`（`DOCS_BASE=/retrosyn-infer/`）→ 上传 `docs/.vitepress/dist` → `actions/deploy-pages@v4` 发布到 GitHub Pages（`https://yijiu2025.github.io/retrosyn-infer/`）。首次需在仓库 **Settings → Pages → Build and deployment → Source** 选「GitHub Actions」。
+`.github/workflows/docs-pages.yml` 在 `docs/**`、`README.md`、`README.en.md`、`package.json`、`package-lock.json` 或自身变更时运行：Node 22 → `npm ci` → `npm run docs:build`（`DOCS_BASE=/retrosyn-infer/`）→ 上传 `docs/.vitepress/dist` → `actions/deploy-pages@v4` 发布到 GitHub Pages（`https://yijiu2025.github.io/retrosyn-infer/`）。首次需在仓库 **Settings → Pages → Build and deployment → Source** 选「GitHub Actions」。

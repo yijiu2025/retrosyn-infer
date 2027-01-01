@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIRS = ("app", "core", "guide", "scripts")
-INCLUDE_FILES = ("requirements.txt", "README.md", "README.zh-CN.md", "start.bat", "start.sh")
+INCLUDE_FILES = ("requirements.txt", "README.md", "README.en.md", "start.bat", "start.sh")
 EXCLUDE_DIRS = {"__pycache__", ".git", "data", "models", "logs", "dist", ".venv", "venv", "runtime"}
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
 EXCLUDE_NAMES = {".env", ".editorconfig", ".gitattributes", ".gitignore"}

@@ -15,7 +15,7 @@ on:
     paths:
       - 'docs/**'
       - 'README.md'
-      - 'README.zh-CN.md'
+      - 'README.en.md'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/docs-pages.yml'

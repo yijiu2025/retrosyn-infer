@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `app/config.py` | `VERSION = "0.3.15"` | 服务版本：`/v1/health`、管理后台「关于」、更新检查都读它 |
 | `app/admin_ui/index.html` | 资源查询串 `?v=x.y.z` | 防浏览器缓存（每次发版递增） |
-| `README.md` / `README.zh-CN.md` / 本文档 | 版本口径说明 | 安装器版本在 `scripts/bootstrap.py` 的 `VERSION`（当前 `0.4.0`），只在安装器行为变化时递增 |
+| `README.md` / `README.en.md` / 本文档 | 版本口径说明 | 安装器版本在 `scripts/bootstrap.py` 的 `VERSION`（当前 `0.4.0`），只在安装器行为变化时递增 |
 
 > 常见坑：只打 tag 不改 `app/config.py`，服务自报旧版本，`update_available` 永远为 false。发版前先 `grep -n "^VERSION" app/config.py` 自查。
 
@@ -47,7 +47,7 @@ python scripts/build-portable.py --out ../dist/RetroSyn-Node-X.Y.Z --zip
 
 1. 服务启动后读固定公开地址 `https://yijiu2025.github.io/retrosyn-infer/endpoint.json`（即本仓库 `docs/public/endpoint.json`，多源兜底：raw.githubusercontent → jsDelivr 等，滞后源不提升，见 `app/services/endpoint_discovery.py`）；
 2. 对比 `release.version` 与 `VERSION` → 后台顶栏 / 「关于」提示新版本；
-3. 用户点「立即更新」→ 下载 zip（多源）→ 校验 `sha256` → 备份受管文件 → 覆盖 `app/ core/ guide/ scripts/` 与 `start.bat / start.sh / requirements.txt / README.md / README.zh-CN.md` → 重启；失败自动回滚（`app/services/self_update.py`）。
+3. 用户点「立即更新」→ 下载 zip（多源）→ 校验 `sha256` → 备份受管文件 → 覆盖 `app/ core/ guide/ scripts/` 与 `start.bat / start.sh / requirements.txt / README.md / README.en.md` → 重启；失败自动回滚（`app/services/self_update.py`）。
 
 机制细节见根仓库 `docs/retrosyn/20-update-mechanism.md`。
 
@@ -70,4 +70,4 @@ curl -H "Authorization: Bearer <管理令牌>" "http://127.0.0.1:8001/admin/api/
 
 ## 文档站发布
 
-文档站（含 `docs/public/endpoint.json`）随 `docs/**` / `README.md` / `README.zh-CN.md` 的 push 自动重新构建部署到 GitHub Pages，与版本 tag 无关。
+文档站（含 `docs/public/endpoint.json`）随 `docs/**` / `README.md` / `README.en.md` 的 push 自动重新构建部署到 GitHub Pages，与版本 tag 无关。

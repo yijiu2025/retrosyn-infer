@@ -10,7 +10,7 @@
 - **工程**（`docs/engineering/`）：[镜像发布与双库推送](./engineering/docker-publish.md)、[版本与发版](./engineering/release.md)、[目录结构与开发](./engineering/development.md)、[安全策略](./engineering/security.md)
 - **静态资产**：`docs/public/payment.html`（赞助支持，部署后 `/payment.html`；页内二维码在 `docs/public/donate/`）、`docs/public/logo.svg`、`docs/public/endpoint.json`（线上更新元数据，部署后 `/endpoint.json`）
 
-站点配置在 `docs/.vitepress/config.mjs`（导航 / 侧边栏唯一来源，改目录先改这里）；首页 `docs/index.md`。GitHub Pages 由 `.github/workflows/docs-pages.yml` 在 `docs/**` / `README.md` / `README.zh-CN.md` / `package.json` 变更时自动构建部署。
+站点配置在 `docs/.vitepress/config.mjs`（导航 / 侧边栏唯一来源，改目录先改这里）；首页 `docs/index.md`。GitHub Pages 由 `.github/workflows/docs-pages.yml` 在 `docs/**` / `README.md` / `README.en.md` / `package.json` 变更时自动构建部署。
 
 **更新标志**：`docs/public/endpoint.json` 随站点发布到 https://yijiu2025.github.io/retrosyn-infer/endpoint.json（模型服务自更新的 `release` 段读取它，含 `download_url` / `sha256`）。
 
@@ -27,7 +27,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) | 英文 / 中文完整说明（顶部互相切换；安装、接口、GPU、FAQ、Docker 镜像、赞助与公众号、相关项目、许可证） |
+| [README.md](../README.md) / [README.en.md](../README.en.md) | 中文（主）/ 英文镜像完整说明（顶部互相切换；安装、接口、GPU、FAQ、Docker 镜像、赞助与公众号、相关项目、许可证） |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | 本地开发、常用命令、代码与提交规范、PR 流程 |
 | [SECURITY.md](../SECURITY.md) | 漏洞报告渠道与判定范围（文档站 `工程 · 安全策略` 是其摘要） |
 | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | 社区行为守则（Contributor Covenant 2.1 改编） |

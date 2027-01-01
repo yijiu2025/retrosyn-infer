@@ -67,7 +67,7 @@ python scripts/bootstrap.py --rehearse --port 18081
 本地执行 `python scripts/reset-admin-password.py --new-password 新密码`（或 `--reset` 清除后重设），无需旧密码、不重启网关、不影响 API Key 与用量数据。
 
 **Q：如何升级？**
-后台顶栏与「关于」页会提示新版本（读取公开 `https://yijiu2025.github.io/retrosyn-infer/endpoint.json` 的 `release` 段，多源兜底）；点「立即更新」会替换受管目录 `app/ core/ guide/ scripts/` 与 `start.bat / start.sh / requirements.txt / README.md / README.zh-CN.md` 并重启，更新前自动备份、校验 `sha256`、失败自动回滚。也可直接 `git pull`（`data/`、`models/`、`runtime/` 不受影响）。
+后台顶栏与「关于」页会提示新版本（读取公开 `https://yijiu2025.github.io/retrosyn-infer/endpoint.json` 的 `release` 段，多源兜底）；点「立即更新」会替换受管目录 `app/ core/ guide/ scripts/` 与 `start.bat / start.sh / requirements.txt / README.md / README.en.md` 并重启，更新前自动备份、校验 `sha256`、失败自动回滚。也可直接 `git pull`（`data/`、`models/`、`runtime/` 不受影响）。
 
 **Q：启动后桌面总弹出黑色 cmd 窗口又立刻消失？**
 旧版在后台常驻（`pythonw` 无控制台）时探测 GPU / 调 `nvidia-smi` 的子进程未传 `CREATE_NO_WINDOW`；新版已给全部子进程加上，并把 GPU 信息缓存延长到 15 秒。请更新到最新代码并重启服务。
