@@ -511,7 +511,7 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的可用模型间用 model 参数选择（已启动模型，以及懒加载开启时支持懒加载的模型）；加载/卸载仍仅限后台", "group": "model", "type": "bool"},
     "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：本地直连 /v1 请求必须携带有效 API Key；关闭后仅本机可匿名调用。共享算力节点使用自签发节点令牌，不需要 API Key", "group": "auth", "type": "bool"},
     "node_name": {"label": "节点名称", "desc": "由系统统一分配（主机名），不支持自定义", "group": "provider", "type": "str", "readonly": True},
-    "provider_enabled": {"label": "启用共享算力", "desc": "开启后向后台轮询领取任务并主动上报运行中 / 支持懒加载的模型（不影响本地 API）", "group": "provider", "type": "bool"},
+    "provider_enabled": {"label": "启用共享算力", "desc": "默认开启：未登录时自动申请匿名节点凭证（只提供算力，不归属账号、不计积分），登录云端账号后自动换发账号节点凭证（贡献与积分计入账号）；开启后向后台轮询领取任务并上报运行中的模型（不影响本地 API）", "group": "provider", "type": "bool"},
     "provider_server": {"label": "后台服务器地址", "desc": "后台根地址（不含 /api）；登录云端账号时自动跟随云端地址", "group": "provider", "type": "str"},
     "provider_token": {"label": "Provider Token", "desc": "由云端登录流程自动签发（nsk_ 节点令牌），界面不展示、不可手动填写", "group": "provider", "type": "secret", "internal": True},
     "provider_idle_only": {"label": "仅空闲时接单", "desc": "本地有作业或模型加载中时不领取社区任务", "group": "provider", "type": "bool"},

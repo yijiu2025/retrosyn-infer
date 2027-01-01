@@ -969,7 +969,16 @@ def start() -> None:
         _started = True
 
     def _once() -> None:
-        if not _has_credential() or not _kv("auto", True):
+        if not _kv("auto", True):
+            return
+        if not _has_credential():
+            # 未登录：本地推理不受影响；默认开启共享算力时自动申请匿名节点令牌
+            # （只提供算力，不归属账号、不计积分）；登录后再由 ensure_node_token 换发托管令牌
+            if runtime_config.get("provider_enabled") and not str(runtime_config.get("provider_token") or "").strip():
+                try:
+                    ensure_anonymous_node_token()
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("匿名算力令牌申请失败: %s", exc)
             return
         try:
             sync_now()
@@ -987,13 +996,9 @@ def start() -> None:
                     ensure_signed_in_node()
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("自动确保节点签发失败: %s", exc)
-            if runtime_config.get("provider_enabled"):
-                if _has_credential():
-                    # 已登录：节点令牌由登录流程自动签发/续绑（贡献与积分计入当前账号）
-                    ensure_node_token()
-                elif not str(runtime_config.get("provider_token") or "").strip():
-                    # 未登录：自动申请匿名算力令牌（只提供算力，不归属账号、不计积分）
-                    ensure_anonymous_node_token()
+            if runtime_config.get("provider_enabled") and _has_credential():
+                # 已登录：节点令牌由登录流程自动签发/续绑（贡献与积分计入当前账号）
+                ensure_node_token()
         except Exception as exc:  # noqa: BLE001
             _set_error(f"自动同步异常：{type(exc).__name__}: {exc}")
 
@@ -1006,10 +1011,21 @@ def start() -> None:
                 _set_error(f"自动同步异常：{type(exc).__name__}: {exc}")
                 _log.warning("自动同步异常: %s", exc)
 
+    def _init() -> None:
+        """启动后立即执行一次：先发现云端地址，再同步 / 自动签发节点令牌（不等待 60s）。"""
+        try:
+            discover_endpoint(force=True)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("云端地址自动发现异常: %s", exc)
+        try:
+            _once()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("启动云端同步异常: %s", exc)
+
+    threading.Thread(target=_init, name="gateway-cloud-sync-init", daemon=True).start()
     threading.Thread(target=_loop, name="gateway-cloud-sync", daemon=True).start()
 
     def _endpoint_loop() -> None:
-        discover_endpoint(force=True)
         while True:
             time.sleep(300.0)
             try:

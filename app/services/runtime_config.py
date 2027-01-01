@@ -22,7 +22,9 @@ SCHEMA: Dict[str, tuple] = {
     "local_models": ("RETROSIN_LOCAL_MODELS", [], "list"),
     "allow_model_switch": ("RETROSIN_ALLOW_MODEL_SWITCH", True, "bool"),
     "api_key_required": ("RETROSIN_API_KEY_REQUIRED", True, "bool"),
-    "provider_enabled": ("RETROSIN_PROVIDER_ENABLED", False, "bool"),
+    # 共享算力默认开启：未登录也会自动申请匿名节点令牌（提供算力、不归属账号、不计积分），
+    # 登录云端账号后自动换发账号节点令牌（贡献与积分计入账号）。可在「算力共享」页关闭。
+    "provider_enabled": ("RETROSIN_PROVIDER_ENABLED", True, "bool"),
     "provider_server": ("RETROSIN_PROVIDER_SERVER", "", "str"),
     "provider_token": ("RETROSIN_PROVIDER_TOKEN", "", "str"),
     "provider_idle_only": ("RETROSIN_PROVIDER_IDLE_ONLY", True, "bool"),

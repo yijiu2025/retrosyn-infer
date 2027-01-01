@@ -138,7 +138,7 @@ export function paint(data) {
       '<div class="pv-form">' +
         '<div class="pv-sec">' +
           '<div class="pv-sec-title">接入</div>' +
-          '<div class="pv-switch-row"><span class="pv-switch-main"><b>启用共享算力</b><span class="pv-switch-sub">后台地址与节点凭证自动跟随云端账号，无需手动配置</span></span>' +
+          '<div class="pv-switch-row"><span class="pv-switch-main"><b>启用共享算力</b><span class="pv-switch-sub">默认开启；未登录自动申请匿名节点凭证（不计积分），登录后自动换发账号凭证（计入积分），后台地址跟随云端账号</span></span>' +
             '<label class="switch"><input type="checkbox" id="pvEnabled"' + (enabled ? ' checked' : '') + '></label></div>' +
           '<div class="pv-field"><div class="pv-field-label"><span>节点凭证</span>' + nodeStatePill + '</div>' +
             '<div class="pv-field-sub">' + esc(nodeStateText) +
