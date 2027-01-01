@@ -885,7 +885,7 @@ def cloud_sync_now() -> dict:
 def cloud_bind_node() -> dict:
     """重新绑定/修复本机节点：已登录签发账号托管令牌；未登录签发匿名算力令牌（不归属、不计积分）。"""
     if not cloud_sync.status(sync=False).get("logged_in"):
-        res = cloud_sync.ensure_anonymous_node_token()
+        res = cloud_sync.ensure_anonymous_node_token(force=True)
         return {"ok": bool(res.get("ok")), **res}
     return {"ok": True, **cloud_sync.ensure_node_token(force=True)}
 

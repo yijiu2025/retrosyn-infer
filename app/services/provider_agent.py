@@ -2,7 +2,8 @@
 
 职责（出站，网关 → 后台 CoreFlow）：
 - 注册 / 心跳 / 长轮询接单 / 进度续约 / 结果·失败·释放上报
-- 后台未实现（404）→ `unsupported`、Token 无效（401/403）→ `unauthorized`、
+- 后台未实现（404）→ `unsupported`、Token 无效（401/403）→ `unauthorized`
+  （自动重新签发匿名/托管节点凭证后重连）、
   不可达 → `offline`、5xx → `error`；全部按 5→10→20→40→60s 退避重连，
   **不崩溃、不影响本地 /v1 API**
 - 本地优先：`accepting_jobs` 依赖本地是否有作业/模型是否加载中；
@@ -30,6 +31,8 @@ _HEARTBEAT_INTERVAL_S = 10.0
 _CLAIM_WAIT_S = 20.0
 _BACKOFF_STEPS = (5.0, 10.0, 20.0, 40.0, 60.0)
 _MAX_FAILS = 5
+# 节点凭证被服务端拒绝后自动重新签发的最小间隔（避免与退避重试叠加造成签发风暴）
+_AUTH_REPAIR_MIN_S = 30.0
 
 # 管理后台界面不展示任何服务器地址：连接记录/日志里的 URL 一律替换为可读名称
 _URL_RE = re.compile(r"https?://[^\s，。；;）)，、\"'<>]+")
@@ -92,6 +95,7 @@ class ProviderAgent:
         self.backoff_s = 0.0
         self.last_error = ""
         self._fails = 0
+        self._auth_repair_at = 0.0
 
         self.stats = {"claimed": 0, "done": 0, "failed": 0, "released": 0, "report_failed": 0}
         self.active: Dict[str, Any] = {}  # provider_job_id -> Job
@@ -314,7 +318,7 @@ class ProviderAgent:
             if exc.code == 404:
                 return "unsupported", 404, body, "后台暂未开放算力节点接口（/api/retrosyn/v1/provider/* 返回 404）"
             if exc.code in (401, 403):
-                return "unauthorized", exc.code, body, msg or "节点凭证无效或无权限（重新登录或重新开启共享会自动重新签发）"
+                return "unauthorized", exc.code, body, msg or "节点凭证无效或无权限（将自动重新签发）"
             return "error", exc.code, body, msg or f"后台返回 HTTP {exc.code}"
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
@@ -341,6 +345,40 @@ class ProviderAgent:
         if prev != kind or self._fails <= 1:
             level = "warn" if kind in ("unsupported", "unauthorized") else "error"
             self._log_transition(level, f"共享算力连接异常 [{kind}]：{message}（退避 {int(self.backoff_s)}s）")
+
+    def _repair_auth_credentials(self) -> bool:
+        """节点凭证被服务端拒绝（401/403）时自动重新签发。
+
+        - 未登录：重新申请匿名算力令牌（只提供算力，不归属账号、不计积分）
+        - 已登录：强制换发账号托管令牌
+        签发成功后 ensure_* 内部已 reload（generation 递增，旧线程退出）；
+        受 `_AUTH_REPAIR_MIN_S` 限频，失败则返回 False 由调用方继续退避重试。
+        """
+        now = time.time()
+        before = self._cfg()["token"]
+        with self._lock:
+            if now - self._auth_repair_at < _AUTH_REPAIR_MIN_S:
+                return False
+            self._auth_repair_at = now
+        try:
+            from app.services import cloud_sync
+
+            if cloud_sync.status(sync=False).get("logged_in"):
+                res = cloud_sync.ensure_node_token(force=True)
+            else:
+                res = cloud_sync.ensure_anonymous_node_token(force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._note("warn", f"自动重新签发节点凭证失败：{type(exc).__name__}: {exc}")
+            return False
+        after = self._cfg()["token"]
+        if isinstance(res, dict) and res.get("ok") and after and after != before:
+            self._note("info", "节点凭证无效，已自动重新签发，正在重新连接")
+            return True
+        detail = ""
+        if isinstance(res, dict):
+            detail = str(res.get("message") or res.get("reason") or "")
+        self._note("warn", f"自动重新签发节点凭证未成功：{detail or '未签发新凭证'}")
+        return False
 
     def _mark_ok(self, message: str = "") -> None:
         with self._lock:
@@ -642,6 +680,8 @@ class ProviderAgent:
                     self._mark_ok()
                 else:
                     self._mark_fail(kind, msg)
+                    if kind == "unauthorized" and self._repair_auth_credentials():
+                        return
                     continue
                 if not self._hb_sleep(gen, _HEARTBEAT_INTERVAL_S):
                     return

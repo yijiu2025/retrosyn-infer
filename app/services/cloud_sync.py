@@ -535,18 +535,21 @@ def sync_now() -> Dict[str, Any]:
         return status(sync=False)
 
 
-def ensure_anonymous_node_token() -> Dict[str, Any]:
+def ensure_anonymous_node_token(force: bool = False) -> Dict[str, Any]:
     """未登录时申请匿名算力令牌：只提供算力，不归属任何用户、不计积分。
 
     登录与未登录都支持算力共享；登录后由 ensure_node_token() 换发归属账号的
     托管令牌，贡献与积分计入当前账号（登录本身不要求先关闭共享）。
+    force=True：忽略本地已有令牌并向服务端重新申请（旧令牌被撤销/失效时自动修复）。
     """
     from app.services import diagnostics
 
     if _has_credential():
         return {"ok": False, "reason": "logged_in"}
-    if str(runtime_config.get("provider_token") or "").strip():
-        return {"ok": True, "mode": "manual"}
+    current = str(runtime_config.get("provider_token") or "").strip()
+    anon = str(_kv("anon_token") or "").strip()
+    if current and not force:
+        return {"ok": True, "mode": "anonymous" if current == anon else "manual"}
     base = server()
     payload = {
         "device_code": diagnostics.device_code(),
@@ -616,7 +619,7 @@ def ensure_node_token(force: bool = False) -> Dict[str, Any]:
     node_id = str(_kv("node_id") or "")
     # 节点令牌只由登录流程自动签发：若本地残留与托管令牌不一致的令牌（旧版手动填写），
     # 以登录态签发的托管令牌为准覆盖，不接受任何手动令牌。
-    if current_token and current_token == managed and node_id:
+    if current_token and current_token == managed and node_id and not force:
         return {"ok": True, "mode": "managed", "node_public_id": node_id}
 
     # 设备身份固定：后端按永久设备码幂等复用同一行（publicId 永不变），

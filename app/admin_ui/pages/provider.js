@@ -33,7 +33,7 @@ export function paint(data) {
 
   const banner = data.last_error
     ? '<div class="banner warn">' + esc(cleanMsg(data.message || data.last_error)) + '</div>'
-    : (data.status === 'unauthorized' ? '<div class="banner err">算力节点凭证已失效：重新开启共享算力或重新登录云端账号，会自动重新签发节点凭证。</div>' : '');
+    : (data.status === 'unauthorized' ? '<div class="banner err">算力节点凭证已失效：会自动重新签发并重连（未登录为匿名凭证，登录后计入账号积分）；也可点击「重新绑定本机节点」立即修复。</div>' : '');
 
   const activeHtml = activeList.length ? activeList.map(j =>
     '<tr><td class="mono small">' + esc(j.provider_job_id) + '</td><td>' + esc(j.kind) + '</td><td>' + esc(j.model) + '</td>' +
