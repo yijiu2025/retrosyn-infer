@@ -1,4 +1,4 @@
-RetroSyn 模型服务 · 便携版 v0.3.17
+RetroSyn 模型服务 · 便携版 v0.3.18
 
 【启动】
   Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，

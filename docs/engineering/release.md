@@ -4,7 +4,7 @@
 
 | 位置 | 内容 | 作用 |
 | --- | --- | --- |
-| `app/config.py` | `VERSION = "0.3.16"` | 服务版本：`/v1/health`、管理后台「关于」、更新检查都读它 |
+| `app/config.py` | `VERSION = "0.3.18"` | 服务版本：`/v1/health`、管理后台「关于」、更新检查都读它 |
 | `app/admin_ui/index.html` | 资源查询串 `?v=x.y.z` | 防浏览器缓存（每次发版递增） |
 | `README.md` / `README.en.md` / 本文档 | 版本口径说明 | 安装器版本在 `scripts/bootstrap.py` 的 `VERSION`（当前 `0.4.0`），只在安装器行为变化时递增 |
 
