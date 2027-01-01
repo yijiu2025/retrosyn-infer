@@ -710,13 +710,122 @@ def runtime_python() -> Optional[Path]:
     return None
 
 
+_darwin_gpu_cache: Dict[str, Any] = {"at": 0.0, "names": []}
+
+
+def _nvidia_smi_path() -> Optional[str]:
+    """查找 nvidia-smi：PATH 优先，找不到时兜底常见安装位置（Linux 驱动目录 / Windows System32 / WSL）。"""
+    exe = shutil.which("nvidia-smi")
+    if exe:
+        return exe
+    cands: List[str] = []
+    if os.name == "nt":
+        for env_key in ("SystemRoot", "windir"):
+            base = os.environ.get(env_key)
+            if base:
+                cands.append(os.path.join(base, "System32", "nvidia-smi.exe"))
+        cands.append(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe")
+    else:
+        cands += [
+            "/usr/bin/nvidia-smi",
+            "/usr/local/bin/nvidia-smi",
+            "/usr/local/nvidia/bin/nvidia-smi",
+            "/opt/nvidia/bin/nvidia-smi",
+            "/usr/lib/wsl/lib/nvidia-smi",
+        ]
+    for cand in cands:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _darwin_nvidia_names() -> List[str]:
+    """macOS 下从 system_profiler 读取 NVIDIA 显卡型号。
+
+    仅用于提示「机器上有显卡但 macOS 无法用 CUDA」，不能作为可用 GPU 加速。
+    结果缓存 60 秒，避免安装页反复轮询时重复调用 system_profiler。
+    """
+    now = time.time()
+    if _darwin_gpu_cache["names"] and now - float(_darwin_gpu_cache["at"] or 0.0) < 60.0:
+        return list(_darwin_gpu_cache["names"])
+    names: List[str] = []
+    try:
+        r = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType"],
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace", **_nowin(),
+        )
+        for line in (r.stdout or "").splitlines():
+            m = re.match(r"\s*(?:Chipset Model|芯片组型号)\s*:\s*(.+?)\s*$", line)
+            if m and "nvidia" in m.group(1).lower() and m.group(1) not in names:
+                names.append(m.group(1))
+    except Exception:  # noqa: BLE001
+        names = []
+    _darwin_gpu_cache["at"] = now
+    _darwin_gpu_cache["names"] = names
+    return list(names)
+
+
+def _linux_nvidia_pci_name() -> str:
+    """Linux 下用 lspci 找 NVIDIA 显卡型号（区分「没有显卡」与「有显卡但缺驱动 / nvidia-smi 不在 PATH」）。"""
+    try:
+        lspci = shutil.which("lspci") or "/usr/sbin/lspci"
+        if not os.path.isfile(lspci):
+            return ""
+        r = subprocess.run([lspci], capture_output=True, text=True, timeout=5,
+                           encoding="utf-8", errors="replace", **_nowin())
+        for line in (r.stdout or "").splitlines():
+            low = line.lower()
+            if "nvidia" in low and ("vga" in low or "3d controller" in low or "display" in low):
+                # 形如 "01:00.0 VGA compatible controller: NVIDIA Corporation AD104 [GeForce RTX 4070] (rev a1)"
+                tail = line.split(": ", 1)[-1].strip()
+                m = re.search(r"\[([^\]]+)\]", tail)
+                if m and any(k in m.group(1) for k in ("GeForce", "RTX", "GTX", "Quadro", "Tesla", "NVIDIA")):
+                    name = m.group(1).strip()
+                    if not name.upper().startswith("NVIDIA"):
+                        name = "NVIDIA " + name
+                    return name[:80]
+                return ("NVIDIA " + tail if not tail.lower().startswith("nvidia") else tail)[:80]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def detect_gpu() -> Dict[str, Any]:
-    """检测 GPU。默认策略：有可用 NVIDIA GPU 时首选 GPU 版（recommended=gpu），否则 CPU。"""
+    """检测可用的 GPU 加速能力（按平台给出对应提示）。
+
+    - Linux / Windows：存在 NVIDIA GPU 且驱动 CUDA ≥ 12.1 时首选 GPU 版（recommended=gpu），否则 CPU。
+    - macOS：系统本身不支持 NVIDIA CUDA（无论是否插着 NVIDIA 显卡），始终 CPU 版，并在 reason 里说明原因。
+    """
     info: Dict[str, Any] = {"available": False, "name": "", "vram_gb": 0.0, "driver": "",
                             "cuda": "", "recommended": "cpu", "can_gpu": False, "reason": ""}
-    smi = shutil.which("nvidia-smi")
+    smi = _nvidia_smi_path()
     if not smi:
-        info["reason"] = "未检测到 nvidia-smi，将安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
+        if sys.platform == "darwin":
+            names = _darwin_nvidia_names()
+            if names:
+                info["name"] = names[0]
+                info["reason"] = (
+                    "检测到 %s，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 GPU 加速，"
+                    "只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行" % names[0]
+                )
+            else:
+                info["reason"] = (
+                    "macOS 不支持 NVIDIA CUDA 加速（仅 Apple 芯片的 MPS 可用，且本项目推理未启用），"
+                    "只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行"
+                )
+            return info
+        if sys.platform.startswith("linux"):
+            hw = _linux_nvidia_pci_name()
+            if hw:
+                info["name"] = hw
+                info["reason"] = (
+                    "检测到 NVIDIA 显卡（%s），但未找到 nvidia-smi：NVIDIA 驱动未安装或不在 PATH，"
+                    "将安装 CPU 版；安装驱动（CUDA ≥ 12.1）后重新运行 ./start.sh 即可自动识别 GPU" % hw
+                )
+            else:
+                info["reason"] = "未检测到 NVIDIA 显卡与 nvidia-smi，将安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
+            return info
+        info["reason"] = "未检测到 nvidia-smi（未安装 NVIDIA 显卡驱动），将安装 CPU 版（可随时在 Web 设置中换装 GPU 版）"
         return info
     try:
         r = subprocess.run([smi], capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace", **_nowin())

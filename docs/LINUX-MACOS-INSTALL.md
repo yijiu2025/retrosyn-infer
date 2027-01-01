@@ -36,7 +36,16 @@ chmod +x start.sh scripts/*.sh
 ```
 
 > `--mode=gpu` 在没检测到可用 NVIDIA GPU 时会明确提示并回退 CPU 版（不会静默装错）。
-> macOS 没有 NVIDIA 显卡驱动，所以 `gpu` 在 Mac 上一定回退 CPU 版。
+
+**macOS 与 Linux 的 GPU 检测提示不一样（按平台区分）**
+
+| 平台 | 检测依据 | 没有可用 GPU 时的提示 |
+|---|---|---|
+| macOS | 系统本身不支持 NVIDIA CUDA，只会用 `system_profiler` 读取显卡型号用于说明 | 有 NVIDIA 显卡：「检测到 NVIDIA GeForce RTX 4070，但 macOS 不支持 NVIDIA CUDA（没有 nvidia-smi 驱动），无法使用 GPU 加速，只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行」；无 NVIDIA 显卡：「macOS 不支持 NVIDIA CUDA 加速……只能安装 CPU 版」。直接安装菜单里 GPU 版标注「仅 Windows / Linux 可用（选此项也会回退 CPU 版）」 |
+| Linux | `nvidia-smi`（PATH 找不到时兜底 `/usr/bin`、`/usr/local/bin`、`/usr/local/nvidia/bin`、`/opt/nvidia/bin`、`/usr/lib/wsl/lib`）+ `lspci` 判断是否有 NVIDIA 显卡 | 有显卡但没驱动：「检测到 NVIDIA 显卡（NVIDIA GeForce RTX 4070），但未找到 nvidia-smi：NVIDIA 驱动未安装或不在 PATH，将安装 CPU 版；安装驱动（CUDA ≥ 12.1）后重新运行 ./start.sh 即可自动识别 GPU」；无显卡：「未检测到 NVIDIA 显卡与 nvidia-smi，将安装 CPU 版」 |
+| Windows | `nvidia-smi`（PATH + `System32` / `NVIDIA Corporation\NVSMI` 兜底） | 「未检测到 nvidia-smi（未安装 NVIDIA 显卡驱动），将安装 CPU 版」 |
+
+Linux 上驱动 CUDA < 12.1 时提示「驱动 CUDA 版本低于 12.1，GPU 版不可用（将安装 CPU 版）」；检测到可用 GPU 时提示「检测到可用 NVIDIA GPU：型号（CUDA ≥ 12.1），推荐 GPU 版」。
 
 ### Linux
 
@@ -206,3 +215,48 @@ rm -rf runtime data
 | 终端输出「安装器退出（代码 1）」 | 看 `data/bootstrap/bootstrap-py.error` 末尾 20 行与 `data/bootstrap/install.log` 最后几十行，常见为网络中断或磁盘空间不足 |
 | 想在 Linux 上后台长跑 | `tmux`/`screen` 里执行 `./start.sh --install=direct ...`；装完后服务本身前台常驻，可用 systemd 托管 |
 | 模型加载报 `503 ENV_NOT_READY` / 卡片显示「环境缺失」 | 说明依赖没装全：后台「设置 → 运行环境」点「补装运行环境 / 校验并修复环境」，或重新执行 `./start.sh --install=direct` |
+
+---
+
+## 7. 在 macOS 上测试 Linux 版（可选）
+
+macOS 不能运行 Linux 版安装流程（`start.sh` 的菜单与依赖解析在两边不同），也不能把 NVIDIA 显卡透传给虚拟机/容器。
+想在这台 Mac 上验证 Linux 版，按能验证的范围选一种：
+
+### 方式 A：Docker 容器（最快，验证 Linux 安装/推理全流程，CPU）
+
+```bash
+brew install --cask docker          # 装 Docker Desktop（Intel Mac 选 Apple/Intel 对应版本），启动后等鲸鱼图标就绪
+# 新建一个干净的 Linux 测试目录（不要污染已有测试目录）
+git clone https://github.com/yijiu2025/retrosyn-infer.git ~/retrosyn-linux-test
+cd ~/retrosyn-linux-test
+# 进去一个 Ubuntu 22.04 容器，代码挂载到 /work，映射 8001 端口
+docker run --rm -it --platform linux/amd64 -p 8001:8001 -v "$PWD":/work -w /work ubuntu:22.04 bash
+```
+
+容器里执行：
+
+```bash
+apt-get update && apt-get install -y curl ca-certificates git
+chmod +x start.sh scripts/*.sh
+./start.sh --install=direct          # 会先问安装方式(选 1)，再问 PyTorch 版本
+```
+
+- 容器里没有 NVIDIA 驱动与 `lspci`，所以 Linux 分支会走「未检测到 NVIDIA 显卡与 nvidia-smi」→ CPU 版；这验证的是** Linux 的菜单、便携 Python 下载、torch manylinux 轮子、网关与推理**。
+- 想从宿主机浏览器打开后台：容器里启动时加 `RETROSIN_HOST=0.0.0.0 ./start.sh ...`（默认只监听容器内 `127.0.0.1`，端口映射进不去）。
+- 权重下载可在容器里 `./runtime/bin/python scripts/download_model.py --model uspto50k`；或先拷进宿主机的 `models/`（挂载后容器里也能看到）。
+- 用完 `exit` 退出容器；要清理就在宿主机删掉 `~/retrosyn-linux-test`。
+
+### 方式 B：Linux 虚拟机（UTM / VirtualBox，验证 Linux 完整桌面/服务器体验）
+
+```bash
+brew install --cask utm             # 或 virtualbox
+```
+
+新建 x86_64 Ubuntu 22.04/24.04 虚拟机（这台机器是 Intel i5-13400F，虚拟化可用 `kern.hv_support=1`），在虚拟机里执行上面的 Linux 步骤。
+虚拟机同样**没有 NVIDIA GPU 直通**，只能验证 CPU 路径。
+
+### 方式 C：真 GPU（RTX 4070 + CUDA）只能裸机 Linux 或云主机
+
+- Mac 上没有 NVIDIA 驱动，VM/容器也拿不到 CUDA；要验证 `--mode=gpu` / GPU 版 torch 的真实安装与推理，需要在**裸机 Linux**（双系统、U 盘 Ubuntu Live 试用也可，装好 NVIDIA 驱动 `nvidia-smi` CUDA ≥ 12.1）或一台 **Linux GPU 云服务器**上跑本仓库。
+- 验证点：`nvidia-smi` 存在 → `./start.sh --install=direct` 菜单提示「检测到可用 NVIDIA GPU：…，推荐 GPU 版」→ 自动或选 2 装 `torch 2.2.2+cu121` → 后台「系统设置 → 运行环境」显示 CUDA 可用。

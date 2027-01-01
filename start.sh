@@ -218,27 +218,32 @@ ask_install_mode() {
 }
 
 ask_torch_variant() {
-  # 直接安装模式下未显式给 --mode 时：在命令行选择自动 / GPU 版 / CPU 版
+  # 直接安装模式下未显式给 --mode 时：在命令行选择自动 / GPU 版 / CPU 版（提示按平台区分）
   [ -n "$MODE" ] && return 0
   [ -t 0 ] || return 0
-  case "$(uname -s)" in Linux|Darwin) ;; *) return 0 ;; esac
-  local probe can name reason hint recommend
+  local sys_name
+  sys_name="$(uname -s)"
+  case "$sys_name" in Linux|Darwin) ;; *) return 0 ;; esac
+  local probe can name reason hint gpu_opt
   probe="$(gpu_probe)"
   can="$(printf '%s\n' "$probe" | sed -n 's/^can_gpu=//p' | head -1)"
   name="$(printf '%s\n' "$probe" | sed -n 's/^name=//p' | head -1)"
   reason="$(printf '%s\n' "$probe" | sed -n 's/^reason=//p' | head -1)"
   if [ "$can" = "1" ]; then
     hint="检测到可用 NVIDIA GPU：${name:-未知型号}（CUDA ≥ 12.1），推荐 GPU 版"
-    recommend="GPU 版"
+    gpu_opt="2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
+  elif [ "$sys_name" = "Darwin" ]; then
+    hint="${reason:-macOS 不支持 NVIDIA CUDA 加速，将安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行}"
+    gpu_opt="2) GPU 版：仅 Windows / Linux 可用（macOS 不支持 CUDA，选此项也会回退 CPU 版）"
   else
-    hint="未检测到可用 NVIDIA GPU（${reason:-无}），推荐 CPU 版"
-    recommend="CPU 版"
+    hint="${reason:-未检测到可用 NVIDIA GPU，将安装 CPU 版}"
+    gpu_opt="2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
   fi
   echo ""
   echo "[RetroSyn] ${hint}"
   echo "[RetroSyn] 请选择要安装的 PyTorch 版本："
-  echo "  1) 自动（推荐）：按检测结果选择（当前会装 ${recommend}）"
-  echo "  2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
+  echo "  1) 自动（推荐）：按检测结果选择（当前会装 $([ "$can" = "1" ] && echo "GPU 版" || echo "CPU 版")）"
+  echo "  ${gpu_opt}"
   echo "  3) CPU 版：约 143 MB，无需显卡（纯 CPU 也能推理，速度较慢）"
   printf "[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 1）："
   local ans=""

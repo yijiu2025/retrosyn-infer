@@ -195,6 +195,7 @@ chmod +x start.sh scripts/*.sh
 - **PyTorch 轮子**：macOS 没有 `+cpu` 本地版本号的 torch 轮子，pytorch 的 CPU/CUDA 索引也不提供 macosx 轮子；安装器在 macOS 上改走 PyPI 镜像装 `torch==2.2.2` / `torchvision==0.17.2`。
 - **cryptography 固定 `44.0.2`**：`51.x` 只发布 arm64 轮子，x86_64 会回退源码构建（需要 Rust，便携 Python 里没有）而卡在 `Preparing metadata`；安装器在 macOS 自动附加 `cryptography==44.0.2`（带 `macosx_10_9_universal2` 轮子）。
 - **PyG 扩展**：`torch_scatter / torch_sparse / torch_cluster` 取 `data.pyg.org/whl/torch-2.2.0+cpu` 里现成的 `macosx_11_0_x86_64` 轮子。
+- **GPU 检测按平台提示**：macOS 不支持 NVIDIA CUDA，即使机器插着 NVIDIA 显卡（`system_profiler` 能看到型号），检测结果也会明确提示「检测到 NVIDIA GeForce RTX 4070，但 macOS 不支持 NVIDIA CUDA……只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行」，菜单里 GPU 版标注「仅 Windows / Linux 可用」；Linux 则检测 `nvidia-smi`（含 `/usr/bin`、`/usr/local/nvidia/bin` 等兜底路径），有显卡但缺驱动会提示「检测到 NVIDIA 显卡但未找到 nvidia-smi：驱动未安装或不在 PATH」；Windows 兜底 `System32` 与 `NVIDIA Corporation\NVSMI` 路径。
 - 实测链路：便携 Python 3.10.15 → 补装完整环境（`torch=2.2.2`，CPU）→ 加载 `uspto50k` 权重（约 11s；首次重建规则缓存约 38s）→ `POST /admin/api/debug/run` 预测阿司匹林 `CC(=O)Oc1ccccc1C(=O)O`，top-1 `CC(=O)Cl.O=C(O)c1ccccc1O`（p≈0.975），单次 CPU 约 3.5~7s。
 
 **运行环境安装 / 修复：入口与可见细节**
@@ -510,6 +511,8 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 ## 8. GPU 加速：按需换装
 
 首次安装默认按本机配置自动选择：检测到可用 NVIDIA GPU（驱动 CUDA ≥ 12.1）时**首选 GPU 版 PyTorch**（约 2347 MB），无可用 GPU 时自动安装 **CPU 版 PyTorch**（约 193 MB，装完即可运行）。
+
+> GPU 检测提示按平台区分：Windows / Linux 看 `nvidia-smi` 与驱动 CUDA 版本（Linux 缺驱动但 `lspci` 有 NVIDIA 显卡时会单独提示缺驱动；Windows 还会兜底 `System32` / `NVIDIA Corporation\NVSMI` 路径）；macOS 没有 NVIDIA CUDA 驱动，检测到 NVIDIA 显卡也只会提示「macOS 不支持 NVIDIA CUDA，只能安装 CPU 版」，不会误报可用 GPU。
 也可随时在「系统设置」中换装（不用重装整个环境）：
 
 - 入口：管理后台左侧 **「系统设置」** 页 → 默认标签 **「运行环境」** → 「本机运行环境」卡片

@@ -207,7 +207,13 @@ async function poll(){
       $('detail').textContent = s.detail || '';
       renderDownload(s);
       const g = s.gpu || {};
-      if(g.name){ $('gpuinfo').style.display='block'; $('gpuinfo').textContent = '检测到 GPU：' + g.name + ' · 显存 ' + g.vram_gb + ' GB · 驱动 ' + g.driver + ' · CUDA ' + (g.cuda||'未知') + ' · 方案 ' + (s.effective_mode||'').toUpperCase(); }
+      if(g.available || g.can_gpu){
+        $('gpuinfo').style.display='block';
+        $('gpuinfo').textContent = '检测到可用 GPU：' + g.name + ' · 显存 ' + g.vram_gb + ' GB · 驱动 ' + g.driver + ' · CUDA ' + (g.cuda||'未知') + ' · 方案 ' + (s.effective_mode||'').toUpperCase();
+      }else if(g.reason){
+        $('gpuinfo').style.display='block';
+        $('gpuinfo').textContent = 'GPU 检测：' + g.reason + ' · 方案 ' + (s.effective_mode||'CPU').toUpperCase();
+      }
       if(st === 'error'){ $('errbox').style.display='block'; $('errbox').textContent = s.error || '安装失败，请查看下方日志'; $('start').disabled=false; $('start').textContent='重新安装 / 修复'; }
       else $('errbox').style.display='none';
       if(st === 'skipped'){
