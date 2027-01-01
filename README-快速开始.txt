@@ -19,7 +19,7 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   Linux / macOS：终端执行 ./start.sh（先 chmod +x start.sh scripts/*.sh），命令两边完全一样；
   无桌面环境时不会尝试打开浏览器，请按终端提示的地址在浏览器访问，
   支持零前置自动安装 Python/GPU/CPU 依赖与自动部署启动；装好后按设备环境自动选运行方式
-  （macOS 桌面→菜单栏后台；Linux 桌面→后台+浏览器；Linux 服务器/SSH→后台且不弹浏览器）。
+  （macOS/Linux 桌面→托盘图标后台；Linux 服务器/SSH→后台且不弹浏览器；容器→前台运行）。
   Linux 需系统 Python ≥ 3.7 或能自举便携 Python 3.10（会自动下载 ~35MB 便携包）；
   安装确认页打开后请保持页面/终端在，安装期间页面会轮询 /api/status 作为心跳。
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
@@ -29,20 +29,36 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   Linux 与 macOS 共用同一份 start.sh，命令完全一样；装好环境后直接执行 ./start.sh 会按设备环境自动选择：
     · macOS 桌面会话        → 后台常驻 + 屏幕右上角菜单栏图标（等同 ./start.sh --tray），自动开一次浏览器
     · macOS 无桌面 / SSH    → 纯后台常驻且不弹浏览器（等同 ./start.sh --background --no-open）
-    · Linux 桌面（有 DISPLAY/Wayland）→ 后台常驻（无托盘图标），自动开一次浏览器（等同 --background）
-    · Linux 服务器 / SSH / 容器 → 纯后台常驻且不自动打开浏览器（等同 --background --no-open），只打印地址
+    · Linux 桌面（有 DISPLAY/Wayland）→ 后台常驻 + 系统托盘图标（等同 ./start.sh --tray），自动开一次浏览器
+    · Linux 服务器 / SSH（无桌面）→ 纯后台常驻且不自动打开浏览器（等同 --background --no-open），只打印地址
+    · 容器（Docker / Podman / K8s）→ 前台运行、监听 0.0.0.0、不弹浏览器、不建托盘（等同 --foreground；
+      传 --background / --tray 会被忽略并提示），日志直出 docker logs
   也可手动指定（两种系统通用）：
-    ./start.sh --tray             后台常驻 + macOS 顶部菜单栏图标（Linux 自动转纯后台）
-    ./start.sh --background       纯后台常驻（无图标；服务器 / SSH 推荐）
+    ./start.sh --tray             后台常驻 + 托盘/菜单栏图标（macOS 菜单栏；Linux 桌面系统托盘）
+    ./start.sh --background       纯后台常驻（无图标；服务器 / SSH 推荐；容器内自动改前台）
     ./start.sh --tray --no-open   后台常驻且不自动打开浏览器
-    ./start.sh --foreground       强制前台运行（保留终端，Ctrl+C 停止）
+    ./start.sh --foreground       强制前台运行（保留终端，Ctrl+C 停止；容器默认）
     ./start.sh --no-open          不自动弹浏览器
     ./start.sh --host=0.0.0.0     监听所有网卡供远程访问（等同 RETROSIN_HOST=0.0.0.0）
   日志：data/launcher.log、data/gateway.log；停止后台：kill $(cat data/launcher.pid)
-        （macOS 也可点菜单栏「退出服务」）
-  说明：macOS 没有右下角系统托盘，对应位置是屏幕右上角菜单栏；点击 RetroSyn 图标可
-        「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」；菜单栏图标由 --tray-host
-        宿主进程在主线程显示，网关在 --background 子进程运行。
+        （桌面环境也可点托盘 / 菜单栏「退出服务」）
+  说明：有图形界面的系统都显示托盘图标：Windows 右下角系统托盘、macOS 顶部菜单栏、Linux 桌面
+        系统托盘（pystray + python-xlib，安装器自动装；GNOME 默认不显示托盘的需装 AppIndicator
+        扩展，KDE/XFCE 等直接显示；托盘不可用时网关照常后台运行）。托盘图标可
+        「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」；图标由 --tray-host 宿主进程
+        在主线程显示，网关在 --background 子进程运行。
+
+【Docker 部署（镜像由 GitHub Actions 自动发布到 ghcr.io）】
+  镜像：ghcr.io/yijiu2025/retrosyn-infer:latest（linux/amd64，CPU 版，依赖已预装）
+  docker run -d --name retrosyn-infer -p 8001:8001 \
+    -v retrosyn-models:/app/models -v retrosyn-data:/app/data \
+    --restart unless-stopped ghcr.io/yijiu2025/retrosyn-infer:latest
+  或仓库根目录：docker compose pull && docker compose up -d
+  · 容器内自动：前台运行（日志 docker logs）、监听 0.0.0.0、不弹浏览器、不建托盘；
+    首次启动自动下载 uspto50k 权重（RETROSIN_AUTO_DOWNLOAD_MODELS=none 可关闭）
+  · 挂载 /app/models（权重）与 /app/data（密码、Key、设置、日志）；宿主机访问 http://127.0.0.1:8001/admin
+  · 本地构建：docker build -t retrosyn-infer:local .
+  · 详细说明（环境变量、离线权重、远程访问、故障排查）：docs/DOCKER.md
 
 【Linux 服务器 / 远程访问（不会自动打开浏览器）】
   检测到 SSH 或没有图形桌面时：不调用 xdg-open，只打印 http://127.0.0.1:8001/admin 与指引。

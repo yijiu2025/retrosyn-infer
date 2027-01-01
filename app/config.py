@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Dict, Optional
@@ -103,6 +104,10 @@ def data_dir() -> Path:
 
 
 def models_dir() -> Path:
+    # 系统级环境变量（容器 / 命令行 --models-dir）优先于 Web 设置
+    env = (os.environ.get("RETROSIN_MODELS_DIR") or "").strip()
+    if env:
+        return Path(env)
     raw = env_str("RETROSIN_MODELS_DIR")
     return Path(raw) if raw else ROOT / "models"
 
@@ -164,8 +169,20 @@ def job_ttl_s() -> float:
 
 
 def gateway_host() -> str:
-    return env_str("RETROSIN_HOST", "127.0.0.1")
+    # 优先级：RETROSIN_HOST 环境变量 / --host > Web 设置 > 容器内默认 0.0.0.0 > 127.0.0.1
+    env = (os.environ.get("RETROSIN_HOST") or "").strip()
+    if env:
+        return env
+    web = env_str("RETROSIN_HOST", "")
+    if web:
+        return web
+    from app.envprobe import is_container
+
+    return "0.0.0.0" if is_container() else "127.0.0.1"
 
 
 def gateway_port() -> int:
+    env = (os.environ.get("RETROSIN_PORT") or "").strip()
+    if env.isdigit():
+        return int(env)
     return env_int("RETROSIN_PORT", 8001)

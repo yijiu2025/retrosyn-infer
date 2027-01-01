@@ -1,14 +1,18 @@
-"""系统托盘 / 菜单栏常驻图标（Windows 右下角托盘、macOS 顶部菜单栏）。
+"""系统托盘 / 菜单栏常驻图标（Windows 右下角托盘、macOS 顶部菜单栏、Linux 桌面系统托盘）。
 
 设计要点
 --------
-- Windows 与 macOS 桌面会话可用（需要 ``pystray`` + Pillow；macOS 另需 pyobjc，pystray 依赖会自动装好）；
-  不满足时返回 ``None``，调用方回退为纯后台 / 前台运行（服务不受影响）。
+- 仅图形桌面会话启用（Windows / macOS Aqua 会话 / Linux X11 或 Wayland 桌面；
+  容器、SSH、无 DISPLAY 的服务器不创建图标），统一由 ``app.envprobe.gui_session()`` 判断。
+- 依赖 ``pystray`` + Pillow：macOS 另需 pyobjc，Linux 需要 ``python-xlib``（X11 托盘后端，
+  已列入 Linux 安装依赖）；缺失或桌面无托盘区时返回 ``None``，调用方回退为纯后台运行（服务不受影响）。
 - Windows：左键单击（菜单默认项）打开管理后台，右键菜单提供「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。
 - macOS：点击顶部菜单栏图标弹出菜单（pystray 的 macOS 后端不支持左键默认动作）。
+- Linux：Xorg 后端的 ``pystray.Icon.run()`` 在宿主主线程运行；GNOME 默认不显示 XEmbed 托盘，
+  需安装 AppIndicator 扩展或使用 KDE / XFCE 等带托盘区的桌面。
 - 托盘图标用 Pillow 现场绘制（不依赖额外图标文件），避免打包遗漏资源。
 - 退出菜单在 Windows 前台/线程模式下调用 ``os._exit(0)`` 结束整个进程（含 uvicorn 线程）；
-  macOS 后台模式下由 ``--tray-host`` 宿主传入回调：先结束网关子进程再停止图标、退出宿主。
+  桌面后台模式下由 ``--tray-host`` 宿主传入回调：先结束网关子进程再停止图标、退出宿主。
 """
 from __future__ import annotations
 
@@ -49,7 +53,7 @@ def _admin_url(port: Optional[int] = None) -> str:
 
 
 def _copy_text(text: str) -> bool:
-    """把文本写入系统剪贴板（Windows 用 clip，macOS 用 pbcopy；不依赖第三方库）。"""
+    """把文本写入系统剪贴板（Windows 用 clip，macOS 用 pbcopy，Linux 用 wl-copy / xclip / xsel）。"""
     try:
         if os.name == "nt":
             # 托盘线程运行在 pythonw（无控制台）进程里，不传 CREATE_NO_WINDOW 会闪一下 cmd 黑窗
@@ -60,6 +64,19 @@ def _copy_text(text: str) -> bool:
             proc = subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"),
                                   capture_output=True, timeout=5)
             return proc.returncode == 0
+        if sys.platform.startswith("linux"):
+            candidates = []
+            if os.environ.get("WAYLAND_DISPLAY"):
+                candidates.append(["wl-copy"])
+            candidates += [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+            for cmd in candidates:
+                try:
+                    proc = subprocess.run(cmd, input=text.encode("utf-8"),
+                                          capture_output=True, timeout=5)
+                except OSError:
+                    continue
+                if proc.returncode == 0:
+                    return True
     except Exception:  # noqa: BLE001
         return False
     return False
@@ -161,18 +178,23 @@ def _setup(icon: Any) -> None:
     except Exception:  # noqa: BLE001
         pass
     try:
-        side = "顶部菜单栏" if sys.platform == "darwin" else "托盘"
-        icon.notify("服务已在后台运行：点击" + side + "图标打开管理后台", "RetroSyn 模型服务")
+        from app.envprobe import tray_side
+
+        icon.notify("服务已在后台运行：点击" + tray_side() + "图标打开管理后台", "RetroSyn 模型服务")
     except Exception:  # noqa: BLE001
         pass
 
 
 def create_icon(port: Optional[int] = None,
                 on_restart: Optional[Callable[[], None]] = None) -> Optional[Any]:
-    """创建一个尚未运行的托盘图标对象；平台 / 依赖不支持时返回 ``None``。"""
-    if os.name != "nt" and sys.platform != "darwin":
+    """创建一个尚未运行的托盘图标对象；平台 / 依赖 / 桌面会话不支持时返回 ``None``。"""
+    if os.name != "nt" and sys.platform not in ("darwin", "linux"):
         return None
     try:
+        from app.envprobe import gui_session
+
+        if not gui_session():
+            return None
         return _build_icon(port, on_restart)
     except Exception:  # noqa: BLE001
         return None
@@ -197,8 +219,9 @@ def run_tray(port: Optional[int] = None,
              on_open: Optional[Callable[[], None]] = None) -> None:
     """在当前线程运行托盘 / 菜单栏图标（阻塞直到图标被停止）。
 
-    macOS 的 Cocoa 事件循环要求在主线程运行，所以后台模式由 ``launcher --tray-host``
-    宿主进程在主线程调用本函数，网关放在子进程里；Windows 仍用 ``start_tray_thread``。
+    macOS 的 Cocoa 事件循环与 Linux 的 Xorg 托盘后端都要求（或在）主线程运行，所以图形桌面
+    后台模式由 ``launcher --tray-host`` 宿主进程在主线程调用本函数，网关放在子进程里；
+    Windows 仍用 ``start_tray_thread``。
     """
     _hide_dock_icon()
     icon = _build_icon(port, on_restart=on_restart, on_quit=on_quit, on_open=on_open,
@@ -211,7 +234,7 @@ def run_tray(port: Optional[int] = None,
 
 def start_tray_thread(port: Optional[int] = None,
                       on_restart: Optional[Callable[[], None]] = None) -> Optional[TrayHandle]:
-    """在后台线程启动托盘图标（失败静默返回 None，不影响网关启动）。"""
+    """在后台线程启动托盘图标（Windows 前台/托盘线程模式；失败静默返回 None，不影响网关启动）。"""
     icon = create_icon(port, on_restart)
     if icon is None:
         return None

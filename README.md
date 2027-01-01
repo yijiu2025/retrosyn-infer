@@ -16,6 +16,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 
 1. [你需要准备什么](#1-你需要准备什么)
 2. [从 GitHub 拉取](#2-从-github-拉取)
+   - [2.2 Docker 部署（容器镜像）](#22-docker-部署容器镜像)
 3. [首次安装（Windows）](#3-首次安装windows)
 4. [首次安装（Linux / macOS）](#4-首次安装linux--macos)
 5. [放入模型权重](#5-放入模型权重)
@@ -34,7 +35,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 
 | 项目 | 要求 |
 | --- | --- |
-| 操作系统 | Windows 10/11 x64，或 Linux x64 / arm64（Ubuntu 22.04+），macOS 亦可 |
+| 操作系统 | Windows 10/11 x64，或 Linux x64 / arm64（Ubuntu 22.04+），macOS 亦可；也提供 Docker 镜像（见 2.2 与 [`docs/DOCKER.md`](docs/DOCKER.md)） |
 | 磁盘空间 | 源码 + 运行环境约 **2.2 GB**（CPU 版；GPU 版再加约 2.1 GB 下载）+ 模型权重按需（单模型 0.4~4.9 GB） |
 | 网络 | 首次安装需联网（可自动选国内镜像）；模型权重需从 figshare 下载（可用浏览器） |
 | Python | **不需要**预装，安装器会自动下载便携 Python 3.10 |
@@ -95,27 +96,52 @@ Linux / macOS 共用同一份 `start.sh`（bash），教程里的所有命令两
 |---|---|---|---|
 | macOS 桌面会话 | 后台常驻 + 屏幕右上角菜单栏 RetroSyn 图标，可关闭终端 | `./start.sh --tray` | 自动打开一次管理后台 |
 | macOS 无桌面 / SSH | 纯后台常驻，不弹浏览器 | `./start.sh --background --no-open` | 不打开，按提示地址访问 |
-| Linux 桌面（`DISPLAY` / Wayland） | 后台常驻（Linux 暂未适配托盘图标），可关闭终端 | `./start.sh --background` | 自动打开一次管理后台 |
-| Linux 服务器 / SSH / 容器 | 纯后台常驻，**不自动打开浏览器**，只打印地址与远程访问方法 | `./start.sh --background --no-open` | 不打开，手动在浏览器访问 |
+| Linux 桌面（`DISPLAY` / Wayland） | 后台常驻 + 系统托盘 RetroSyn 图标，可关闭终端 | `./start.sh --tray` | 自动打开一次管理后台 |
+| Linux 服务器 / SSH（无桌面） | 纯后台常驻，**不自动打开浏览器**，只打印地址与远程访问方法 | `./start.sh --background --no-open` | 不打开，手动在浏览器访问 |
+| 容器（Docker / Podman / K8s） | 前台运行（PID 1 保持运行），监听 `0.0.0.0`，日志直出 `docker logs`，不弹浏览器 | `./start.sh --foreground` | 不打开，通过 `-p` 端口映射访问 |
 
 手动指定（Linux / macOS 完全通用）：
 
 ```bash
-./start.sh --tray              # 后台常驻 + macOS 顶部菜单栏图标（Linux 会自动转为纯后台）
-./start.sh --background        # 纯后台常驻（无图标；服务器 / SSH / 容器推荐）
+./start.sh --tray              # 后台常驻 + 托盘/菜单栏图标（macOS 顶部菜单栏；Linux 桌面系统托盘）
+./start.sh --background        # 纯后台常驻（无图标；服务器 / SSH 推荐；容器内自动改为前台）
 ./start.sh --tray --no-open    # 后台常驻且不自动打开浏览器
-./start.sh --foreground        # 强制前台运行（保留终端窗口，Ctrl+C 停止）
+./start.sh --foreground        # 强制前台运行（保留终端窗口，Ctrl+C 停止；容器默认）
 ./start.sh --no-open           # 不自动弹浏览器（可与上面任意模式组合）
 ./start.sh --host=0.0.0.0      # 监听所有网卡，供远程访问（等同 RETROSIN_HOST=0.0.0.0）
 ```
 
-- 后台模式命令会返回终端；日志在 `data/launcher.log`、`data/gateway.log`；停止服务：`kill $(cat data/launcher.pid)`（macOS 也可点菜单栏「退出服务」）。
-- **macOS 图形界面下菜单栏图标强制显示**：只要有桌面会话（Aqua，非 SSH），即使传 `--background` / `--foreground` 也会自动改成 `--tray`（后台常驻 + 右上角菜单栏图标）；只有无图形界面的 macOS（SSH / 无 Aqua 会话）才允许纯后台或前台运行。Linux 桌面/服务器行为不变。
+- 后台模式命令会返回终端；日志在 `data/launcher.log`、`data/gateway.log`；停止服务：`kill $(cat data/launcher.pid)`（桌面环境也可点托盘 / 菜单栏「退出服务」）。
+- **有图形界面的系统都显示托盘图标**：Windows 右下角系统托盘（`start.bat`）、macOS 顶部菜单栏、Linux 桌面系统托盘。只要处于本机图形桌面会话（macOS Aqua；Linux 有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP`），即使传 `--background` / `--foreground` 也会自动改成 `--tray`（后台常驻 + 托盘图标）；只有无图形界面的 SSH / 服务器 / 容器才允许纯后台或前台运行。Linux 托盘由 `pystray` + `python-xlib`（安装器已自动安装）实现：KDE / XFCE / Cinnamon 等直接显示；GNOME 默认不显示 XEmbed 托盘，需安装 AppIndicator 扩展。桌面没有可用托盘区时网关仍在后台正常运行（不影响服务）。
+- **容器环境（Docker / Podman / Kubernetes）**：自动识别 `/.dockerenv`、`/run/.containerenv`、cgroup 标记或 `RETROSIN_CONTAINER=1`，强制前台运行、监听 `0.0.0.0`、不创建托盘图标、不打开浏览器，`--background` / `--tray` 会被忽略并提示；部署方式见 2.2 与 [`docs/DOCKER.md`](docs/DOCKER.md)。
 - **Linux 服务器没有浏览器自动打开这一说**：检测到 SSH（`SSH_CONNECTION` / `SSH_TTY`）或没有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP` 时不会调用 `xdg-open`，直接在终端打印访问地址与指引。服务默认只监听 `127.0.0.1`，远程访问两选一：
   1. **SSH 隧道（推荐）**：在你自己的电脑执行 `ssh -L 8001:127.0.0.1:8001 用户名@服务器IP`，然后本地浏览器打开 `http://127.0.0.1:8001/admin`；
   2. **对外开放监听**：`RETROSIN_HOST=0.0.0.0 ./start.sh --background`（或 `./start.sh --host=0.0.0.0 --background`），再访问 `http://服务器IP:8001/admin`（注意防火墙与访问安全，公网请置于 TLS 反向代理后）。
 - 服务已在运行时再次执行 `./start.sh` 不会重复启动，会直接打开管理后台（后台模式静默退出）。
 - 卸载 / 清空重装：`./scripts/uninstall.sh`（见第 4 节）。
+
+### 2.2 Docker 部署（容器镜像）
+
+GitHub Actions 自动构建 CPU 镜像并发布到 GitHub Container Registry（[`.github/workflows/docker.yml`](.github/workflows/docker.yml)），仓库根目录提供 `Dockerfile` 与 `docker-compose.yml`，完整说明（环境变量、离线权重、远程访问、本地构建、故障排查）见 [`docs/DOCKER.md`](docs/DOCKER.md)。
+
+```bash
+# 方式一：docker run（首次启动自动下载 uspto50k 权重约 272 MB）
+docker run -d --name retrosyn-infer -p 8001:8001 \
+  -v retrosyn-models:/app/models -v retrosyn-data:/app/data \
+  --restart unless-stopped \
+  ghcr.io/yijiu2025/retrosyn-infer:latest
+
+# 方式二：仓库根目录 docker compose
+docker compose pull && docker compose up -d
+
+# 方式三：本地构建（不依赖 ghcr）
+docker build -t retrosyn-infer:local .
+```
+
+- 容器内自动识别环境：**前台运行（日志直出 `docker logs`）、监听 `0.0.0.0`、不弹浏览器、不创建托盘图标**；`--background` / `--tray` 自动忽略。
+- 持久化：挂载 `/app/models`（模型权重）与 `/app/data`（管理密码、API Key、设置、日志）；首次启动按 `RETROSIN_AUTO_DOWNLOAD_MODELS` 自动下载模型，设为 `none` 可关闭并在后台「安装模型」页处理。
+- 镜像为 `linux/amd64` CPU 版，已预装全部依赖；宿主机浏览器访问 `http://127.0.0.1:8001/admin`。
+- 不构建镜像时，也可把源码挂载进任意 Linux 容器执行 `./start.sh --install=direct --mode=cpu --auto`，容器检测会自动选择直接安装 + 前台运行（见 `docs/DOCKER.md` 第 8 节）。
 
 ---
 
@@ -694,7 +720,10 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 不会失败：安装器打印原因（如「macOS 不支持 NVIDIA CUDA」「未检测到 NVIDIA 显卡与 nvidia-smi」）后自动回退 CPU 版并继续安装；装完直接可用。管理后台切 GPU 版按钮会置灰并提示原因；Apple 芯片 Mac 会在 macOS 版 PyTorch 上自动尝试 MPS 加速，失败也会自动回退 CPU。
 
 **Q7d：Linux 与 macOS 命令一样吗？Linux 服务器怎么访问后台？**
-一样，都是 `./start.sh`（同一份 bash 脚本；Windows 用 `start.bat`）。`./start.sh` 自动选运行方式：macOS 桌面 → 菜单栏后台（`--tray`）；Linux 桌面 → 后台并自动开浏览器（`--background`）；Linux 服务器 / SSH / 容器 → 后台且**不自动打开浏览器**（`--background --no-open`），只打印地址和远程访问方法。远程访问默认只监听 `127.0.0.1`：推荐 `ssh -L 8001:127.0.0.1:8001 用户@服务器IP` 后本地打开 `http://127.0.0.1:8001/admin`；或 `./start.sh --host=0.0.0.0 --background` 后访问 `http://服务器IP:8001/admin`。停止后台服务 `kill $(cat data/launcher.pid)`。
+一样，都是 `./start.sh`（同一份 bash 脚本；Windows 用 `start.bat`）。`./start.sh` 自动选运行方式：macOS 桌面 → 菜单栏后台 + 图标（`--tray`）；Linux 桌面 → 后台 + 系统托盘图标（`--tray`）并自动开一次浏览器；Linux 服务器 / SSH → 后台且**不自动打开浏览器**（`--background --no-open`），只打印地址和远程访问方法；容器 → 前台运行、监听 `0.0.0.0`、日志直出 `docker logs`（`--foreground`）。远程访问默认只监听 `127.0.0.1`：推荐 `ssh -L 8001:127.0.0.1:8001 用户@服务器IP` 后本地打开 `http://127.0.0.1:8001/admin`；或 `./start.sh --host=0.0.0.0 --background` 后访问 `http://服务器IP:8001/admin`。停止后台服务 `kill $(cat data/launcher.pid)`。
+
+**Q7e：怎么用 Docker 部署？镜像在哪？**
+镜像由 GitHub Actions 构建并推送到 `ghcr.io/yijiu2025/retrosyn-infer`（`latest` / 版本 tag / `sha-<提交>`）。`docker run -d -p 8001:8001 -v retrosyn-models:/app/models -v retrosyn-data:/app/data ghcr.io/yijiu2025/retrosyn-infer:latest`，或仓库根目录 `docker compose up -d`。容器内自动前台运行、监听 `0.0.0.0`、不弹浏览器、首次启动自动下载 `uspto50k` 权重；完整说明见 2.2 与 [`docs/DOCKER.md`](docs/DOCKER.md)。
 
 **Q8：本机已装 CPU 版，换 GPU 版要重新下载多少？**
 只额外下载约 2.15 GB（CPU 版 193 MB → GPU 版 2347 MB），在「系统设置 → 运行环境」一键换装，不用重装整个环境。不能联网时用「系统设置 → 运行环境 → 导入 GPU 安装包（离线）」，提供 5 个 cp310 wheel（torch 2.2.2+cu121、torchvision 0.17.2+cu121、torch_scatter/torch_sparse/torch_cluster +pt22cu121）即可，见 8.1。
@@ -730,6 +759,8 @@ python scripts/bootstrap.py --rehearse --port 18081
 ```
 retrosyn-infer/
 ├─ start.bat / start.sh     # Windows / Linux 启动脚本（缺环境时自动拉起在线安装）
+├─ Dockerfile / docker-compose.yml / docker/entrypoint.sh  # Docker 镜像与容器入口（镜像发布到 ghcr.io）
+├─ .github/workflows/docker.yml  # GitHub Actions：构建并推送镜像到 GHCR
 ├─ scripts/
 │  ├─ bootstrap.py          # 在线安装器（纯标准库：便携 Python + 依赖 + GPU/CPU 换装 + 演练）
 │  ├─ bootstrap.ps1 / bootstrap-web.ps1 / install-page.html  # Windows 安装确认页与引导
@@ -739,7 +770,7 @@ retrosyn-infer/
 │  ├─ build-portable.py     # 生成单文件夹便携包（zip 保留 *.sh 可执行位）
 │  └─ bootstrap.py --rehearse  # 安装流程演练（原 test-install 脚本已删除）
 ├─ app/
-│  ├─ main.py / config.py / launcher.py / tray.py
+│  ├─ main.py / config.py / launcher.py / tray.py / envprobe.py（容器 / 桌面 / SSH 环境探测）
 │  ├─ admin_ui/             # /admin 管理后台静态页与脚本
 │  ├─ api/routes/           # unified（POST / 唯一入口）、health、models、jobs、chem、admin
 │  ├─ services/             # 模型管理、硬件探测、目录、存储、作业、共享算力、自更新…

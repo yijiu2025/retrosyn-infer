@@ -1,0 +1,36 @@
+# RetroSyn 模型服务 · Docker Compose
+#
+# 使用 GitHub Container Registry 上自动构建的镜像（.github/workflows/docker.yml 推送）：
+#   docker compose pull && docker compose up -d
+#
+# 本地构建镜像（不依赖 ghcr）：
+#   取消下面 build 段注释后执行：docker compose up -d --build
+services:
+  retrosyn-infer:
+    image: ghcr.io/yijiu2025/retrosyn-infer:latest
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: retrosyn-infer
+    ports:
+      - "8001:8001"
+    environment:
+      RETROSIN_HOST: 0.0.0.0
+      RETROSIN_PORT: "8001"
+      RETROSIN_MODELS_DIR: /app/models
+      # 首次启动自动下载的模型（多个用逗号分隔；设为 none 关闭，启动后在管理后台下载）
+      RETROSIN_AUTO_DOWNLOAD_MODELS: uspto50k
+    volumes:
+      - retrosyn-models:/app/models
+      - retrosyn-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+
+volumes:
+  retrosyn-models:
+  retrosyn-data:

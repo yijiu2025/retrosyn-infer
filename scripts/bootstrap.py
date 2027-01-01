@@ -188,6 +188,10 @@ if sys.platform == "darwin":
     # 阶段卡死/失败。它是 google-auth ← gcsfs ← syntheseus-graphium 的传递依赖，
     # 这里固定到仍提供 macosx_10_9_universal2 轮子的 44.0.2。
     BASE_REQUIREMENTS = BASE_REQUIREMENTS + ["cryptography==44.0.2"]
+if sys.platform.startswith("linux"):
+    # Linux 图形桌面的系统托盘（pystray 的 Xorg 后端需要 python-xlib）；
+    # 服务器 / 容器内不会启用托盘，安装该纯 Python 包无副作用。
+    BASE_REQUIREMENTS = BASE_REQUIREMENTS + ["python-xlib"]
 
 # 管理后台（网关进程）最小运行依赖：只够启动 FastAPI + 化学工具，不含 PyTorch / 模型链。
 # 「跳过完整安装」时只装这一组，PyTorch 与模型依赖可稍后在 Web「设置 → 本机运行环境」补装

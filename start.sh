@@ -7,6 +7,14 @@ export PYTHONIOENCODING=utf-8
 
 mkdir -p models data
 
+is_container() {
+  # 容器环境（Docker / Podman / Kubernetes / LXC）：无图形桌面，不弹浏览器，默认监听 0.0.0.0
+  if [ "${RETROSIN_CONTAINER:-}" = "1" ] || [ -n "${container:-}" ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then return 0; fi
+  if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then return 0; fi
+  if [ -r /proc/1/cgroup ] && grep -qaE 'docker|kubepods|containerd|libpod|podman|lxc' /proc/1/cgroup 2>/dev/null; then return 0; fi
+  return 1
+}
+
 # 链接直达安装参数（可选）：
 #   ./start.sh --models-dir=/data/models --auto
 #   ./start.sh --install=direct --mode=cpu --mirror=tsinghua        # 终端直接安装（CPU 版），无需浏览器
@@ -15,12 +23,12 @@ mkdir -p models data
 #   ./start.sh                                                      # 交互菜单：先选安装方式，再选 PyTorch 版本
 #   ./start.sh --install=web --auto                                # 网页安装页，自动确认
 #   ./start.sh --install=skip                                      # 跳过完整安装，先进入管理后台
-#   ./start.sh                                                     # 自动选运行方式：macOS 桌面→菜单栏后台；Linux 桌面→后台+浏览器；Linux 服务器/SSH→后台且不弹浏览器
-#   ./start.sh --tray                                              # 后台运行 + macOS 顶部菜单栏图标，可关闭终端（Linux 未适配托盘时自动转纯后台）
-#   ./start.sh --background                                        # 纯后台运行（无托盘/菜单栏图标），可关闭终端
+#   ./start.sh                                                     # 自动选运行方式：桌面（macOS/Linux）→ 托盘后台；服务器/SSH→后台不弹浏览器；容器→前台
+#   ./start.sh --tray                                              # 后台运行 + 托盘/菜单栏图标（Windows 系统托盘 / macOS 顶部菜单栏 / Linux 桌面系统托盘），可关闭终端
+#   ./start.sh --background                                        # 纯后台运行（无图标），可关闭终端（容器内自动改为前台）
 #   ./start.sh --tray --no-open                                    # 后台运行且不自动打开浏览器
 #   ./start.sh --foreground                                        # 强制前台运行（保持终端窗口；Ctrl+C 停止）
-#   ./start.sh --host=0.0.0.0                                      # 监听所有网卡（Linux 服务器远程访问；等同 RETROSIN_HOST=0.0.0.0）
+#   ./start.sh --host=0.0.0.0                                      # 监听所有网卡（远程访问；等同 RETROSIN_HOST=0.0.0.0；容器内默认 0.0.0.0）
 #   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
 # Linux 固定模型目录：默认应用目录内 models/，也可由 --models-dir 或链接指定。
 QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""; RUN_MODE=""; NO_OPEN=""; HOST_ARG=""
@@ -52,6 +60,10 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$HOST_ARG" ]; then
   export RETROSIN_HOST="$HOST_ARG"
+fi
+# 容器内默认监听 0.0.0.0，docker run -p 8001:8001 才能从宿主机访问；显式 RETROSIN_HOST / --host 优先
+if is_container && [ -z "${RETROSIN_HOST:-}" ]; then
+  export RETROSIN_HOST=0.0.0.0
 fi
 case "$INSTALL" in
   direct|web|skip|"") ;;
@@ -104,6 +116,7 @@ is_ssh_session() {
 
 has_gui_session() {
   # 是否有可用的图形桌面会话（SSH / 容器 / 无 DISPLAY 的 Linux 服务器都算无桌面）
+  if is_container; then return 1; fi
   if is_ssh_session; then return 1; fi
   case "$(uname -s)" in
     Darwin)
@@ -142,8 +155,7 @@ open_url() {
         (command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1 &) || true
         echo "[RetroSyn] 已尝试打开浏览器：$url"
       else
-        echo "[RetroSyn] 未检测到桌面环境（服务器 / 容器），不自动打开浏览器"
-        echo "[RetroSyn] 请在浏览器访问：$url"
+        print_remote_hint "$PORT"
       fi
       ;;
     Darwin)
@@ -161,6 +173,13 @@ open_url() {
 print_remote_hint() {
   local port="$1"
   local bind="${RETROSIN_HOST:-127.0.0.1}"
+  if is_container; then
+    echo "[RetroSyn] 容器环境：不自动打开浏览器；容器内监听 ${bind}，请映射端口后在宿主机浏览器访问"
+    echo "[RetroSyn]   docker run 启动时加 -p ${port}:${port}（docker compose 已在 compose 文件中映射）"
+    echo "[RetroSyn]   宿主机浏览器打开：http://127.0.0.1:${port}/admin"
+    echo "[RetroSyn]   日志：docker logs 或 data/launcher.log、data/gateway.log"
+    return 0
+  fi
   echo "[RetroSyn] 无图形桌面/SSH 服务器：不会自动打开浏览器，请手动访问管理后台"
   if [ "$bind" = "127.0.0.1" ] || [ "$bind" = "localhost" ] || [ "$bind" = "::1" ]; then
     echo "[RetroSyn]   本机/转发后访问：http://127.0.0.1:${port}/admin"
@@ -271,6 +290,11 @@ ask_install_mode() {
   # 交互终端（Linux / macOS）：让用户直接选择安装方式（直接安装 / 网页安装页 / 先进管理后台）
   [ -n "$INSTALL" ] && return 0
   [ -n "$AUTO" ] && return 0
+  if is_container; then
+    INSTALL=direct
+    echo "[RetroSyn] 容器环境：自动选择直接安装（当前终端实时显示进度，无需浏览器）"
+    return 0
+  fi
   case "$QUERY" in *auto=1*|*install=1*) return 0 ;; esac
   [ -t 0 ] || return 0
   case "$(uname -s)" in Linux|Darwin) ;; *) return 0 ;; esac
@@ -494,43 +518,52 @@ health_ok() {
 }
 
 resolve_run_mode() {
-  # 未显式指定运行方式时按设备环境自动选择：
+  # 按设备环境自动选择运行方式：
+  # - 容器（Docker / Podman / K8s）→ 前台运行（PID 1，日志直出 docker logs，不弹浏览器，监听 0.0.0.0）
   # - macOS 桌面会话 → --tray（后台常驻 + 顶部菜单栏图标）
   # - macOS 无桌面/SSH → --background --no-open
-  # - Linux 桌面 → --background（自动打开浏览器）
-  # - Linux 服务器/SSH/容器 → --background --no-open（只打印地址，手动远程访问）
+  # - Linux 桌面会话 → --tray（后台常驻 + 系统托盘图标，自动打开一次浏览器）
+  # - Linux 服务器/SSH（无桌面）→ --background --no-open（只打印地址，手动远程访问）
   # - 其他（如 Windows Git Bash）→ --foreground
   local auto_msg=""
-  # macOS 有图形界面时必须显示顶部菜单栏图标：即使传了 --background/--foreground 也改走 --tray；
-  # 只有无图形界面的 macOS（SSH / 无 Aqua 会话）才允许纯后台或前台运行
-  if [ "$(uname -s)" = "Darwin" ] && has_gui_session; then
-    if [ -n "$RUN_MODE" ] && [ "$RUN_MODE" != "tray" ]; then
-      echo "[RetroSyn] macOS 图形界面：已强制启用顶部菜单栏图标（--${RUN_MODE} → --tray）"
+  if is_container; then
+    if [ -n "$RUN_MODE" ] && [ "$RUN_MODE" != "foreground" ]; then
+      echo "[RetroSyn] 容器环境：已忽略 --${RUN_MODE}，改为前台运行（容器主进程需保持前台，日志输出到 docker logs）"
     fi
-    RUN_MODE=tray
-    echo "[RetroSyn] 自动选择运行方式：macOS 桌面会话 → 后台常驻 + 顶部菜单栏图标"
+    RUN_MODE=foreground
+    NO_OPEN=1
+    echo "[RetroSyn] 自动选择运行方式：容器环境 → 前台运行、不打开浏览器、监听 ${RETROSIN_HOST:-0.0.0.0}"
     return 0
+  fi
+  # 图形桌面会话（macOS Aqua / Linux X11 或 Wayland）必须显示托盘 / 菜单栏图标：
+  # 即使传了 --background / --foreground 也改走 --tray；无图形界面的 SSH / 服务器才允许纯后台或前台
+  if has_gui_session; then
+    case "$(uname -s)" in
+      Darwin|Linux)
+        if [ -n "$RUN_MODE" ] && [ "$RUN_MODE" != "tray" ]; then
+          echo "[RetroSyn] 图形桌面会话：已强制启用托盘图标（--${RUN_MODE} → --tray）"
+        fi
+        RUN_MODE=tray
+        if [ "$(uname -s)" = "Darwin" ]; then
+          echo "[RetroSyn] 自动选择运行方式：macOS 桌面会话 → 后台常驻 + 顶部菜单栏图标"
+        else
+          echo "[RetroSyn] 自动选择运行方式：Linux 桌面会话 → 后台常驻 + 系统托盘图标"
+        fi
+        return 0
+        ;;
+    esac
   fi
   if [ -n "$RUN_MODE" ]; then return 0; fi
   case "$(uname -s)" in
     Darwin)
-      if has_gui_session; then
-        RUN_MODE=tray
-        auto_msg="macOS 桌面会话 → 后台常驻 + 顶部菜单栏图标（等同 --tray）"
-      else
-        RUN_MODE=background
-        NO_OPEN=1
-        auto_msg="macOS 无桌面/SSH 会话 → 纯后台运行且不弹浏览器（等同 --background --no-open）"
-      fi
+      RUN_MODE=background
+      NO_OPEN=1
+      auto_msg="macOS 无桌面/SSH 会话 → 纯后台运行且不弹浏览器（等同 --background --no-open）"
       ;;
     Linux)
       RUN_MODE=background
-      if has_gui_session; then
-        auto_msg="Linux 桌面会话 → 后台运行并自动打开浏览器（等同 --background）"
-      else
-        NO_OPEN=1
-        auto_msg="Linux 服务器/SSH/容器（无桌面）→ 纯后台运行且不自动打开浏览器（等同 --background --no-open）"
-      fi
+      NO_OPEN=1
+      auto_msg="Linux 服务器/SSH（无桌面）→ 纯后台运行且不自动打开浏览器（等同 --background --no-open）"
       ;;
     *)
       RUN_MODE=foreground
@@ -546,15 +579,17 @@ launch_detached() {
   local log="data/launcher.log"
   local mode="$RUN_MODE"
   if [ "$mode" = "tray" ]; then
-    if [ "$(uname -s)" != "Darwin" ]; then
-      echo "[RetroSyn] 当前系统暂未适配托盘/菜单栏图标，已改为纯后台运行（--background）"
-      mode="background"
-    fi
+    case "$(uname -s)" in
+      Darwin|Linux) ;;
+      *)
+        echo "[RetroSyn] 当前系统暂未适配托盘/菜单栏图标，已改为纯后台运行（--background）"
+        mode="background" ;;
+    esac
   fi
   if [ "$mode" = "tray" ]; then
     nohup "$PY" -m app.launcher --tray-host ${NO_OPEN:+--no-open} >>"$log" 2>&1 </dev/null &
   else
-    nohup "$PY" -m app.launcher --background >>"$log" 2>&1 </dev/null &
+    nohup "$PY" -m app.launcher --background ${NO_OPEN:+--no-open} >>"$log" 2>&1 </dev/null &
   fi
   local pid=$!
   echo "$pid" > data/launcher.pid
@@ -567,8 +602,13 @@ launch_detached() {
   if [ "$ok" = "1" ]; then
     echo "[RetroSyn] 服务已在后台运行（PID ${pid}）· 管理界面：http://127.0.0.1:${PORT}/admin"
     if [ "$mode" = "tray" ]; then
-      echo "[RetroSyn] 可以关闭本终端；屏幕右上角菜单栏会出现 RetroSyn 图标（打开管理后台 / 重启服务 / 退出服务）"
-      echo "[RetroSyn] 停止服务：菜单栏「退出服务」或 kill \$(cat data/launcher.pid)"
+      if [ "$(uname -s)" = "Darwin" ]; then
+        echo "[RetroSyn] 可以关闭本终端；屏幕右上角菜单栏会出现 RetroSyn 图标（打开管理后台 / 重启服务 / 退出服务）"
+        echo "[RetroSyn] 停止服务：菜单栏「退出服务」或 kill \$(cat data/launcher.pid)"
+      else
+        echo "[RetroSyn] 可以关闭本终端；系统托盘会出现 RetroSyn 图标（点击打开管理后台 / 重启服务 / 退出服务）"
+        echo "[RetroSyn] 停止服务：托盘菜单「退出服务」或 kill \$(cat data/launcher.pid)"
+      fi
     elif has_gui_session && [ -z "$NO_OPEN" ]; then
       echo "[RetroSyn] 可以关闭本终端；停止服务：kill \$(cat data/launcher.pid)"
       open_url "http://127.0.0.1:${PORT}/admin"

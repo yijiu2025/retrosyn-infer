@@ -101,26 +101,17 @@ def _already_running(port: int) -> bool:
         return False
 
 
-def _darwin_gui_session() -> bool:
-    """macOS 是否处于图形桌面会话（非 SSH、非无 Aqua 的后台会话）。"""
-    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
-        return False
-    try:
-        out = subprocess.run(
-            ["launchctl", "managername"], capture_output=True, text=True, timeout=3
-        ).stdout.strip()
-    except Exception:  # noqa: BLE001
-        return False
-    return out == "Aqua"
+def _gui_session() -> bool:
+    """当前是否处于本机图形桌面会话（容器 / SSH / 无 DISPLAY 的服务器为 False）。"""
+    from app.envprobe import gui_session
+
+    return gui_session()
 
 
 def _open_url(url: str) -> None:
-    # 无桌面 / SSH / 远程服务器：不尝试拉起浏览器（由 start.sh 打印地址让用户手动访问）
-    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("SSH_CLIENT"):
+    # 无桌面 / SSH / 远程服务器 / 容器：不尝试拉起浏览器（由 start.sh 打印地址让用户手动访问）
+    if not _gui_session():
         return
-    if sys.platform.startswith("linux"):
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_CURRENT_DESKTOP")):
-            return
     try:
         webbrowser.open(url)
     except Exception:  # noqa: BLE001
@@ -128,14 +119,13 @@ def _open_url(url: str) -> None:
 
 
 def _open_admin_once(port: int, wait_seconds: float = 60.0) -> None:
-    """等待端口就绪后打开管理界面（仅 Windows 或有桌面的 Linux/macOS）。
+    """等待端口就绪后打开管理界面（仅图形桌面会话）。
 
     无桌面 Linux（服务器 / SSH / 容器）不调用 webbrowser，避免触发 xdg-open 报错或卡住；
     用户通过终端提示的 URL 访问安装/管理页面即可。
     """
-    if sys.platform.startswith("linux"):
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_CURRENT_DESKTOP")):
-            return
+    if not _gui_session():
+        return
 
     def _open() -> None:
         deadline = time.time() + wait_seconds
@@ -229,12 +219,12 @@ def _run_host(open_browser: bool = True) -> int:
                 pass
 
 
-def _run_host_darwin(open_browser: bool = True) -> int:
-    """macOS 后台常驻宿主：主线程显示顶部菜单栏图标，网关运行在子进程。
+def _run_host_gui(open_browser: bool = True) -> int:
+    """图形桌面后台常驻宿主：主线程显示托盘 / 菜单栏图标，网关运行在子进程。
 
-    pystray 的 macOS 后端依赖 Cocoa 主线程事件循环，不能像 Windows 那样放在后台线程里；
-    因此宿主进程（本进程）负责菜单栏图标与看护，网关用 ``--background`` 子进程运行，
-    菜单里的「重启服务 / 退出服务」操作子进程。
+    macOS 的 pystray 后端依赖 Cocoa 主线程事件循环，Linux 的 Xorg 托盘后端也在主线程运行，
+    不能像 Windows 那样放在后台线程里；因此宿主进程（本进程）负责托盘图标与看护，
+    网关用 ``--background`` 子进程运行，菜单里的「重启服务 / 退出服务」操作子进程。
     """
     port = config.gateway_port()
     if _already_running(port):
@@ -275,7 +265,7 @@ def _run_host_darwin(open_browser: bool = True) -> int:
             time.sleep(0.3)
             try:
                 _spawn()
-                _log("菜单栏：服务已重启")
+                _log("托盘菜单：服务已重启")
             except Exception as exc:  # noqa: BLE001
                 _log(f"菜单栏：重启服务失败：{exc}")
 
@@ -283,7 +273,7 @@ def _run_host_darwin(open_browser: bool = True) -> int:
         with lock:
             state["stopping"] = True
             _stop_child()
-            _log("菜单栏：服务已退出")
+            _log("托盘菜单：服务已退出")
 
     def _watch() -> None:
         """网关以退出码 42 退出（设置页「重启生效」/ 自更新）时自动重新拉起。"""
@@ -310,7 +300,9 @@ def _run_host_darwin(open_browser: bool = True) -> int:
 
     with lock:
         _spawn()
-    _log("后台服务宿主启动（macOS 菜单栏图标 + 网关子进程）")
+    from app.envprobe import tray_side
+
+    _log(f"后台服务宿主启动（{tray_side()}图标 + 网关子进程）")
     threading.Thread(target=_watch, name="retrosyn-host-watch", daemon=True).start()
     if open_browser:
         threading.Thread(target=_open_admin_once, args=(port, 45.0), daemon=True).start()
@@ -328,7 +320,7 @@ def _run_host_darwin(open_browser: bool = True) -> int:
         # Ctrl+C 退出：finally 会终止网关子进程，无需打印堆栈
         pass
     except Exception as exc:  # noqa: BLE001
-        _log(f"菜单栏图标启动失败，回退为纯后台守护：{exc}")
+        _log(f"托盘图标启动失败，回退为纯后台守护：{exc}")
         try:
             while True:
                 time.sleep(0.5)
@@ -355,25 +347,32 @@ def _run_host_darwin(open_browser: bool = True) -> int:
 def main(argv: Optional[List[str]] = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     no_open = "--no-open" in args
+    from app.envprobe import gui_session, is_container
+
+    desktop_linux = sys.platform.startswith("linux") and gui_session()
     if "--tray-host" in args:
-        if sys.platform == "darwin":
-            raise SystemExit(_run_host_darwin(open_browser=not no_open))
+        if sys.platform == "darwin" or desktop_linux:
+            raise SystemExit(_run_host_gui(open_browser=not no_open))
         raise SystemExit(_run_host(open_browser=not no_open))
-    # macOS 图形桌面会话：必须显示顶部菜单栏图标。即使以 --background / 前台直接调用，
-    # 也统一进入「菜单栏宿主 + 网关子进程」模式；只有菜单栏宿主拉起的网关子进程
-    # （带 RETROSIN_LAUNCHER=1）或无图形界面的 SSH/无 Aqua 会话才按原方式运行。
+    # 图形桌面会话（macOS Aqua / Linux X11 或 Wayland）：必须显示托盘 / 菜单栏图标。
+    # 即使以 --background / 前台直接调用，也统一进入「托盘宿主 + 网关子进程」模式；
+    # 只有宿主拉起的网关子进程（带 RETROSIN_LAUNCHER=1）、容器或无桌面/SSH 会话才按原方式运行。
     if (
-        sys.platform == "darwin"
+        (sys.platform == "darwin" or desktop_linux)
+        and not is_container()
         and "--tray" not in args
         and "--probe-open" not in args
         and os.environ.get("RETROSIN_LAUNCHER") != "1"
-        and _darwin_gui_session()
+        and gui_session()
     ):
-        raise SystemExit(_run_host_darwin(open_browser=not no_open))
+        raise SystemExit(_run_host_gui(open_browser=not no_open))
     tray = "--tray" in args
-    if tray and sys.platform == "darwin":
-        # macOS 的菜单栏图标必须在主线程运行：自动切换到「菜单栏宿主 + 网关子进程」模式
-        raise SystemExit(_run_host_darwin(open_browser=not no_open))
+    if tray and is_container():
+        # 容器内不显示托盘（无桌面）：按后台运行模式处理
+        tray = False
+    elif tray and (sys.platform == "darwin" or desktop_linux):
+        # macOS / Linux 桌面的托盘图标在主线程运行：自动切换到「托盘宿主 + 网关子进程」模式
+        raise SystemExit(_run_host_gui(open_browser=not no_open))
     background = "--background" in args
     host = config.gateway_host()
     port = config.gateway_port()

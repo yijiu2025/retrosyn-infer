@@ -57,22 +57,25 @@ Linux 上驱动 CUDA < 12.1 时提示「驱动 CUDA 版本低于 12.1，GPU 版�
 |---|---|---|---|
 | macOS 桌面会话 | 后台常驻 + 屏幕右上角菜单栏 RetroSyn 图标，可关闭终端 | `./start.sh --tray` | 自动打开一次 |
 | macOS 无桌面 / SSH | 纯后台常驻，不弹浏览器 | `./start.sh --background --no-open` | 不打开 |
-| Linux 桌面（`DISPLAY` / Wayland） | 后台常驻（Linux 暂未适配托盘图标），可关闭终端 | `./start.sh --background` | 自动打开一次 |
-| Linux 服务器 / SSH / 容器 | 纯后台常驻，**不自动打开浏览器**，只打印地址与远程访问方法 | `./start.sh --background --no-open` | 不打开，手动访问 |
+| Linux 桌面（`DISPLAY` / Wayland） | 后台常驻 + 系统托盘 RetroSyn 图标，可关闭终端 | `./start.sh --tray` | 自动打开一次 |
+| Linux 服务器 / SSH（无桌面） | 纯后台常驻，**不自动打开浏览器**，只打印地址与远程访问方法 | `./start.sh --background --no-open` | 不打开，手动访问 |
+| 容器（Docker / Podman / K8s） | 前台运行（PID 1），监听 `0.0.0.0`，日志直出 `docker logs`，不弹浏览器、不建托盘 | `./start.sh --foreground` | 不打开，通过 `-p` 映射访问 |
 
 手动指定（Linux / macOS 一模一样）：
 
 ```bash
-./start.sh --tray              # 后台常驻 + macOS 顶部菜单栏图标（Linux 自动转纯后台并提示）
+./start.sh --tray              # 后台常驻 + 托盘/菜单栏图标（macOS 菜单栏；Linux 桌面系统托盘）
 ./start.sh --tray --no-open    # 后台常驻且不自动弹浏览器
-./start.sh --background        # 纯后台常驻（无图标；服务器/SSH 推荐）
-./start.sh --foreground        # 强制前台运行（保留终端窗口，Ctrl+C 停止）
+./start.sh --background        # 纯后台常驻（无图标；服务器/SSH 推荐；容器内自动改为前台）
+./start.sh --foreground        # 强制前台运行（保留终端窗口，Ctrl+C 停止；容器默认）
 ./start.sh --no-open           # 不自动打开浏览器（可与任意模式组合）
 ./start.sh --host=0.0.0.0      # 监听所有网卡供远程访问（等同 RETROSIN_HOST=0.0.0.0）
 ```
 
-- **macOS 菜单栏图标**：macOS 没有 Windows 的「右下角系统托盘」，对应位置是**屏幕右上角菜单栏**；点击 RetroSyn 图标弹出「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。菜单栏图标由 `--tray-host` 宿主进程显示（Cocoa 要求主线程），网关在 `--background` 子进程运行；设置页「重启生效」/ 自更新导致子进程退出码 42 时宿主自动重新拉起。
-- **Linux 服务器不会自动打开浏览器**：检测到 SSH（`SSH_CONNECTION` / `SSH_TTY`）或没有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP` 时不会调用 `xdg-open`，只打印访问地址和远程访问指引。
+- **有图形界面就显示托盘图标**：Windows 右下角系统托盘（`start.bat`）；macOS 屏幕右上角菜单栏；Linux 桌面系统托盘。图形桌面会话下即使传 `--background` / `--foreground` 也会自动改为 `--tray`。点击图标提供「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。托盘图标由 `--tray-host` 宿主进程在主线程显示（macOS Cocoa / Linux Xorg 后端要求主线程），网关在 `--background` 子进程运行；设置页「重启生效」/ 自更新导致子进程退出码 42 时宿主自动重新拉起。
+- **Linux 桌面托盘依赖**：`pystray` + `python-xlib`（安装器在 Linux 上自动安装）。KDE / XFCE / Cinnamon 等带托盘区的桌面直接显示；GNOME 默认不显示 XEmbed 托盘，需安装 AppIndicator 扩展。桌面没有可用托盘区时网关仍在后台正常运行，不影响服务。
+- **Linux 服务器不会自动打开浏览器**：检测到 SSH（`SSH_CONNECTION` / `SSH_TTY`）或没有 `DISPLAY` / `WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP`（以及容器环境）时不会调用 `xdg-open`，只打印访问地址和远程访问指引。
+- **容器环境（Docker / Podman / Kubernetes）**：自动识别（`/.dockerenv`、`/run/.containerenv`、cgroup 或 `RETROSIN_CONTAINER=1`），强制前台运行、监听 `0.0.0.0`、不建托盘、不弹浏览器；镜像部署见 [`DOCKER.md`](DOCKER.md)。
 - **Linux 远程访问（默认只监听 `127.0.0.1`）**，二选一：
   1. **SSH 隧道（推荐）**：在你自己的电脑执行 `ssh -L 8001:127.0.0.1:8001 用户名@服务器IP`，然后本机浏览器打开 `http://127.0.0.1:8001/admin`；
   2. **对外开放监听**：`RETROSIN_HOST=0.0.0.0 ./start.sh --background`（或 `./start.sh --host=0.0.0.0 --background`），再访问 `http://服务器IP:8001/admin`（注意防火墙与访问安全，公网建议 TLS 反向代理）。
@@ -117,9 +120,10 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 ```
 
 无图形桌面 / SSH / 容器环境（交互终端）默认选项为 `1` 直接安装（不需要浏览器）；有桌面的交互终端默认 `2` 网页安装页；
-非交互环境（管道 / `nohup` / 无 TTY）不会弹菜单，默认走网页安装页；
+容器环境（即使非交互、无 TTY）自动选择直接安装，不需要人工在菜单里输入；
+非容器且非交互的环境（管道 / `nohup` / 无 TTY）不会弹菜单，默认走网页安装页；
 服务器/无人值守请显式加 `--install=direct`（不带 `--mode` 时等同 `--mode=auto`，有 GPU 就装 GPU 版）或 `--auto`。
-装好后 Linux 默认自动后台运行（桌面环境自动开浏览器；服务器/SSH 不打开浏览器，只打印地址与远程访问指引）。
+装好后 Linux 桌面自动后台常驻 + 系统托盘图标（自动打开一次浏览器）；服务器/SSH 后台常驻且不打开浏览器，只打印地址与远程访问指引；容器内前台运行、监听 0.0.0.0、日志输出到容器标准输出。
 
 ### 三种安装方式对照
 
@@ -226,7 +230,7 @@ curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
 - **通用**
   - 模型 worker 加载失败会自动回收子进程并清 pid（不会残留占用 `8111` 导致下次 `address already in use`）
   - 模型卡片「环境缺失」可一键跳到「系统设置 → 运行环境」修复；接口返回 `503 ENV_NOT_READY`
-  - 运行方式按环境自动选择（macOS 桌面菜单栏后台 / Linux 桌面后台+浏览器 / Linux 服务器后台且不弹浏览器），详见第 1 节
+  - 运行方式按环境自动选择（macOS / Linux 桌面托盘图标后台 / Linux 服务器后台且不弹浏览器 / 容器前台运行），详见第 1 节
 
 ---
 
@@ -291,31 +295,37 @@ Linux 与 macOS 的 `start.sh` 命令完全一样，但依赖轮子不同（macO
 
 ### 方式 A：Docker 容器（最快，验证 Linux 安装/推理全流程，CPU）
 
+推荐直接用预构建镜像（GitHub Actions 自动发布到 ghcr.io，依赖已预装、启动无需安装）：
+
 ```bash
 # 二选一：Docker Desktop（图形界面）或 colima（纯命令行、无需桌面）
 brew install --cask docker
 # 或：brew install colima docker && colima start --cpu 4 --memory 8
-# 新建一个干净的 Linux 测试目录（不要污染已有测试目录）
-git clone https://github.com/yijiu2025/retrosyn-infer.git ~/retrosyn-linux-test
-cd ~/retrosyn-linux-test
-# 若想在容器里直接跑推理，可先拷入已有权重（也可进容器后在线下载）
-# cp -R ~/retrosyn-infer-test/models ./models
-# 进去一个 Ubuntu 22.04 容器，代码挂载到 /work，映射端口（宿主机 8001 已占用时改用 8002:8001）
-docker run --rm -it --platform linux/amd64 -p 8002:8001 -v "$PWD":/work -w /work ubuntu:22.04 bash
+
+# 直接拉镜像运行（宿主机 8001 被占用时改为 -p 8002:8001）
+docker run -d --name retrosyn-linux -p 8002:8001 \
+  -v retrosyn-models:/app/models -v retrosyn-data:/app/data \
+  ghcr.io/yijiu2025/retrosyn-infer:latest
+docker logs -f retrosyn-linux   # 首次启动自动下载 uspto50k 权重并前台运行
 ```
 
-容器里执行：
+Mac 浏览器访问 `http://127.0.0.1:8002/admin` 即可。完整说明（compose、环境变量、离线权重、本地构建）见 [`DOCKER.md`](DOCKER.md)。
+
+若要在容器里从源码走一遍「自动安装」（验证 Linux 的安装器、便携 Python 下载、torch manylinux 轮子、网关与推理）：
 
 ```bash
+docker run --rm -it --platform linux/amd64 -p 8002:8001 \
+  -v "$PWD":/work -w /work ubuntu:22.04 bash
+# 容器内执行（自动选择直接安装 + 前台运行；无需手动选菜单）：
 apt-get update && apt-get install -y curl ca-certificates git
 chmod +x start.sh scripts/*.sh
-./start.sh --install=direct          # 会先问安装方式(选 1)，再问 PyTorch 版本
+./start.sh --install=direct --mode=cpu --auto
 ```
 
+- 容器内自动检测为无桌面环境：自动选择直接安装（无 TTY 也一样）、不弹浏览器、监听 `0.0.0.0`、前台运行（`--background` / `--tray` 会被忽略）；`-p 8002:8001` 映射后访问 `http://127.0.0.1:8002/admin`，无需再手动设置 `RETROSIN_HOST`。
 - 容器里没有 NVIDIA 驱动与 `lspci`，所以 Linux 分支会走「未检测到 NVIDIA 显卡与 nvidia-smi」→ CPU 版；这验证的是** Linux 的菜单、便携 Python 下载、torch manylinux 轮子、网关与推理**。
-- 想从宿主机浏览器打开后台：容器里启动时加 `RETROSIN_HOST=0.0.0.0 ./start.sh --background`（默认只监听容器内 `127.0.0.1`，端口映射进不去），然后在 Mac 浏览器访问 `http://127.0.0.1:8002/admin`。
 - 权重下载可在容器里 `./runtime/bin/python scripts/download_model.py --model uspto50k`；或先拷进宿主机的 `models/`（挂载后容器里也能看到）。
-- 用完 `exit` 退出容器；要清理就在宿主机删掉 `~/retrosyn-linux-test`。
+- 用完 `exit` 退出容器；要清理就在宿主机删掉测试目录与容器。
 
 ### 方式 B：Linux 虚拟机（UTM / VirtualBox，验证 Linux 完整桌面/服务器体验）
 

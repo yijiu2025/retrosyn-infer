@@ -1,0 +1,16 @@
+# 本地开发产物与运行时目录不进构建上下文（镜像内由 Dockerfile 生成 / 安装）
+.git
+.github
+.gitignore
+.workbuddy
+.env
+.env.*
+runtime
+models
+data
+dist
+logs
+**/__pycache__
+**/*.pyc
+*.part
+.DS_Store
