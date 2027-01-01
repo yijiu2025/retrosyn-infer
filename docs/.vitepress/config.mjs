@@ -40,7 +40,8 @@ const engineering = [
   { text: '镜像发布与双库推送', link: '/engineering/docker-publish' },
   { text: '版本与发版', link: '/engineering/release' },
   { text: '目录结构与开发', link: '/engineering/development' },
-  { text: '安全策略', link: '/engineering/security' }
+  { text: '安全策略', link: '/engineering/security' },
+  { text: '极致工程化重构总设计', link: '/engineering/master-refactor-design' }
 ];
 
 export default defineConfig({

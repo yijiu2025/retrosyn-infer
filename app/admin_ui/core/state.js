@@ -11,6 +11,7 @@ const NOTICE_STACK_BELOW = 880;
 export const state = {
   page: 'overview',
   timer: null,
+  pollFails: 0,
   data: {},
   nav: { page: 'overview' },
   sig: {},
@@ -166,6 +167,7 @@ export async function loadPage() {
   state.reqSeq[page] = seq;
   try {
     await pages[page].load(box);
+    state.pollFails = 0;
     if (seq !== state.reqSeq[page] || state.page !== page) return;
   } catch (e) {
     if (seq !== state.reqSeq[page] || state.page !== page || e.status === 401) return;
@@ -192,6 +194,7 @@ export async function silentRefresh() {
   try {
     const data = await fn.silent();
     if (!data || seq !== state.reqSeq[page] || state.page !== page) return;
+    state.pollFails = 0;
     state.data[page] = data;
     notifyLoadTransitions(data);
     const sig = sigOf(data);
@@ -203,9 +206,12 @@ export async function silentRefresh() {
       state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
     }
   } catch (e) {
+    state.pollFails += 1;
     console.warn('静默刷新失败', page, e);
+    // 连续失败时指数退避（最高 15s），避免离线或服务重启期间持续打请求
+    const backoff = state.pollFails >= 3 ? Math.min(15000, interval * Math.pow(2, Math.min(3, state.pollFails - 2))) : interval;
     if (!(state.logsPaused && page === 'logs')) {
-      state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
+      state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, backoff);
     }
   }
 }
@@ -306,6 +312,16 @@ function bindCloudNoticeLayout() {
   }
 }
 bindCloudNoticeLayout();
+
+// 标签页重新可见时立即补一次刷新，不必等退避计时器走完
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.timer) {
+    clearTimeout(state.timer);
+    state.timer = null;
+    state.pollFails = 0;
+    silentRefresh();
+  }
+});
 
 export function installPointerGuards() {
   document.addEventListener('pointerdown', () => { state.pointer.down = true; }, true);

@@ -33,6 +33,15 @@ class RateLimiter:
         self._active: Dict[str, int] = defaultdict(int)
         self._last_prune = 0.0
 
+    def _prune_locked(self, now: float) -> None:
+        """只清理已静默超过 2 分钟的身份；不清空活跃 Key 的 60s 限流窗口。"""
+        idle = [k for k, q in self._hits.items() if not q or now - q[-1] > 120]
+        for k in idle:
+            self._hits.pop(k, None)
+            if not self._active.get(k):
+                self._active.pop(k, None)
+        self._last_prune = now
+
     def _identify(self, headers: Any) -> str:
         if isinstance(headers, dict):
             raw = headers.get(b"authorization") or headers.get(b"x-api-key") or b""
@@ -50,8 +59,7 @@ class RateLimiter:
         now = time.time()
         with self._lock:
             if now - self._last_prune > 300:
-                self._hits.clear()
-                self._last_prune = now
+                self._prune_locked(now)
             q = self._hits[ident]
             while q and now - q[0] > 60:
                 q.popleft()

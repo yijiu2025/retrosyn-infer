@@ -26,6 +26,7 @@ _ITERATIONS = 120_000
 
 _FAIL_LOCK = threading.Lock()
 _FAILS: Dict[str, list] = {}
+_MAX_FAIL_CLIENTS = 4096
 
 
 def setup_required() -> bool:
@@ -122,10 +123,17 @@ def verify_credential(token: str) -> bool:
 def _throttle(client: str) -> None:
     now = time.time()
     with _FAIL_LOCK:
+        # 清理过期条目，并限制字典键数量，防止伪造大量客户端键造成内存增长
+        if len(_FAILS) > _MAX_FAIL_CLIENTS // 2:
+            for k in [k for k, v in _FAILS.items() if not v or now - v[-1] >= 60]:
+                _FAILS.pop(k, None)
         recent = [t for t in _FAILS.get(client, []) if now - t < 60]
         if len(recent) >= 8:
             raise AppError("密码错误次数过多，请 1 分钟后重试", 429, "TOO_MANY_ATTEMPTS")
         recent.append(now)
+        while client not in _FAILS and len(_FAILS) >= _MAX_FAIL_CLIENTS:
+            oldest = min(_FAILS, key=lambda k: _FAILS[k][-1] if _FAILS[k] else 0)
+            _FAILS.pop(oldest, None)
         _FAILS[client] = recent
 
 

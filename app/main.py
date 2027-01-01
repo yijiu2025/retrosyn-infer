@@ -27,6 +27,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -36,6 +37,8 @@ from app.errors import AppError, error_body
 from app.services import cloud_sync, event_log, model_manager, provider_agent, rate_limit, retention, store
 
 ADMIN_UI_DIR = Path(__file__).resolve().parent / "admin_ui"
+# 同源 /api 代理共享连接池（keep-alive 复用；超时与重定向策略保持不变）
+_proxy_client = httpx.AsyncClient(timeout=25.0, follow_redirects=False)
 
 
 def _auto_configure_first_boot() -> None:
@@ -145,6 +148,8 @@ def create_app() -> FastAPI:
 
     # 按 Key 频率/并发限制（纯 ASGI，兼容 SSE）
     app.add_middleware(rate_limit.RateLimitMiddleware)
+    # 静态资源 gzip（CSS/JS 压缩率 71%~80%）；不压缩已压缩的权重/图片
+    app.add_middleware(GZipMiddleware, minimum_size=512)
     # 不注册 CORS：本地管理页与登录页同源（127.0.0.1:<PORT>），无需跨域白名单
 
     # ---- 统一错误处理 ----
@@ -212,13 +217,16 @@ def create_app() -> FastAPI:
 
     # ---- 管理后台静态页面 ----
     if ADMIN_UI_DIR.is_dir():
-        class _NoStoreStaticFiles(StaticFiles):
+        class _RevalidatingStaticFiles(StaticFiles):
+            # 入口 index.html 保持 no-store；带 ?v= 的静态资源由 ETag 校验，
+            # 重复访问返回 304（0 字节正文），且不使用 immutable 长缓存：
+            # core/app.js?v=... 内的相对 ES Module import 不带 ?v=，长缓存会导致改代码后旧模块驻留。
             async def get_response(self, path, scope):
                 resp = await super().get_response(path, scope)
-                resp.headers["Cache-Control"] = "no-store"
+                resp.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
                 return resp
 
-        app.mount("/admin/assets", _NoStoreStaticFiles(directory=str(ADMIN_UI_DIR)), name="admin-assets")
+        app.mount("/admin/assets", _RevalidatingStaticFiles(directory=str(ADMIN_UI_DIR)), name="admin-assets")
 
     @app.get("/admin", include_in_schema=False)
     @app.get("/admin/", include_in_schema=False)
@@ -283,8 +291,8 @@ def create_app() -> FastAPI:
         headers.setdefault("x-retrosyn-client", proxy_client)
         body = await request.body()
         try:
-            async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
-                resp = await client.request(request.method, target, headers=headers, content=body)
+            # 复用模块级连接池，避免每条 /api/* 请求重新握手
+            resp = await _proxy_client.request(request.method, target, headers=headers, content=body)
         except httpx.HTTPError as exc:
             return JSONResponse(status_code=502, content={"ok": False, "error": f"云端连接失败：{type(exc).__name__}"})
         out = [

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 import urllib.parse
@@ -31,6 +32,8 @@ MANAGED_DIRS = ("app", "core", "guide", "scripts")
 MANAGED_FILES = ("start.bat", "start.sh", "requirements.txt", "README.md", "README.en.md")
 PROTECTED_PREFIXES = ("data/", "models/", "runtime/", ".env", ".git/", "portable.json")
 MAX_DOWNLOAD = 8 * 1024 * 1024 * 1024  # 8GB（含便携 Python 的完整包）
+MAX_ZIP_UNCOMPRESSED = 2 * 1024 * 1024 * 1024  # 解压总量上限 2GB，防 zip 炸弹
+MAX_ZIP_FILE = 512 * 1024 * 1024  # 单文件上限 512MB
 
 _lock = threading.RLock()
 _cancel = threading.Event()
@@ -360,18 +363,34 @@ def _restore(backup: Path) -> None:
             shutil.copy2(src, config.ROOT / name)
 
 
+def _validate_zip_entry(info: zipfile.ZipInfo) -> None:
+    """校验单个 zip 条目：路径穿越、符号链接、解压体积上限。"""
+    name = info.filename.replace("\\", "/")
+    mode = info.external_attr >> 16
+    if stat.S_ISLNK(mode):
+        raise ValueError("更新包包含符号链接")
+    # Windows 盘符路径（如 C:/...）在 Path 中被视为绝对路径，会绕过 config.ROOT 逃逸
+    if name.startswith("/") or (len(name) >= 2 and name[1] == ":") or Path(name).is_absolute() or ".." in Path(name).parts:
+        raise ValueError("更新包包含非法路径")
+    if info.file_size > MAX_ZIP_FILE:
+        raise ValueError("更新包单文件过大")
+
+
 def _apply_zip(zip_path: Path) -> None:
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = zf.namelist()
-        if "app/main.py" not in names:
+        infos = zf.infolist()
+        if "app/main.py" not in [i.filename.replace("\\", "/") for i in infos]:
             raise ValueError("更新包结构不合法（缺少 app/main.py）")
-        # 先全量校验所有条目路径再落盘：避免尾部非法条目导致前面文件已被覆盖、留下半安装状态
-        for info in zf.infolist():
-            name = info.filename.replace("\\", "/")
-            # Windows 盘符路径（如 C:/...）在 Path 中被视为绝对路径，会绕过 config.ROOT 逃逸
-            if name.startswith("/") or (len(name) >= 2 and name[1] == ":") or Path(name).is_absolute() or ".." in Path(name).parts:
-                raise ValueError("更新包包含非法路径")
-        for info in zf.infolist():
+        # 先全量校验所有条目（路径 / 符号链接 / 体积）再落盘：
+        # 避免尾部非法条目导致前面文件已被覆盖、留下半安装状态或解压炸弹
+        total_uncompressed = 0
+        for info in infos:
+            _check_cancel()
+            _validate_zip_entry(info)
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_ZIP_UNCOMPRESSED:
+                raise ValueError("更新包解压总量超过上限")
+        for info in infos:
             _check_cancel()
             name = info.filename.replace("\\", "/")
             first = Path(name).parts[0] if Path(name).parts else ""
@@ -382,8 +401,16 @@ def _apply_zip(zip_path: Path) -> None:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
+            written = 0
             with zf.open(info) as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_ZIP_FILE:
+                        raise ValueError("更新包单文件解压超过上限")
+                    dst.write(chunk)
 
 
 def _download_one(url: str, tmp: Path, expected_sha256: str) -> None:

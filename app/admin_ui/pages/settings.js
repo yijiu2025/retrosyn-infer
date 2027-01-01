@@ -270,15 +270,23 @@ async function switchTorchVariant(variant, btn) {
   }
 }
 
+let torchPollTimer = null;
+function stopTorchPoll() {
+  if (torchPollTimer) { clearInterval(torchPollTimer); torchPollTimer = null; }
+}
+
 function pollTorchSwitch() {
-  const hint = $('#torchSwitching');
+  stopTorchPoll();
   let tries = 0;
-  const timer = setInterval(async () => {
+  torchPollTimer = setInterval(async () => {
     tries += 1;
+    if (state.page !== 'settings') { stopTorchPoll(); return; }
     try {
       const out = await api('/admin/api/environment/torch');
+      if (state.page !== 'settings') { stopTorchPoll(); return; }
       if (!out.running) {
-        clearInterval(timer);
+        stopTorchPoll();
+        const hint = $('#torchSwitching');
         if (hint) hint.classList.add('hidden');
         if (out.result === 'ok') {
           toast('PyTorch 变体已切换完成', 'ok');
@@ -292,8 +300,19 @@ function pollTorchSwitch() {
         return;
       }
     } catch (err) { /* 忽略轮询错误 */ }
-    if (tries > 600) { clearInterval(timer); if (hint) hint.classList.add('hidden'); }
+    if (tries > 600) {
+      stopTorchPoll();
+      const hint = $('#torchSwitching');
+      if (hint) hint.classList.add('hidden');
+    }
   }, 3000);
+}
+
+// 离开设置页时清理全部轮询定时器，避免后台持续请求与回调操作已卸载 DOM
+export function teardown() {
+  stopTorchPoll();
+  stopEnvInstallPoll();
+  stopGpuPkgPoll();
 }
 
 function paintGpuPkgUi(force) {
@@ -334,8 +353,10 @@ function pollEnvInstall() {
   };
   envInstallTimer = setInterval(async () => {
     tries += 1;
+    if (state.page !== 'settings') { stopEnvInstallPoll(); return; }
     try {
       const out = await api('/admin/api/environment/install');
+      if (state.page !== 'settings') { stopEnvInstallPoll(); return; }
       const pr = out.progress || {};
       if (out.running) {
         render(pr.step || '正在处理运行环境', pr.percent || 0, pr.detail || '');
@@ -429,8 +450,10 @@ function pollGpuPkgInstall() {
   if (gpuPkgUi.timer) return;
   let fails = 0;
   gpuPkgUi.timer = setInterval(async () => {
+    if (state.page !== 'settings') { stopGpuPkgPoll(); return; }
     try {
       const out = await api('/admin/api/environment/gpu-package');
+      if (state.page !== 'settings') { stopGpuPkgPoll(); return; }
       fails = 0;
       gpuPkgUi.last = out;
       if (state.page === 'settings') paintGpuPkgUi(false);
