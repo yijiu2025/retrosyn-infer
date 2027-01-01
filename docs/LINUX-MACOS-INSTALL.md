@@ -292,12 +292,16 @@ Linux 与 macOS 的 `start.sh` 命令完全一样，但依赖轮子不同（macO
 ### 方式 A：Docker 容器（最快，验证 Linux 安装/推理全流程，CPU）
 
 ```bash
-brew install --cask docker          # 装 Docker Desktop（Intel Mac 选 Apple/Intel 对应版本），启动后等鲸鱼图标就绪
+# 二选一：Docker Desktop（图形界面）或 colima（纯命令行、无需桌面）
+brew install --cask docker
+# 或：brew install colima docker && colima start --cpu 4 --memory 8
 # 新建一个干净的 Linux 测试目录（不要污染已有测试目录）
 git clone https://github.com/yijiu2025/retrosyn-infer.git ~/retrosyn-linux-test
 cd ~/retrosyn-linux-test
-# 进去一个 Ubuntu 22.04 容器，代码挂载到 /work，映射 8001 端口
-docker run --rm -it --platform linux/amd64 -p 8001:8001 -v "$PWD":/work -w /work ubuntu:22.04 bash
+# 若想在容器里直接跑推理，可先拷入已有权重（也可进容器后在线下载）
+# cp -R ~/retrosyn-infer-test/models ./models
+# 进去一个 Ubuntu 22.04 容器，代码挂载到 /work，映射端口（宿主机 8001 已占用时改用 8002:8001）
+docker run --rm -it --platform linux/amd64 -p 8002:8001 -v "$PWD":/work -w /work ubuntu:22.04 bash
 ```
 
 容器里执行：
@@ -309,7 +313,7 @@ chmod +x start.sh scripts/*.sh
 ```
 
 - 容器里没有 NVIDIA 驱动与 `lspci`，所以 Linux 分支会走「未检测到 NVIDIA 显卡与 nvidia-smi」→ CPU 版；这验证的是** Linux 的菜单、便携 Python 下载、torch manylinux 轮子、网关与推理**。
-- 想从宿主机浏览器打开后台：容器里启动时加 `RETROSIN_HOST=0.0.0.0 ./start.sh ...`（默认只监听容器内 `127.0.0.1`，端口映射进不去）。
+- 想从宿主机浏览器打开后台：容器里启动时加 `RETROSIN_HOST=0.0.0.0 ./start.sh --background`（默认只监听容器内 `127.0.0.1`，端口映射进不去），然后在 Mac 浏览器访问 `http://127.0.0.1:8002/admin`。
 - 权重下载可在容器里 `./runtime/bin/python scripts/download_model.py --model uspto50k`；或先拷进宿主机的 `models/`（挂载后容器里也能看到）。
 - 用完 `exit` 退出容器；要清理就在宿主机删掉 `~/retrosyn-linux-test`。
 
