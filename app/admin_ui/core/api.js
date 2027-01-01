@@ -96,7 +96,14 @@ export async function api(path, options = {}) {
   catch (e) { console.warn('响应非 JSON', path, e); data = { error: text }; }
   if (!res.ok) {
     const msg = (data && (data.error || data.message)) || ('请求失败 HTTP ' + res.status);
-    if (res.status === 401 && !path.includes('/admin/api/auth/') && !path.includes('/admin/api/whoami')) showGate(msg);
+    // 云端登录/登出流程的 401 是「云端账号凭据失效」，不能弹本地管理密码门：
+    // 它们与 /admin/api/auth/* 本地管理令牌无关，弹门会让用户误以为管理密码错了。
+    const isCloudAuthFlow =
+      path.includes('/admin/api/cloud/adopt-token') || path.includes('/admin/api/cloud/logout');
+    if (res.status === 401 &&
+        !path.includes('/admin/api/auth/') &&
+        !path.includes('/admin/api/whoami') &&
+        !isCloudAuthFlow) showGate(msg);
     const err = new Error(msg);
     err.status = res.status;
     throw err;

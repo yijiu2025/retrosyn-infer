@@ -436,12 +436,18 @@ def _api(
 ) -> Tuple[int, Dict[str, Any]]:
     if not _has_credential() or not _refresh_if_needed():
         return 401, {"message": "未登录或登录已失效"}
+    # sid_r 的 path 收窄在刷新端点，业务接口只应携带 sid / sid_<app> / device_id；
+    # 浏览器不会在业务请求里发送 sid_r，Python 客户端也必须遵循同样的最小暴露面。
+    cookie = "; ".join(
+        part for part in str(_kv("cookie") or "").split(";")
+        if part.strip() and not part.strip().startswith("sid_r=")
+    )
     return _request(
         method,
         path,
         payload,
         token=str(_kv("access") or ""),
-        cookie=str(_kv("cookie") or ""),
+        cookie=cookie,
         device_id=str(_kv("device_id") or ""),
         ua=str(_kv("ua") or ""),
         base=base,
@@ -955,18 +961,27 @@ def logout(revoke: bool = True) -> Dict[str, Any]:
     if was_sharing or _kv("node_token") or _kv("anon_token"):
         disable_node_sharing(base=base)
     if revoke and _kv("cookie"):
-        _request(
+        # 只发送 sid / sid_<app>；sid_r 不走业务 Cookie 头（云端登出由服务端按 sid 精确吊销）
+        logout_cookie = "; ".join(
+            part for part in str(_kv("cookie") or "").split(";")
+            if part.strip() and not part.strip().startswith("sid_r=")
+        )
+        code, body = _request(
             "POST",
             "/api/auth/v1/logout",
             {"app": CLIENT_ID},
-            cookie=str(_kv("cookie") or ""),
+            cookie=logout_cookie,
             device_id=str(_kv("device_id") or ""),
             ua=str(_kv("ua") or ""),
             base=base,
             timeout=6.0,
         )
+        if not (200 <= code < 300):
+            raise RuntimeError(_msg(body) or f"云端退出失败 HTTP {code}，请重试")
     elif revoke and access:
-        _request("POST", "/api/oauth2.1/revoke", {"token": refresh or access, "client_id": CLIENT_ID}, base=base, timeout=6.0)
+        code, body = _request("POST", "/api/oauth2.1/revoke", {"token": refresh or access, "client_id": CLIENT_ID}, base=base, timeout=6.0)
+        if not (200 <= code < 300):
+            raise RuntimeError(_msg(body) or f"云端退出失败 HTTP {code}，请重试")
     _clear_session("")
     event_log.log_event("info", "cloud", "已退出云端账号，切换为仅本地模式")
     return status(sync=False)
