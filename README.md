@@ -65,9 +65,14 @@ git clone https://github.com/yijiu2025/retrosyn-infer.git
 cd retrosyn-infer
 
 # ② 一键装运行环境并启动网关（终端直接装，进度实时可见；CPU 版约 6 分钟）
-#    有 NVIDIA GPU 时可去掉 --mode=cpu（默认 auto：自动选 GPU 版 / CPU 版）
+#    直接安装会在终端里问要装哪个 PyTorch 版本：1 自动（推荐）/ 2 GPU 版 / 3 CPU 版
 chmod +x start.sh scripts/*.sh
-./start.sh --install=direct --mode=cpu
+./start.sh --install=direct
+
+#    想跳过交互直接指定版本：
+#    ./start.sh --install=direct --mode=auto   # 自动：检测到可用 NVIDIA GPU 就装 GPU 版（CUDA 12.1，约 2.3GB）
+#    ./start.sh --install=direct --mode=gpu    # 强制 GPU 版（没有可用 GPU 时提示并回退 CPU 版）
+#    ./start.sh --install=direct --mode=cpu    # 强制 CPU 版（约 143MB）
 
 # ③ 另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
 ./runtime/bin/python scripts/download_model.py --model uspto50k
@@ -153,18 +158,24 @@ chmod +x start.sh scripts/*.sh
 
 **安装方式选择（Linux / macOS，推荐先看这里）**
 
-检测到运行环境尚未安装（或依赖不完整）时，**Linux 交互终端会直接让你选安装方式**（10 秒不输入默认 2）；也可以用参数一步指定，不必等网页确认：
+检测到运行环境尚未安装（或依赖不完整）时，**Linux / macOS 交互终端会先让你选安装方式**（10 秒不输入默认 2）；选了「直接安装」后还会接着问 **PyTorch 版本：1 自动 / 2 GPU 版 / 3 CPU 版**（10 秒不输入默认 1 自动）。也可以用参数一步指定，不必等网页确认：
 
 | 序号 | 方式 | 启动命令 | 特点 / 适合场景 |
 |---|---|---|---|
-| 1 | 直接安装（终端前台） | `./start.sh --install=direct` 或 `./start.sh --direct` | 无需浏览器；进度、当前步骤、当前下载文件（已下载/共多少 MB）实时打印到终端；装完自动继续拉起服务 |
-| 2 | 网页安装页（默认） | `./start.sh --install=web` | 有桌面环境时自动打开确认页，点「确定安装」后开始（原默认行为） |
+| 1 | 直接安装（终端前台） | `./start.sh --install=direct` 或 `./start.sh --direct` | 无需浏览器；进度、当前步骤、当前下载文件（已下载/共多少 MB）实时打印到终端；装完自动继续拉起服务；随后询问 PyTorch 版本（自动 / GPU / CPU） |
+| 2 | 网页安装页（默认） | `./start.sh --install=web` | 有桌面环境时自动打开确认页，点「确定安装」后开始（原默认行为）；页面里可选 CPU/GPU 与模型目录 |
 | 3 | 进管理后台（跳过完整安装） | `./start.sh --install=skip` | 先只装最小网关依赖（约 60MB，1 分钟左右），进管理后台后在「设置 → 运行环境」一键补装 PyTorch 与模型依赖 |
 
+- PyTorch 版本参数（直接安装 / 网页安装都可用）：
+  ```bash
+  ./start.sh --install=direct --mode=auto   # 自动（默认）：检测到可用 NVIDIA GPU 装 GPU 版，否则 CPU 版
+  ./start.sh --install=direct --mode=gpu    # 强制 GPU 版（CUDA 12.1，约 2.3GB）；本机不可用时提示并回退 CPU 版
+  ./start.sh --install=direct --mode=cpu    # 强制 CPU 版（约 143MB）
+  ```
 - 全自动 / 无人值守（脚本、CI、新机器开箱）：
   ```bash
-  # 终端直接装完（最省事，Linux 服务器/SSH 推荐）
-  ./start.sh --install=direct --mode=cpu --mirror=tsinghua --models-dir=/data/retrosyn/models
+  # 终端直接装完（最省事，Linux 服务器/SSH 推荐）；不带 --mode 时等同 --mode=auto（有 GPU 就装 GPU 版）
+  ./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models
   # 或网页安装页：--auto 表示不等页面点击「确定安装」，启动即自动开始（无浏览器环境同样生效）
   ./start.sh --install=web --auto --mode=auto --mirror=tsinghua
   ```

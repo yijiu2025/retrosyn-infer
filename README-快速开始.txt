@@ -3,7 +3,8 @@ RetroSyn 模型服务 · 便携版 v0.3.15
 【从 GitHub 克隆后四步跑通全流程（Linux / macOS）】
   git clone https://github.com/yijiu2025/retrosyn-infer.git && cd retrosyn-infer
   chmod +x start.sh scripts/*.sh
-  ./start.sh --install=direct --mode=cpu   # ① 装环境并启动网关（进度实时显示，约 6 分钟）
+  ./start.sh --install=direct   # ① 装环境并启动网关（进度实时显示约 6 分钟；会问 自动/GPU/CPU 版本）
+  #  想直接指定版本：./start.sh --install=direct --mode=gpu（有 NVIDIA 显卡）/ --mode=cpu（纯 CPU）
   ./runtime/bin/python scripts/download_model.py --model uspto50k   # ② 另开终端下权重（约 272MB）
   # ③ 浏览器打开 http://127.0.0.1:8001/admin 设置管理密码
   # ④ 「模型管理」点 uspto50k「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
@@ -32,13 +33,19 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   data/bootstrap/repair-status.json（status/percent/step/detail/error）与 data/bootstrap/install.log。
 
 【安装方式选择（Linux / macOS）】
-  检测到需要安装时，Linux 交互终端会直接让你选（10 秒不输入默认 2）：
+  检测到需要安装时，Linux / macOS 交互终端会直接让你选（10 秒不输入默认 2）：
     1) 直接安装   当前终端直接装，实时显示百分比/步骤/下载文件，无需浏览器（服务器 / SSH 推荐）
     2) 网页安装页 启动安装确认页，在浏览器里点「确定安装」后装
     3) 进管理后台 先只装最小网关依赖（约 60MB），进后台后在「设置 → 运行环境」补装
+  选了「直接安装」后还会接着问 PyTorch 版本（10 秒不输入默认 1 自动）：
+    1) 自动（推荐） 有可用 NVIDIA GPU 就装 GPU 版（CUDA 12.1，约 2.3GB），否则 CPU 版（约 143MB）
+    2) GPU 版      强制 GPU 版；本机不可用时明确提示并回退 CPU 版
+    3) CPU 版      强制 CPU 版，无需显卡
   也可以直接用参数指定（脚本 / 无人值守 / 新用户全自动安装推荐）：
-    ./start.sh --install=direct --mode=cpu --mirror=tsinghua --models-dir=/data/retrosyn/models
-    ./start.sh --install=direct          # 等价别名：./start.sh --direct
+    ./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models
+    ./start.sh --install=direct --mode=gpu       # 直接装 GPU 版
+    ./start.sh --install=direct --mode=cpu       # 直接装 CPU 版
+    ./start.sh --install=direct          # 等价别名：./start.sh --direct（会询问 PyTorch 版本）
     ./start.sh --install=web --auto      # 网页安装页，不等页面点击直接开始安装
     ./start.sh --install=skip            # 跳过完整安装，先进管理后台
   --auto 现在会真正让安装器直接开始安装（此前只在链接 auto=1 时靠浏览器 JS 触发，

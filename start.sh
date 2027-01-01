@@ -9,7 +9,10 @@ mkdir -p models data
 
 # 链接直达安装参数（可选）：
 #   ./start.sh --models-dir=/data/models --auto
-#   ./start.sh --install=direct --mode=cpu --mirror=tsinghua        # 终端直接安装，无需浏览器
+#   ./start.sh --install=direct --mode=cpu --mirror=tsinghua        # 终端直接安装（CPU 版），无需浏览器
+#   ./start.sh --install=direct --mode=gpu                          # 终端直接安装（GPU 版，CUDA 12.1，约 2.3GB）
+#   ./start.sh --install=direct                                     # 终端直接安装，交互选 自动/GPU/CPU 版
+#   ./start.sh                                                      # 交互菜单：先选安装方式，再选 PyTorch 版本
 #   ./start.sh --install=web --auto                                # 网页安装页，自动确认
 #   ./start.sh --install=skip                                      # 跳过完整安装，先进入管理后台
 #   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
@@ -185,13 +188,18 @@ run_bootstrap() {
   exit "$rc"
 }
 
+gpu_probe() {
+  # 打印本机 GPU 探测结果（can_gpu/available/name/driver/cuda/reason），供交互菜单展示
+  "$PY" scripts/bootstrap.py --probe-gpu 2>/dev/null || true
+}
+
 ask_install_mode() {
-  # Linux 交互终端：让用户直接选择安装方式（直接安装 / 网页安装页 / 先进管理后台）
+  # 交互终端（Linux / macOS）：让用户直接选择安装方式（直接安装 / 网页安装页 / 先进管理后台）
   [ -n "$INSTALL" ] && return 0
   [ -n "$AUTO" ] && return 0
   case "$QUERY" in *auto=1*|*install=1*) return 0 ;; esac
   [ -t 0 ] || return 0
-  case "$(uname -s)" in Linux) ;; *) return 0 ;; esac
+  case "$(uname -s)" in Linux|Darwin) ;; *) return 0 ;; esac
   echo ""
   echo "[RetroSyn] 检测到运行环境尚未安装，请选择安装方式："
   echo "  1) 直接安装     在当前终端直接安装并实时显示进度（无需浏览器，适合服务器 / SSH / 容器）"
@@ -207,6 +215,41 @@ ask_install_mode() {
     *) INSTALL=web ;;
   esac
   echo "[RetroSyn] 已选择安装方式：${INSTALL}"
+}
+
+ask_torch_variant() {
+  # 直接安装模式下未显式给 --mode 时：在命令行选择自动 / GPU 版 / CPU 版
+  [ -n "$MODE" ] && return 0
+  [ -t 0 ] || return 0
+  case "$(uname -s)" in Linux|Darwin) ;; *) return 0 ;; esac
+  local probe can name reason hint recommend
+  probe="$(gpu_probe)"
+  can="$(printf '%s\n' "$probe" | sed -n 's/^can_gpu=//p' | head -1)"
+  name="$(printf '%s\n' "$probe" | sed -n 's/^name=//p' | head -1)"
+  reason="$(printf '%s\n' "$probe" | sed -n 's/^reason=//p' | head -1)"
+  if [ "$can" = "1" ]; then
+    hint="检测到可用 NVIDIA GPU：${name:-未知型号}（CUDA ≥ 12.1），推荐 GPU 版"
+    recommend="GPU 版"
+  else
+    hint="未检测到可用 NVIDIA GPU（${reason:-无}），推荐 CPU 版"
+    recommend="CPU 版"
+  fi
+  echo ""
+  echo "[RetroSyn] ${hint}"
+  echo "[RetroSyn] 请选择要安装的 PyTorch 版本："
+  echo "  1) 自动（推荐）：按检测结果选择（当前会装 ${recommend}）"
+  echo "  2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）"
+  echo "  3) CPU 版：约 143 MB，无需显卡（纯 CPU 也能推理，速度较慢）"
+  printf "[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 1）："
+  local ans=""
+  read -r -t 10 ans || true
+  echo ""
+  case "$ans" in
+    2) MODE=gpu ;;
+    3) MODE=cpu ;;
+    *) MODE=auto ;;
+  esac
+  echo "[RetroSyn] 已选择 PyTorch 版本：${MODE}"
 }
 
 run_install() {
@@ -303,6 +346,7 @@ if [ -z "$PY" ]; then
   case "$INSTALL" in
     direct)
       echo "[RetroSyn] 直接安装模式：在当前终端安装并实时显示进度（不需要浏览器）"
+      ask_torch_variant
       ;;
     skip)
       echo "[RetroSyn] 跳过完整安装模式：仅安装最小网关依赖，装完先进入管理后台"
@@ -330,6 +374,7 @@ if ! "$PY" scripts/bootstrap.py --check >/dev/null 2>&1; then
     case "$INSTALL" in
       direct)
         echo "[RetroSyn] 环境依赖不完整 · 直接安装模式：在当前终端安装并实时显示进度（不需要浏览器）"
+        ask_torch_variant
         ;;
       skip)
         echo "[RetroSyn] 环境依赖不完整 · 跳过完整安装模式：仅安装最小网关依赖，装完先进入管理后台"

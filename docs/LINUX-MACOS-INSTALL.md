@@ -23,11 +23,20 @@ cd retrosyn-infer
 
 ```bash
 chmod +x start.sh scripts/*.sh
-./start.sh --install=direct --mode=cpu
+./start.sh --install=direct
 ```
 
-`--mode=cpu` 是强制 CPU 版 PyTorch（约 143 MB）；想让它自己判断就去掉它（默认 `auto`，
-有可用 NVIDIA GPU 时装 CUDA 12.1 版，约 2.3 GB）。
+`--install=direct` 会在终端里问你「PyTorch 版本：1 自动 / 2 GPU 版 / 3 CPU 版」（10 秒不输入默认 1 自动）。
+也可以直接带参数跳过询问：
+
+```bash
+./start.sh --install=direct --mode=cpu    # 强制 CPU 版（约 143 MB，无需显卡）
+./start.sh --install=direct --mode=gpu    # 强制 GPU 版（CUDA 12.1，约 2.3 GB；需 NVIDIA 驱动 CUDA ≥ 12.1）
+./start.sh --install=direct --mode=auto   # 自动：检测到可用 NVIDIA GPU 装 GPU 版，否则 CPU 版
+```
+
+> `--mode=gpu` 在没检测到可用 NVIDIA GPU 时会明确提示并回退 CPU 版（不会静默装错）。
+> macOS 没有 NVIDIA 显卡驱动，所以 `gpu` 在 Mac 上一定回退 CPU 版。
 
 ### Linux
 
@@ -47,14 +56,27 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 [RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 2）：
 ```
 
+选 `1`（直接安装）后会接着问 PyTorch 版本，连按两个回车就是「直接安装 + 自动选版本」：
+
+```
+[RetroSyn] 检测到可用 NVIDIA GPU：NVIDIA GeForce RTX 4090（CUDA ≥ 12.1），推荐 GPU 版
+[RetroSyn] 请选择要安装的 PyTorch 版本：
+  1) 自动（推荐）：按检测结果选择（当前会装 GPU 版）
+  2) GPU 版：CUDA 12.1，约 2.3 GB（需要 NVIDIA 显卡与驱动 CUDA ≥ 12.1；不可用时自动回退 CPU 版）
+  3) CPU 版：约 143 MB，无需显卡（纯 CPU 也能推理，速度较慢）
+[RetroSyn] 请输入 1 / 2 / 3 后回车（10 秒内不输入默认 1）：
+```
+
 也可以不走菜单，直接用参数选：
 
 ```bash
 ./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models
+./start.sh --install=direct --mode=gpu      # 直接装 GPU 版
+./start.sh --install=direct --mode=cpu      # 直接装 CPU 版
 ```
 
 非交互环境（管道 / `nohup` / 无 TTY）不会弹菜单，默认走网页安装页；
-服务器/无人值守请显式加 `--install=direct` 或 `--auto`。
+服务器/无人值守请显式加 `--install=direct`（不带 `--mode` 时等同 `--mode=auto`，有 GPU 就装 GPU 版）或 `--auto`。
 
 ### 三种安装方式对照
 
@@ -66,7 +88,7 @@ Linux 交互终端检测到还没安装时会弹出菜单（10 秒内不输入�
 
 参数说明：
 
-- `--mode=auto|gpu|cpu`：PyTorch 方案，`auto` = 有可用 GPU 时装 GPU 版否则 CPU
+- `--mode=auto|gpu|cpu`：PyTorch 方案，`auto` = 有可用 GPU 时装 GPU 版否则 CPU；`gpu` = 强制 GPU 版（本机不可用时提示并回退 CPU）；`cpu` = 强制 CPU 版。直接安装时不给 `--mode` 会在终端里询问选哪个
 - `--mirror=auto|tsinghua|ustc|aliyun|tencent|pypi`：下载镜像，`auto` = 测速选最快
 - `--models-dir=/path`：固定模型权重目录（不传默认是应用目录下 `models/`，权重放这里即可）
 - `--auto`：全自动，不等页面确认直接开始安装（网页模式和命令行都生效）

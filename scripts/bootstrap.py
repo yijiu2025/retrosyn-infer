@@ -4084,6 +4084,25 @@ def direct_install(mode: str = "auto", mirror: str = "auto", models_dir: str = "
     """
     effective_mode = mode if mode in ("auto", "gpu", "cpu") else "auto"
     mirror = mirror or "auto"
+    # 先探测 GPU，把「最终会装哪个版本」明确打印出来（--mode=gpu 但本机不可用时不静默降级）
+    gpu = detect_gpu()
+    can_gpu = bool(gpu.get("can_gpu"))
+    if effective_mode == "cpu":
+        chosen = "cpu"
+        why = "已指定 CPU 版"
+    elif effective_mode == "gpu":
+        if can_gpu:
+            chosen = "gpu"
+            why = "已指定 GPU 版（CUDA 12.1）"
+        else:
+            chosen = "cpu"
+            why = "指定了 GPU 版，但本机不可用（" + str(gpu.get("reason") or "未检测到可用 NVIDIA GPU") + "），已回退 CPU 版"
+    else:
+        chosen = "gpu" if can_gpu else "cpu"
+        why = ("自动选择 GPU 版：" if can_gpu else "自动选择 CPU 版：") + str(gpu.get("reason") or "")
+    print("[RetroSyn] PyTorch 版本：" + ("GPU 版（CUDA 12.1，约 2.3 GB）" if chosen == "gpu" else "CPU 版（约 143 MB）") +
+          " — " + why, flush=True)
+    effective_mode = chosen
     if models_dir:
         try:
             save_models_dir(models_dir)
@@ -4138,6 +4157,7 @@ def main() -> int:
     global BOOT_DIR, LOG_FILE, CONFIRM_FILE, REHEARSE, REHEARSE_PORT, _INSTALL_STARTED, STATUS_FILE
     ap = argparse.ArgumentParser(description="RetroSyn 在线环境安装器")
     ap.add_argument("--check", action="store_true", help="仅检查环境，不启动 Web 服务")
+    ap.add_argument("--probe-gpu", action="store_true", help="只探测本机 GPU 能力并输出 key=value 行后退出（供 start.sh 交互菜单使用）")
     ap.add_argument("--force", action="store_true", help="强制重新校验/补装依赖（跳过确认）")
     ap.add_argument("--confirmed", action="store_true", help="已在前一步确认，直接进入安装")
     ap.add_argument("--skip", action="store_true", help="跳过完整安装：仅安装最小网关依赖以便先进入管理后台，稍后在设置页补装")
@@ -4156,6 +4176,13 @@ def main() -> int:
     ap.add_argument("--check-gpu-package", default="", help="只读预检 GPU 安装包（zip 或 wheel 目录），输出 JSON 后退出")
     ap.add_argument("--no-deep", action="store_true", help="--check-gpu-package 时跳过逐文件 SHA256 计算（只校验清单结构与覆盖）")
     args = ap.parse_args()
+    if args.probe_gpu:
+        g = detect_gpu()
+        for k in ("can_gpu", "available"):
+            print("%s=%d" % (k, 1 if g.get(k) else 0))
+        for k in ("name", "driver", "cuda", "reason"):
+            print("%s=%s" % (k, str(g.get(k) or "").replace("\n", " ")))
+        return 0
     if args.check_gpu_package:
         try:
             res = check_gpu_package(args.check_gpu_package, deep=not args.no_deep)
