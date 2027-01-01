@@ -145,7 +145,7 @@ POST http://127.0.0.1:8001/  -d '{"action":"health"}'
 返回：
 
 ```json
-{"status":"ok","service":"retrosyn-infer","version":"0.3.15","protocol_version":1,"auth_required":true}
+{"status":"ok","service":"retrosyn-infer","version":"0.3.16","protocol_version":1,"auth_required":true}
 ```
 
 `status` 反映网关存活；模型是否就绪看 `models/available`（或后台「模型管理」）。公开更多细节需在设置里开启 `RETROSIN_PUBLIC_HEALTH_DETAIL`。

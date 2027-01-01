@@ -191,7 +191,7 @@ docker run --rm -it --platform linux/amd64 \
 | 检查项 | 结果 |
 | --- | --- |
 | 镜像构建 | `docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t retrosyn-infer:test .` 成功，耗时约 7 分钟，镜像大小 2.39 GB；镜像内 `python scripts/bootstrap.py --check` 返回 `"ready": true` |
-| 容器启动与健康检查 | `docker run -d -p 8001:8001 ...` 启动后 `GET /v1/health` 返回 `200`，`{"status":"ok","service":"retrosyn-infer","version":"0.3.15","auth_required":true}`；`docker inspect` 健康状态 `healthy` |
+| 容器启动与健康检查 | `docker run -d -p 8001:8001 ...` 启动后 `GET /v1/health` 返回 `200`，`{"status":"ok","service":"retrosyn-infer","version":"0.3.16","auth_required":true}`；`docker inspect` 健康状态 `healthy` |
 | 模型自动下载与预加载 | 首次启动自动下载 `uspto50k`（271.7 MB，MD5 校验通过、解压至 `/app/models/retrochimera_uspto50k`，耗时约 80 秒），网关自动预加载该模型并对外可用 |
 | API Key 与推理 | 创建 API Key 后 `POST /` `action=predict` 输入 `CC(=O)Oc1ccccc1C(=O)O` 返回 `ok=true`，top-1 为 `CC(=O)Cl.O=C(O)c1ccccc1O`（`CC(=O)Cl.O=C(O)c1ccccc1O>>CC(=O)Oc1ccccc1C(=O)O`，p≈0.904） |
 | 容器内 `./start.sh` | 以 `./start.sh --background --no-open` 启动时自动识别容器环境：忽略 `--background`、前台 PID 1 运行、监听 `0.0.0.0`、不打开浏览器、不创建托盘，网关 `/v1/health` 返回 200 |

@@ -71,7 +71,7 @@ function openCloudLogin() {
           session_token: sessionToken,
           user_agent: navigator.userAgent || '',
           server: (state.cloud && state.cloud.server) || '',
-          client: 'model-service'
+          client: 'model-admin'
         }
       });
       state.cloud = out; updateCloudTopbar();

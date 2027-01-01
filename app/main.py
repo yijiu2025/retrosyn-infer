@@ -238,6 +238,17 @@ def create_app() -> FastAPI:
         index = AUTH_UI_DIR / "index.html"
         return FileResponse(str(index), media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
 
+    def _is_admin_login_api(rest: str) -> bool:
+        """判断代理路径是否属于登录认证接口（日志来源按模型服务后台 model-admin 记为「模型服务后台」）。
+
+        管理后台的云端登录通过本地同源 iframe 加载 /auth/mini-login（oauth-web 静态页），
+        登录/注册/校验/二维码等交互走 /api/oauth2.1/... 与 /api/auth/v1/...、/api/user/v1/...、/api/verify/v1/...；
+        其它 /api/... 代理（若存在）仍按本地模型服务 model-service 记。
+        """
+        path = "/" + str(rest or "").strip("/")
+        prefixes = ("/oauth2.1/", "/auth/v1/", "/user/v1/", "/verify/v1/")
+        return any(path.startswith(p) for p in prefixes)
+
     # ---- 同源 /api 代理：让本地集成的 oauth21 登录页直连当前云端地址 ----
     # 只转发到 cloud_sync.server()（由固定公开地址发现控制），不接受任意目标 URL。
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], include_in_schema=False)
@@ -258,9 +269,11 @@ def create_app() -> FastAPI:
         headers["host"] = parsed.netloc
         headers["origin"] = base
         headers["referer"] = base + "/auth/"
-        # 来源标记：本地模型服务内嵌登录页发出的请求（含 oauth21 登录失败等）由云端记为
-        # model-service，管理后台登录日志据此与网页端区分；调用方自带时不覆盖。
-        headers.setdefault("x-retrosyn-client", cloud_sync.LOGIN_CLIENT)
+        # 来源标记：本地模型服务内嵌登录页发出的请求（含 oauth21 登录/失败等）由云端记为
+        # model-admin（管理后台登录）或 model-service（服务普通出站），管理后台登录日志据此
+        # 与网页端区分；调用方自带时不覆盖。
+        proxy_client = cloud_sync.ADMIN_LOGIN_CLIENT if _is_admin_login_api(rest) else cloud_sync.LOGIN_CLIENT
+        headers.setdefault("x-retrosyn-client", proxy_client)
         body = await request.body()
         try:
             async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:

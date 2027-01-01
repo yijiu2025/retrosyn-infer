@@ -869,6 +869,7 @@ def cloud_adopt_token(body: Dict[str, Any]) -> dict:
             session_token=str(data.get("session_token") or ""),
             user_agent=str(data.get("user_agent") or ""),
             device_id=str(data.get("device_id") or ""),
+            client=str(data.get("client") or ""),
         )
     except ValueError as exc:
         event_log.log_event("warn", "cloud", f"云端登录失败（服务器地址无效）：{exc}")

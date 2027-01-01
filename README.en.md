@@ -22,7 +22,7 @@ The local **retrosynthesis model service** of RetroSyn (RSIP v1): one folder, ze
 - Built-in local admin console at `http://127.0.0.1:8001/admin` (models / install models (download and deploy weights directly) / API keys / API docs / settings / logs …)
 - Weights are not in the repo: ~300 source files, **no `runtime/`, `data/`, `models/`** — those are generated on first use or provided by you
 
-> Version note: service version **0.3.15** (`VERSION` in `app/config.py`, shown by the admin console and health check); installer version **0.4.0** (`VERSION` in `scripts/bootstrap.py`, used to judge old local environments and install plans).
+> Version note: service version **0.3.16** (`VERSION` in `app/config.py`, shown by the admin console and health check); installer version **0.4.0** (`VERSION` in `scripts/bootstrap.py`, used to judge old local environments and install plans).
 
 ---
 

@@ -36,6 +36,9 @@ DEFAULT_SERVER = "http://103.236.82.211:5005"
 CLIENT_ID = "retrosyn"
 # 登录来源标记：随所有出站请求发送，云端 bind-session 据此区分网页端与本地模型服务登录
 LOGIN_CLIENT = "model-service"
+# 模型管理后台登录来源：管理后台里的云端登录（/auth/mini-login 内嵌 oauth21）记为 model-admin，
+# 与用户前端登录（web）、本地模型服务普通出站请求（model-service）区分，设备列表显示「模型服务后台」
+ADMIN_LOGIN_CLIENT = "model-admin"
 SYNC_INTERVAL_S = 60.0
 
 _K = {
@@ -163,10 +166,14 @@ def _request(
     device_id: str = "",
     origin: str = "",
     ua: str = "",
+    client: str = "",
     headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     url = normalize_server(base or server()) + path
-    req_headers: Dict[str, str] = {"Accept": "application/json", "X-RetroSyn-Client": LOGIN_CLIENT}
+    req_headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "X-RetroSyn-Client": (client or LOGIN_CLIENT),
+    }
     if headers:
         req_headers.update(headers)
     try:
@@ -292,7 +299,9 @@ def _save_tokens(data: Dict[str, Any], base: str) -> None:
     _set("error", "")
 
 
-def _bind_session(session_token: str, base: str, ua: str = "", device_id: str = "") -> Dict[str, Any]:
+def _bind_session(
+    session_token: str, base: str, ua: str = "", device_id: str = "", client: str = ""
+) -> Dict[str, Any]:
     """Prod Session 模式：用 oauth21 下发的临时 session_token 换正式会话 Cookie。
 
     与父应用（retroweb / firewall / scaffold）完全一致：调用框架
@@ -313,9 +322,9 @@ def _bind_session(session_token: str, base: str, ua: str = "", device_id: str = 
         headers["User-Agent"] = ua
     if device_id:
         headers["x-device-id"] = device_id
-    # 登录来源显式标记：云端 bind-session 据此把本次登录记为「本地模型服务登录」，
-    # 与网页端登录（web）区分开；设备码头同时保留（云端也用它兜底识别与设备归属）。
-    headers["X-RetroSyn-Client"] = LOGIN_CLIENT
+    # 登录来源显式标记：云端 bind-session 据此把本次登录记为对应来源（缺省 model-service，
+    # 管理后台登录传 model-admin），与网页端登录（web）区分开；设备码头同时保留（云端兜底用）。
+    headers["X-RetroSyn-Client"] = (client or LOGIN_CLIENT)
     try:
         from app.services import diagnostics
         headers.update(diagnostics.device_headers())
@@ -875,6 +884,7 @@ def adopt_tokens(
     session_token: str = "",
     user_agent: str = "",
     device_id: str = "",
+    client: str = "",
 ) -> Dict[str, Any]:
     """接收通用 oauth21 登录界面下发的凭据，验证后同步共享数据。
 
@@ -889,8 +899,12 @@ def adopt_tokens(
     base = normalize_server(url or server())
     ua = str(user_agent or "")[:300]
     dev = str(device_id or "")[:120]
+    # 登录来源：管理后台显式传 model-admin；未传时缺省 model-service（仅影响日志/来源标记）
+    src = str(client or "").strip().lower()
+    if src not in ("web", "model-service", "model-admin"):
+        src = LOGIN_CLIENT
     if s_token and not access:
-        _bind_session(s_token, base, ua=ua, device_id=dev)
+        _bind_session(s_token, base, ua=ua, device_id=dev, client=src)
         mode = "session"
     else:
         try:
