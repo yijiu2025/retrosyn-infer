@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIRS = ("app", "core", "guide", "scripts")
-INCLUDE_FILES = ("requirements.txt", "README.md", "start.bat", "start.sh")
+INCLUDE_FILES = ("requirements.txt", "README.md", "README.zh-CN.md", "start.bat", "start.sh")
 EXCLUDE_DIRS = {"__pycache__", ".git", "data", "models", "logs", "dist", ".venv", "venv", "runtime"}
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
 EXCLUDE_NAMES = {".env", ".editorconfig", ".gitattributes", ".gitignore"}
@@ -154,10 +154,12 @@ RetroSyn 模型服务 · 便携版 v{version}
   或在终端执行：./start.sh --models-dir=/data/retrosyn/models --mode=auto --mirror=tsinghua --auto
 
 【放入模型权重】
-  将模型权重目录（retrochimera_uspto50k / retrochimera_pistachio / retrochimera_uspto_full /
+  最简单：管理后台左侧「安装模型」页，对目标模型点「在线下载」直接下载并部署（自动 MD5 校验、解压到权重目录），
+  或「选择 zip 导入」离线部署；装好后在后台「模型管理」点「加载」。
+  也可手动将模型权重目录（retrochimera_uspto50k / retrochimera_pistachio / retrochimera_uspto_full /
   forwardchimera_denovo_pistachio）放到本文件夹的 models/ 下，然后在后台「模型管理」加载。
-  如模型在其它盘，也可在「设置 · 模型权重目录」中指定绝对路径（支持中文路径）。
-  没有权重时可用自带工具准备（在应用目录执行）：
+  如模型在其它盘，也可在「安装模型 · 模型权重目录」中指定绝对路径（支持中文路径）。
+  没有权重时可用自带命令行工具准备（在应用目录执行；与后台在线下载同一套实现）：
     python scripts/download_model.py --list                     查看清单与安装状态
     python scripts/download_model.py --model uspto50k           直接下载并解压官方权重
     python scripts/download_model.py --model uspto50k --from-zip D:/下载/retrochimera_uspto50k.zip

@@ -17,13 +17,13 @@ Python 3.10 + FastAPI + PyTorch（CPU / CUDA）+ RDKit + PyG，单文件夹、�
 | 管理后台 | `app/admin_ui/` | 静态页 + 原生 JS → `/admin`（模型管理 / Key 管理 / 接口文档 / 系统设置 / 日志） |
 | 启动与安装 | `start.sh` / `start.bat`、`scripts/bootstrap.py`、`app/launcher.py`、`app/envprobe.py` | 便携 Python 自举、安装方式选择、托盘与容器环境探测 |
 | 模型与权重 | `core/`（RetroChimera / ForwardChimera 上游源码）、`scripts/download_model.py` | 权重不随仓库分发，`models/` 首次使用时下载或导入 |
-| 文档 | `docs/`、`README.md`、`README-快速开始.txt` | 安装、Docker、Linux / macOS 指引与 FAQ |
+| 文档 | `docs/`、`README.md`（英文）、`README.zh-CN.md`（中文）、`README-快速开始.txt` | 安装、Docker、Linux / macOS 指引与 FAQ；更新元数据在 `docs/public/endpoint.json` |
 
 **相关仓库**（不在本仓库提交，改动请去对应仓库）：
 
 | 仓库 | 内容 |
 | --- | --- |
-| [yijiu2025/retrosyn](https://github.com/yijiu2025/retrosyn) | 根仓库：`endpoint.json` 更新分发、部署脚本、项目文档（`docs/retrosyn/`）与 `model-backend/` 所在的 monorepo 根 |
+| [yijiu2025/retrosyn](https://github.com/yijiu2025/retrosyn) | 根仓库：部署脚本、项目文档（`docs/retrosyn/`）与 `model-backend/` 所在的 monorepo 根（历史 `endpoint.json` 遗留，更新元数据已迁到本仓库 `docs/public/endpoint.json`） |
 | [yijiu2025/retrosyn-backend](https://github.com/yijiu2025/retrosyn-backend) | 云端后端（Fastify），负责账号、节点注册、算力调度与回写兼容 |
 | [yijiu2025/CoreFlow](https://github.com/yijiu2025/CoreFlow) | 管理后台与 SSO（CoreFlow 全栈框架） |
 | [yijiu2025/retrosyn-web](https://github.com/yijiu2025/retrosyn-web) | 前端（Vue 3 + Tauri） |
@@ -66,7 +66,7 @@ chmod +x start.sh scripts/*.sh
 | `python scripts/download_model.py --model uspto50k` | 命令行下载模型权重（自动选源） |
 | `python scripts/reset-admin-password.py --new-password <pw>` | 重置管理密码（不重启网关） |
 | `python scripts/build_rule_cache.py` | 预生成规则解析缓存 |
-| `python scripts/build-portable.py --zip` | 生成单文件夹便携包（zip 保留 `*.sh` 可执行位） |
+| `python scripts/build-portable.py --out ../dist/RetroSyn-Node-X.Y.Z --zip` | 生成单文件夹便携包与 zip（保留 `*.sh` 可执行位） |
 | `python -m app.launcher --tray-host` | 以托盘宿主方式启动（Windows / macOS / Linux 桌面） |
 
 ## 代码规范
@@ -74,7 +74,7 @@ chmod +x start.sh scripts/*.sh
 - **Python**：3.10 兼容；网关入口不 `import torch`（模型只能在 worker 子进程里加载，保证 `:8001` 秒起）；改动依赖清单时保持 `scripts/bootstrap.py` 与 `Dockerfile` 一致（版本号与索引地址同一份事实来源）。
 - **前端资源**（`app/admin_ui/`）：原生 ES 模块 + 无构建步骤，改完用 `node --check app/admin_ui/core/app.js` 等做语法校验，并刷新 `/admin?v=...` 确认缓存版本号已更新。
 - **脚本**：`start.sh` 与 `scripts/bootstrap.py` 是跨平台入口，改动后至少跑一次 `bash -n start.sh`、`python -m py_compile scripts/bootstrap.py scripts/build-portable.py`，并在 Windows + Linux（或 WSL）各验证一遍启动链路。
-- **文档**：改行为请同步更新 `README.md`（中英文两段）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md` 对应章节。
+- **文档**：改行为请同步更新 `README.md`（英文）与 `README.zh-CN.md`（中文）、`docs/DOCKER.md`、`docs/LINUX-MACOS-INSTALL.md` 对应章节。
 
 ## 提交规范
 
@@ -88,7 +88,7 @@ chmod +x start.sh scripts/*.sh
 
 ### 发版
 
-发版由维护者执行，贡献者**不需要自行发版**。流程：确认版本号 → 同步三处版本（`app/config.py VERSION`、`app/admin_ui/index.html?v=`、`README.md`）→ 发版说明；另有 GitHub Release 与 `endpoint.json` 更新分发由根仓库脚本完成（见 `docs/retrosyn/`）。
+发版由维护者执行，贡献者**不需要自行发版**。流程：确认版本号 → 同步三处版本（`app/config.py VERSION`、`app/admin_ui/index.html?v=`、`README.md` / `README.zh-CN.md` 版本口径）→ 发版说明；GitHub Release 与 `endpoint.json`（`docs/public/endpoint.json`，见 `docs/engineering/release.md`）。
 
 ## Pull Request 流程
 
@@ -126,7 +126,7 @@ curl -fsS http://127.0.0.1:8001/v1/health
 
 ## 文档
 
-文档都在仓库内（`README.md`、`README-快速开始.txt`、`docs/*.md`），改文档同样走 PR；发现文档与实现不符，欢迎直接修正并在 PR 中说明。文档站（若已部署）见仓库 Pages 地址。
+文档都在仓库内（`README.md`、`README.zh-CN.md`、`README-快速开始.txt`、`docs/*.md`），改文档同样走 PR；发现文档与实现不符，欢迎直接修正并在 PR 中说明。文档站（若已部署）见仓库 Pages 地址。
 
 ## 许可证
 

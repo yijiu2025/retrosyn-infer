@@ -10,7 +10,7 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   # ③ 浏览器打开 http://127.0.0.1:8001/admin 设置管理密码
   # ④ 「安装模型」页对 uspto50k 点「在线下载」直接下载并部署（或「选择 zip 导入」）→
   #    「模型管理」点「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
-  （Windows 双击 start.bat 后同 ②③④；详见 README.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
+  （Windows 双击 start.bat 后同 ②③④；详见 README.zh-CN.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
 
 【启动】
   Windows：双击 start.bat。首次启动会打开安装确认页，先检测 GPU/CPU 并列出安装计划，
@@ -138,7 +138,7 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   （浏览器下载好 zip 后可用 --from-zip 导入；脚本会在 ndownloader.figshare.com 等
     可用源间自动切换，被 WAF 拦截的 figshare.com 入口会自动跳过；
     官方源均不可用且 `HTTP 403` 时，四个模型会自动改用 ModelScope 国内备选直连。
-    要分发/自建镜像：设 RETROSIN_MODEL_MIRROR="https://你的域名/start.sh" 即可。）
+    要分发/自建镜像：设 RETROSIN_MODEL_MIRROR="https://你的域名/{name}" 即可。）
 
 【GPU 按需换装】
   首次安装默认按本机配置自动选择：检测到可用 NVIDIA GPU（驱动 CUDA ≥ 12.1）时首选 GPU 版
