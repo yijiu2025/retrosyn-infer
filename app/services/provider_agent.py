@@ -48,6 +48,19 @@ def scrub_hosts(text: Any) -> str:
     out = _HOST_RE.sub("后台服务", out)
     return out.replace("后台服务后台服务", "后台服务")
 
+
+_NET_ERROR_HINTS = (
+    "timed out", "timeout", "connection", "refused", "reset", "unreachable",
+    "getaddrinfo", "upstream connect failed", "远程主机强迫关闭", "os error",
+    "name or service not known", "temporary failure",
+)
+
+
+def _is_transient_net_error(message: str) -> bool:
+    """判断请求失败信息是否属于网络层瞬断（超时 / 连接被重置 / 网关 upstream 失败）。"""
+    low = str(message or "").lower()
+    return any(hint in low for hint in _NET_ERROR_HINTS)
+
 # 基础设施 / 节点能力类故障可回队（云端会换节点重派，最多 MAX_ATTEMPTS 次）；
 # 任务参数/受限结构等确定性错误直接终止，不再浪费其他节点。
 _RETRIABLE_CODES = {
@@ -123,8 +136,12 @@ class ProviderAgent:
 
     def _log_transition(self, level: str, message: str) -> None:
         clean = scrub_hosts(message)
-        self._note(level, clean)
-        event_log.log_event(level if level in ("info", "warn", "error") else "info", "provider", clean)
+        lvl = level if level in ("info", "warn", "error") else "info"
+        # _note 对 error/warn 已写 event_log；info 状态变化（如连接恢复）单独补记一条，
+        # 避免原先 error/warn 被 _note 与这里重复写两次 events 表。
+        self._note(lvl, clean)
+        if lvl == "info":
+            event_log.log_event("info", "provider", clean)
 
     # ------------------------------------------------------------------ 配置读取
     def _cfg(self) -> Dict[str, Any]:
@@ -343,7 +360,9 @@ class ProviderAgent:
                 self.message = scrub_hosts(self.message)
             self._registered = False if kind in ("unsupported", "unauthorized") else self._registered
         if prev != kind or self._fails <= 1:
-            level = "warn" if kind in ("unsupported", "unauthorized") else "error"
+            # 连接层噪声（离线/凭证/接口未开放/网络瞬断）本地记 warn 即可：客户端已自动退避重连，
+            # 不应作为异常上报云端；只有非瞬时的意外错误才按 error 处理。
+            level = "warn" if (kind in ("unsupported", "unauthorized", "offline") or _is_transient_net_error(message)) else "error"
             self._log_transition(level, f"共享算力连接异常 [{kind}]：{message}（退避 {int(self.backoff_s)}s）")
 
     def _repair_auth_credentials(self) -> bool:

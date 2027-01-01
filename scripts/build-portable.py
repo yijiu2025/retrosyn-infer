@@ -25,7 +25,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIRS = ("app", "core", "guide", "scripts")
 INCLUDE_FILES = ("requirements.txt", "README.md", "README.en.md", "start.bat", "start.sh")
-EXCLUDE_DIRS = {"__pycache__", ".git", "data", "models", "logs", "dist", ".venv", "venv", "runtime"}
+# 顶层目录按名字排除：ROOT/models 是权重目录，不能随包分发；
+# 注意不能把所有名为 models 的目录都排除 —— core/retrochimera/models 是源码包，
+# 漏掉会让运行时报 ModuleNotFoundError: No module named 'retrochimera.models'。
+EXCLUDE_TOP_DIRS = {"models", "data", "logs", "dist", "runtime", ".venv", "venv"}
+# 任意层都排除的缓存/版本库目录
+EXCLUDE_ANY_DIRS = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv"}
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
 EXCLUDE_NAMES = {".env", ".editorconfig", ".gitattributes", ".gitignore"}
 # 行尾规范：Windows 脚本/页面/配置统一 CRLF；Linux 脚本与代码统一 LF。
@@ -42,7 +47,13 @@ def _normalize_eol(data: bytes, suffix: str) -> bytes:
 
 
 def _ignored(path: Path) -> bool:
-    if any(part in EXCLUDE_DIRS for part in path.parts):
+    """path 是相对 ROOT 的路径：顶层目录按名排除，缓存目录任意层排除。"""
+    parts = path.parts
+    if not parts:
+        return False
+    if parts[0] in EXCLUDE_TOP_DIRS:
+        return True
+    if any(part in EXCLUDE_ANY_DIRS for part in parts[:-1]):
         return True
     if path.name in EXCLUDE_NAMES or path.name.startswith(".env."):
         return True

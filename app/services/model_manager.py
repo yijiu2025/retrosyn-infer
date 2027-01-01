@@ -28,6 +28,9 @@ STATE_DIR = config.data_dir() / "state"
 LOG_DIR = config.data_dir() / "logs"
 
 _LOAD_TIMEOUT_S = 900.0
+# 模型进程健康检查失败后的自愈策略：短时间窗口内最多自动重启 N 次，超过则停止并上报真实故障
+_RESTART_WINDOW_S = 600.0
+_RESTART_MAX = 3
 
 
 def _atomic_write(path: Path, payload: Dict[str, Any]) -> None:
@@ -176,6 +179,7 @@ class ModelManager:
         self._load_start_lock = threading.Lock()
         self._bootstrapped = False
         self._monitor_started = False
+        self._restarts: Dict[str, List[float]] = {}
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self._worker_token = self._load_or_create_worker_token()
@@ -790,10 +794,19 @@ class ModelManager:
                             if slot.state != "ready" or slot.pid != pid:
                                 continue
                             slot.state = "failed"
-                            slot.error = "模型进程无响应或已退出，请重新加载"
+                            slot.error = "模型进程无响应或已退出，正在自动重启"
                             slot.phase = ""
                             slot.pid = None
-                        event_log.log_event("error", "model", f"模型 {slot.spec.key} 进程异常，已标记 failed")
+                        if self._allow_restart(slot.spec.key):
+                            event_log.log_event(
+                                "warn", "model", f"模型 {slot.spec.key} 进程无响应，已自动重启（本轮第 {len(self._restarts.get(slot.spec.key, []))} 次）"
+                            )
+                            threading.Thread(target=self._restart_worker, args=(slot.spec.key,), daemon=True).start()
+                        else:
+                            slot.error = "模型进程反复异常，已停止自动重启，请检查模型日志"
+                            event_log.log_event(
+                                "error", "model", f"模型 {slot.spec.key} 窗口期内自动重启超过 {_RESTART_MAX} 次仍异常，已停止自动重启"
+                            )
                 else:
                     with self._lock:
                         same = slot.state == "ready" and slot.pid == pid
@@ -805,6 +818,25 @@ class ModelManager:
                     with self._lock:
                         if slot.state == "failed":
                             self._adopt_from_state(slot, sf)
+
+    def _allow_restart(self, key: str) -> bool:
+        """记录并判断本次是否仍允许自动重启（窗口期内最多 _RESTART_MAX 次）。"""
+        now = time.time()
+        with self._lock:
+            recent = [t for t in self._restarts.get(key, []) if now - t < _RESTART_WINDOW_S]
+            self._restarts[key] = recent
+            if len(recent) >= _RESTART_MAX:
+                return False
+            recent.append(now)
+            return True
+
+    def _restart_worker(self, key: str) -> None:
+        """后台线程自动重启崩溃/无响应的模型进程（不阻塞 _health_sweep 监控循环）。"""
+        try:
+            self.load(key, reason="auto-restart")
+            event_log.log_event("info", "model", f"模型 {key} 已自动重启恢复")
+        except Exception as exc:  # noqa: BLE001
+            event_log.log_event("error", "model", f"模型 {key} 自动重启失败：{exc}")
 
     def _sync_forward(self, slot: _ModelSlot) -> None:
         try:

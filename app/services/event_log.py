@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import threading
 import time
@@ -9,10 +10,36 @@ from typing import List
 
 from app.services import store
 
+# 已知可自愈 / 预期内的异常：只保留本地事件日志，不自动上报到云端。
+# 只做「降噪」不做「隐瞒」——云端仍能通过用户手动反馈看到；未知异常继续完整上报。
+_NOT_REPORTABLE_PATTERNS = (
+    # 共享算力连接瞬断：客户端已按 5→10→20→40→60s 退避自动重连，属常态网络抖动
+    re.compile(r"共享算力连接异常"),
+    # 模型进程健康检查未通过：_health_sweep 会自动重启/接管恢复
+    re.compile(r"进程异常，已标记 failed"),
+    re.compile(r"进程无响应，已自动重启"),
+    # 节点凭证失效/自动重新签发：_repair_auth_credentials 已自愈
+    re.compile(r"节点凭证.*(已自动|重新签发)"),
+    # 本机网络/代理层瞬断（超时、连接被重置、上游网关 5xx 的 upstream connect failed）
+    re.compile(r"无法连接后台[：:].*(timed out|timeout|Connection|连接|refused|reset|unreachable|getaddrinfo)", re.I),
+    re.compile(r"upstream connect failed", re.I),
+    re.compile(r"远程主机强迫关闭了一个现有的连接", re.I),
+)
+
+
+def is_reportable(source: str, message: str, level: str = "error") -> bool:
+    """返回 False 表示该事件属于已知可自动处理项，不应自动上报云端。"""
+    text = str(message or "")
+    if any(p.search(text) for p in _NOT_REPORTABLE_PATTERNS):
+        return False
+    return True
+
 
 def _auto_report_error(source: str, message: str) -> None:
     """错误事件自动上报（异步、脱敏、按指纹节流）；任何异常都吞掉，绝不影响日志本身。"""
     try:
+        if not is_reportable(source, message):
+            return
         from app.services import diagnostics
 
         diagnostics.report_async("error", message, extras={"source": source})
