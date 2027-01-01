@@ -29,7 +29,7 @@ function stopSsoLogin() {
 
 function openCloudLogin() {
   stopSsoLogin();
-  const clientId = (state.cloud && state.cloud.client_id) || 'retrosyn';
+  const clientId = (state.cloud && state.cloud.client_id) || 'model-retrosyn';
   const url = '/auth/mini-login?client_id=' + encodeURIComponent(clientId) +
     '&appName=' + encodeURIComponent('RetroSyn') + '&lang=zh_cn&rnd=' + Date.now();
   openModal('登录云端账号 · OAuth 2.1 统一登录',

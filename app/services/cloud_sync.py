@@ -33,7 +33,7 @@ from typing import Any, Dict, Optional, Tuple
 from app.services import endpoint_discovery, event_log, runtime_config, store
 
 DEFAULT_SERVER = "http://103.236.82.211:5005"
-CLIENT_ID = "retrosyn"
+CLIENT_ID = "model-retrosyn"
 # 登录来源标记：随所有出站请求发送，云端 bind-session 据此区分网页端与本地模型服务登录
 LOGIN_CLIENT = "model-service"
 # 模型管理后台登录来源：管理后台里的云端登录（/auth/mini-login 内嵌 oauth21）记为 model-admin，
