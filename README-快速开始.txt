@@ -24,6 +24,21 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   装好后自动进入 http://127.0.0.1:8001/admin 设置管理密码即可。
   所有配置（端口、模型目录、安全参数、共享算力等）都在 Web「设置」页修改，无需编辑 .env 或任何环境变量。
 
+【macOS 后台运行 / 菜单栏图标 / 卸载】
+  ./start.sh --tray       装好环境后后台常驻并返回命令行（可关闭终端），屏幕右上角菜单栏出现
+                          RetroSyn 图标，点击可：打开管理后台 / 复制管理地址 / 重启服务 / 退出服务
+  ./start.sh --background 纯后台运行（无菜单栏图标），同样可关闭终端
+  ./start.sh --tray --no-open  后台运行且不自动弹浏览器
+  日志：data/launcher.log、data/gateway.log；退出：菜单栏「退出服务」或 kill $(cat data/launcher.pid)
+  卸载：./scripts/uninstall.sh（删 runtime/ 与 data/，保留 models/ 权重；加 --with-models 连权重删；
+        --yes 跳过确认；也可 pkill -f "$PWD/runtime/" 后 rm -rf runtime data）
+  说明：macOS 没有右下角系统托盘，对应位置是顶部菜单栏；菜单栏图标由 --tray-host 宿主进程
+        在主线程显示，网关在 --background 子进程运行。
+  正版 macOS：
+    · 正版 Intel Mac（x86_64）：与本机一致的 CPU 版开箱可用（任何 Mac 都没有 NVIDIA CUDA）。
+    · 正版 Apple Silicon（arm64）：PyG 扩展只有 x86_64 轮子，安装器自动改用 x86_64 便携 Python
+      + Rosetta 2（先执行一次 softwareupdate --install-rosetta --agree-to-license）；CPU 推理可用。
+
 【macOS 与运行环境修复（实测）】
   macOS 上 ./start.sh 已兼容自带 bash 3.2；完整安装会用官方 torch==2.2.2 / torchvision==0.17.2
   （macOS 没有 +cpu 轮子）并固定 cryptography==44.0.2（避免源码构建卡住）。

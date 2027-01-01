@@ -47,6 +47,23 @@ chmod +x start.sh scripts/*.sh
 
 Linux 上驱动 CUDA < 12.1 时提示「驱动 CUDA 版本低于 12.1，GPU 版不可用（将安装 CPU 版）」；检测到可用 GPU 时提示「检测到可用 NVIDIA GPU：型号（CUDA ≥ 12.1），推荐 GPU 版」。
 
+### macOS 后台运行（菜单栏图标，不必一直开终端）
+
+装好环境后不想保留终端窗口，可以让服务后台常驻：
+
+```bash
+./start.sh --tray          # 后台运行 + 菜单栏图标（返回命令行，可关闭终端）
+./start.sh --background    # 纯后台运行，无图标
+./start.sh --tray --no-open   # 后台运行且不自动弹浏览器
+```
+
+- macOS 没有 Windows 的「右下角系统托盘」，对应位置是**屏幕右上角菜单栏**：点击 RetroSyn 图标弹出菜单
+  「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。
+- 菜单栏图标由 `--tray-host` 宿主进程显示（Cocoa 要求主线程），网关在 `--background` 子进程运行；
+  设置页「重启生效」/ 自更新导致子进程退出码 42 时宿主会自动重新拉起。
+- 查看日志：`data/launcher.log`、`data/gateway.log`；退出：菜单栏「退出服务」或 `kill $(cat data/launcher.pid)`。
+- 如果首次运行 `--tray` 时环境还没装，仍会先走安装流程（终端直接安装 / 网页安装页），装完自动转入后台。
+
 ### Linux
 
 ```bash
@@ -192,15 +209,25 @@ curl -sS -X POST http://127.0.0.1:8001/admin/api/debug/run \
 
 ---
 
-## 5. 想重新清空再来一次
+## 5. 卸载安装 / 想重新清空再来一次
+
+推荐用卸载脚本（交互确认，只删本项目下的固定目录）：
 
 ```bash
 # 在项目目录（含 start.sh 的那一层）执行
-# 停掉服务（如果还在跑）
-pkill -f "app.launcher" 2>/dev/null; pkill -f "scripts/bootstrap.py" 2>/dev/null
-# 清掉已安装的环境与运行数据（权重 models/ 保留）
+./scripts/uninstall.sh                        # 停服务并删除 runtime/ 与 data/，保留 models/ 权重
+./scripts/uninstall.sh --yes                  # 不询问直接卸载
+./scripts/uninstall.sh --with-models          # 连 models/ 模型权重一起删除
+./scripts/uninstall.sh --yes --with-models    # 不询问并连权重一起删除
+```
+
+脚本会先停掉本目录启动的菜单栏/托盘宿主、网关、模型 worker 与安装进程，再删 `runtime/`（便携 Python 与依赖）
+和 `data/`（Web 设置、API Key、SQLite、日志）；**默认保留 `models/` 权重**，重新运行 `./start.sh` 时不用重新下载权重。
+想手动清理也可以：
+
+```bash
+pkill -f "$PWD/runtime/" 2>/dev/null; pkill -f "$PWD/scripts/bootstrap.py" 2>/dev/null
 rm -rf runtime data
-# 重新开始
 ./start.sh
 ```
 
@@ -218,7 +245,22 @@ rm -rf runtime data
 
 ---
 
-## 7. 在 macOS 上测试 Linux 版（可选）
+## 7. 正版 macOS 能跑吗？
+
+能，但只有 CPU 版（macOS 上任何机器都没有可用的 NVIDIA CUDA）：
+
+| 机器 | 能否跑 | 说明 |
+|---|---|---|
+| 正版 Intel Mac（x86_64） | ✅ 开箱可用 | 与本机流程完全一致，装 CPU 版即可；检测到 NVIDIA 显卡也只会在提示里说明 macOS 不支持 CUDA |
+| 正版 Apple Silicon Mac（arm64） | ✅ 需 Rosetta 2 | `torch_scatter / torch_sparse / torch_cluster` 只有 `macosx_11_0_x86_64` 预编译轮子、没有 arm64 轮子（源码编译需 Xcode 工具链）。安装器会自动使用 **x86_64 便携 Python + Rosetta 2**；先执行一次 `softwareupdate --install-rosetta --agree-to-license`，之后 `./start.sh --install=direct --mode=cpu` 即可；CPU 推理经过 Rosetta 会慢一些 |
+| Apple 芯片想用 GPU（MPS） | ❌ 暂不支持 | 本项目推理链路只支持 `cuda` / `cpu` 设备，且 PyG 稀疏扩展在 MPS 上不可用；未做 MPS 适配 |
+| NVIDIA GPU 加速 | ❌ 任何 macOS 都不行 | macOS 没有 NVIDIA 驱动与 CUDA；需要 GPU 请用 Linux / Windows（见第 8 节在 macOS 上测试 Linux 版） |
+
+另外，全新 Mac 若没有系统 Python，`start.sh` 的自举现在会按系统下载对应的 macOS 便携 Python（x86_64 / Apple 芯片走 Rosetta 的 x86_64）。
+
+---
+
+## 8. 在 macOS 上测试 Linux 版（可选）
 
 macOS 不能运行 Linux 版安装流程（`start.sh` 的菜单与依赖解析在两边不同），也不能把 NVIDIA 显卡透传给虚拟机/容器。
 想在这台 Mac 上验证 Linux 版，按能验证的范围选一种：

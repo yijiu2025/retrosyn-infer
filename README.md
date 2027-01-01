@@ -132,6 +132,18 @@ chmod +x start.sh scripts/*.sh
 
 **已在运行时再次双击 `start.bat`**：不会重复启动，会直接打开管理后台并提示「服务已在后台运行，已打开管理后台。」
 
+**macOS / Linux 的后台运行与卸载**
+
+```bash
+./start.sh --tray         # 后台常驻 + macOS 顶部菜单栏图标（不占终端，可关闭终端；Linux 未适配托盘则纯后台）
+./start.sh --background   # 纯后台常驻，无托盘/菜单栏图标
+./start.sh --tray --no-open  # 后台常驻且不自动打开浏览器
+./scripts/uninstall.sh    # 停止服务并卸载运行环境（runtime/、data/），保留 models/ 权重
+./scripts/uninstall.sh --yes --with-models   # 连模型权重一起删除
+```
+
+> macOS 没有 Windows 那种「右下角托盘」，对应的位置是**屏幕右上角菜单栏**：点击 RetroSyn 紫色图标弹出「打开管理后台 / 复制管理地址 / 重启服务 / 退出服务」。日志在 `data/launcher.log` 与 `data/gateway.log`。
+
 > 安装日志：`data/bootstrap/install.log`（安装器）与 `data/bootstrap/bootstrap-py.log`（依赖安装）。失败时 `start.bat` 会直接打印 `bootstrap-py.log` 末尾 12 行。
 
 > 若 `start.bat` 窗口闪退/无反应，请先看 `data/bootstrap/install.log`；也可在终端里直接运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1` 观察输出。
@@ -196,6 +208,11 @@ chmod +x start.sh scripts/*.sh
 - **cryptography 固定 `44.0.2`**：`51.x` 只发布 arm64 轮子，x86_64 会回退源码构建（需要 Rust，便携 Python 里没有）而卡在 `Preparing metadata`；安装器在 macOS 自动附加 `cryptography==44.0.2`（带 `macosx_10_9_universal2` 轮子）。
 - **PyG 扩展**：`torch_scatter / torch_sparse / torch_cluster` 取 `data.pyg.org/whl/torch-2.2.0+cpu` 里现成的 `macosx_11_0_x86_64` 轮子。
 - **GPU 检测按平台提示**：macOS 不支持 NVIDIA CUDA，即使机器插着 NVIDIA 显卡（`system_profiler` 能看到型号），检测结果也会明确提示「检测到 NVIDIA GeForce RTX 4070，但 macOS 不支持 NVIDIA CUDA……只能安装 CPU 版；如需 GPU 加速请在 Linux 或 Windows 上运行」，菜单里 GPU 版标注「仅 Windows / Linux 可用」；Linux 则检测 `nvidia-smi`（含 `/usr/bin`、`/usr/local/nvidia/bin` 等兜底路径），有显卡但缺驱动会提示「检测到 NVIDIA 显卡但未找到 nvidia-smi：驱动未安装或不在 PATH」；Windows 兜底 `System32` 与 `NVIDIA Corporation\NVSMI` 路径。
+- **后台运行与菜单栏图标（不必一直开终端）**：`./start.sh --tray` 装好后会在后台常驻并返回命令行，可关闭终端；屏幕右上角菜单栏出现 RetroSyn 图标（点击弹出：打开管理后台 / 复制管理地址 / 重启服务 / 退出服务）。`./start.sh --background` 则纯后台、无图标；`--no-open` 可不自动弹浏览器。实现上 macOS 的 Cocoa 菜单栏必须在主线程，所以由 `--tray-host` 宿主进程显示图标、网关跑在 `--background` 子进程里（与 Windows 托盘的进程结构一致）；图标依赖 `pystray`（安装依赖时会自动带上 pyobjc）。
+- **卸载**：在项目目录执行 `./scripts/uninstall.sh`（交互确认；删除 `runtime/` 与 `data/`，保留 `models/` 权重；加 `--with-models` 连权重一起删，`--yes` 跳过确认）。也可以手动执行 `pkill -f "$PWD/runtime/"` 后 `rm -rf runtime data`。
+- **正版 macOS 兼容性（真机也能跑）**：
+  - 正版 Intel Mac（x86_64）：与本机流程一致，CPU 版开箱可用（任何 Mac 都没有 NVIDIA CUDA 驱动，GPU 版不适用；Apple 芯片的 MPS 本项目未启用）。
+  - 正版 Apple Silicon Mac（arm64）：`torch_scatter / torch_sparse / torch_cluster` 在 `data.pyg.org` 只有 `macosx_11_0_x86_64` 预编译轮子、没有 arm64 轮子（源码编译要装 Xcode 工具链）；安装器现在会**自动改用 x86_64 便携 Python + Rosetta 2**（需先执行一次 `softwareupdate --install-rosetta --agree-to-license`），CPU 推理可用，只是经过 Rosetta 会慢一些；`start.sh` 的无 Python 自举也已修正为下载 macOS 对应架构的便携 Python（此前会误下 Linux 版）。
 - 实测链路：便携 Python 3.10.15 → 补装完整环境（`torch=2.2.2`，CPU）→ 加载 `uspto50k` 权重（约 11s；首次重建规则缓存约 38s）→ `POST /admin/api/debug/run` 预测阿司匹林 `CC(=O)Oc1ccccc1C(=O)O`，top-1 `CC(=O)Cl.O=C(O)c1ccccc1O`（p≈0.975），单次 CPU 约 3.5~7s。
 
 **运行环境安装 / 修复：入口与可见细节**

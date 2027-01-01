@@ -710,6 +710,32 @@ def runtime_python() -> Optional[Path]:
     return None
 
 
+def _portable_platform_key() -> Tuple[str, str]:
+    """便携 Python 的目标平台键。
+
+    Apple Silicon（darwin arm64）：PyG 扩展（torch_scatter / torch_sparse / torch_cluster）
+    在 data.pyg.org 只有 macosx_11_0_x86_64 预编译轮子、没有 arm64 轮子；源码编译又依赖
+    Xcode 工具链。统一改用 x86_64 便携 Python + Rosetta 2 运行（CPU 推理可用），
+    避免正版 Apple Silicon Mac 在 PyG 扩展步骤必然失败。
+    """
+    plat, mach = sys.platform, platform.machine()
+    if plat == "darwin" and mach == "arm64":
+        return (plat, "x86_64")
+    return (plat, mach)
+
+
+def _rosetta_ready() -> bool:
+    """Apple Silicon 上是否已安装 Rosetta 2（运行 x86_64 依赖的前提）。"""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return True
+    try:
+        r = subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"],
+                           capture_output=True, timeout=8, **_nowin())
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 _darwin_gpu_cache: Dict[str, Any] = {"at": 0.0, "names": []}
 
 
@@ -1584,7 +1610,13 @@ def _rank_python_sources(candidates: List[Tuple[str, str]]) -> List[Tuple[str, s
 
 def download_python(on_progress: Any) -> Path:
     """在线下载便携 Python。多源测速选最快 + 多线程分片下载，失败自动切换下一源/单连接。"""
-    key = (sys.platform, platform.machine())
+    if not _rosetta_ready():
+        raise RuntimeError(
+            "检测到 Apple Silicon（arm64）：当前依赖（torch_scatter / torch_sparse / torch_cluster）"
+            "只提供 x86_64 macOS 预编译轮子，需要 Rosetta 2 运行 x86_64 便携 Python。"
+            "请先执行：softwareupdate --install-rosetta --agree-to-license，然后重新运行 ./start.sh"
+        )
+    key = _portable_platform_key()
     asset = PY_ASSETS.get(key)
     if not asset:
         raise RuntimeError("暂不支持当前系统/架构：" + str(key) + "（" + platform.platform() + "）")

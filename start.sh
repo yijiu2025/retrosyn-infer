@@ -15,9 +15,11 @@ mkdir -p models data
 #   ./start.sh                                                      # 交互菜单：先选安装方式，再选 PyTorch 版本
 #   ./start.sh --install=web --auto                                # 网页安装页，自动确认
 #   ./start.sh --install=skip                                      # 跳过完整安装，先进入管理后台
+#   ./start.sh --tray                                              # 装好后后台运行 + macOS 顶部菜单栏图标（Windows 为托盘），可关闭终端
+#   ./start.sh --background                                        # 纯后台运行（无托盘/菜单栏图标），可关闭终端
 #   ./start.sh "?models_dir=/data/models&mode=auto&mirror=tsinghua&auto=1"
 # Linux 固定模型目录：默认应用目录内 models/，也可由 --models-dir 或链接指定。
-QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""
+QUERY=""; MODELS_DIR=""; MODE=""; MIRROR=""; AUTO=""; INSTALL=""; RUN_MODE=""; NO_OPEN=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --models-dir=*) MODELS_DIR="${1#--models-dir=}"; shift ;;
@@ -32,6 +34,9 @@ while [ $# -gt 0 ]; do
     --direct|--install-now) INSTALL=direct; shift ;;
     --skip-install) INSTALL=skip; shift ;;
     --query=*) QUERY="${1#--query=}"; shift ;;
+    --tray|--menubar) RUN_MODE=tray; shift ;;
+    --background|--bg|--daemon) RUN_MODE=background; shift ;;
+    --no-open) NO_OPEN=1; shift ;;
     \?*) QUERY="${1#\?}"; shift ;;
     http://127.0.0.1:*|http://localhost:*)
       QUERY="${1#*\?}"; [ "$QUERY" = "$1" ] && QUERY=""; shift ;;
@@ -288,10 +293,23 @@ if [ -z "$PY" ]; then
   if [ -z "$SYS" ]; then
     echo "[RetroSyn] 未检测到系统 Python，正在自举便携 Python 3.10..."
     mkdir -p data/bootstrap
-    ASSET="cpython-3.10.15+20241016-x86_64-unknown-linux-gnu-install_only.tar.gz"
-    if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
-      ASSET="cpython-3.10.15+20241016-aarch64-unknown-linux-gnu-install_only.tar.gz"
-    fi
+    case "$(uname -s):$(uname -m)" in
+      Darwin:x86_64|Darwin:i386)
+        ASSET="cpython-3.10.15+20241016-x86_64-apple-darwin-install_only.tar.gz" ;;
+      Darwin:arm64)
+        # 正版 Apple Silicon：PyG 扩展（torch_scatter/sparse/cluster）只有 x86_64 轮子，
+        # 统一用 x86_64 便携 Python + Rosetta 2 运行，避免源码编译失败
+        if ! /usr/bin/arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+          echo "[RetroSyn] 检测到 Apple Silicon（arm64）：当前依赖只有 x86_64 轮子，需要先安装 Rosetta 2"
+          echo "[RetroSyn] 请执行：softwareupdate --install-rosetta --agree-to-license，然后重新运行 ./start.sh"
+          exit 1
+        fi
+        ASSET="cpython-3.10.15+20241016-x86_64-apple-darwin-install_only.tar.gz" ;;
+      Linux:aarch64|Linux:arm64)
+        ASSET="cpython-3.10.15+20241016-aarch64-unknown-linux-gnu-install_only.tar.gz" ;;
+      *)
+        ASSET="cpython-3.10.15+20241016-x86_64-unknown-linux-gnu-install_only.tar.gz" ;;
+    esac
     ARCHIVE="data/bootstrap/$ASSET"
     SOURCES=(
       "npmmirror|https://registry.npmmirror.com/-/binary/python-build-standalone/20241016/$ASSET"
@@ -393,12 +411,57 @@ if ! "$PY" scripts/bootstrap.py --check >/dev/null 2>&1; then
   fi
 fi
 
+health_ok() {
+  "$PY" -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/v1/health', timeout=1.5).status==200 else 1)" "$PORT" >/dev/null 2>&1
+}
+
+launch_detached() {
+  # 后台常驻（可关闭终端）：macOS 顶部菜单栏图标 + 网关子进程；其余情况纯后台
+  mkdir -p data
+  local log="data/launcher.log"
+  local mode="$RUN_MODE"
+  if [ "$mode" = "tray" ]; then
+    if [ "$(uname -s)" != "Darwin" ]; then
+      echo "[RetroSyn] 当前系统未适配桌面托盘图标，改为纯后台运行（无托盘）"
+      mode="background"
+    fi
+  fi
+  if [ "$mode" = "tray" ]; then
+    nohup "$PY" -m app.launcher --tray-host ${NO_OPEN:+--no-open} >>"$log" 2>&1 </dev/null &
+  else
+    nohup "$PY" -m app.launcher --background >>"$log" 2>&1 </dev/null &
+  fi
+  local pid=$!
+  echo "$pid" > data/launcher.pid
+  local i ok=0
+  for i in $(seq 1 80); do
+    if health_ok; then ok=1; break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  if [ "$ok" = "1" ]; then
+    echo "[RetroSyn] 服务已在后台运行（PID ${pid}）· 管理界面：http://127.0.0.1:${PORT}/admin"
+    if [ "$mode" = "tray" ]; then
+      echo "[RetroSyn] 可以关闭本终端；屏幕右上角菜单栏会出现 RetroSyn 图标（打开管理后台 / 重启服务 / 退出服务）"
+    else
+      echo "[RetroSyn] 可以关闭本终端；停止服务：kill \$(cat data/launcher.pid)"
+    fi
+  else
+    echo "[RetroSyn] 后台启动未确认就绪（PID ${pid}），请查看 ${log} 与 data/gateway.log"
+  fi
+}
+
 echo "[RetroSyn] 环境就绪 · 管理界面地址：http://127.0.0.1:$PORT/admin"
 echo "[RetroSyn] 所有配置均在 Web「设置」页修改，无需编辑 .env 或任何环境变量"
+if [ -n "$RUN_MODE" ]; then
+  launch_detached
+  exit 0
+fi
+
 open_url "http://127.0.0.1:$PORT/admin"
 
 while true; do
-  "$PY" -m app.launcher
+  "$PY" -m app.launcher ${NO_OPEN:+--no-open}
   rc=$?
   if [ "$rc" -eq 42 ]; then
     echo "[RetroSyn] 正在重启以应用新的启动配置..."

@@ -5,7 +5,8 @@
 - ``python -m app.launcher``            前台运行（自动打开管理后台；Linux / SSH 场景）
 - ``python -m app.launcher --tray``     Windows 后台常驻：托盘图标 + 网关（由 start.bat 用 pythonw 启动）
 - ``python -m app.launcher --background`` 纯后台运行（不托盘、不弹浏览器；服务器 / 无桌面）
-- ``python -m app.launcher --tray-host``  托盘宿主：隐藏窗口循环拉起 ``--tray`` 子进程（start.bat 使用）
+- ``python -m app.launcher --tray-host``  托盘宿主：Windows 隐藏窗口循环拉起 ``--tray`` 子进程（start.bat 使用）；
+  macOS 为主线程菜单栏图标 + 子进程网关（``./start.sh --tray`` 使用）
 
 为什么需要 ``--tray-host``：设置页「重启生效」、自更新与托盘菜单的「重启服务」都通过
 ``os._exit(42)`` 让进程整体退出，由启动器重新拉起。若托盘图标与网关在同一进程，
@@ -26,7 +27,7 @@ import time
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import uvicorn
 
@@ -201,12 +202,137 @@ def _run_host(open_browser: bool = True) -> int:
                 pass
 
 
+def _run_host_darwin(open_browser: bool = True) -> int:
+    """macOS 后台常驻宿主：主线程显示顶部菜单栏图标，网关运行在子进程。
+
+    pystray 的 macOS 后端依赖 Cocoa 主线程事件循环，不能像 Windows 那样放在后台线程里；
+    因此宿主进程（本进程）负责菜单栏图标与看护，网关用 ``--background`` 子进程运行，
+    菜单里的「重启服务 / 退出服务」操作子进程。
+    """
+    port = config.gateway_port()
+    if _already_running(port):
+        _open_url(f"http://127.0.0.1:{port}/admin")
+        return 0
+    env = dict(os.environ)
+    env["RETROSIN_LAUNCHER"] = "1"
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    cmd: List[str] = [sys.executable, "-m", "app.launcher", "--background"]
+    lock = threading.Lock()
+    state: Dict[str, Any] = {"child": None, "stopping": False}
+
+    def _spawn() -> None:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("ab") as log_fh:
+            state["child"] = subprocess.Popen(
+                cmd, cwd=str(config.ROOT), env=env,
+                stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+            )
+
+    def _stop_child() -> None:
+        child = state.get("child")
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+                child.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    child.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        state["child"] = None
+
+    def _restart() -> None:
+        with lock:
+            _stop_child()
+            time.sleep(0.3)
+            try:
+                _spawn()
+                _log("菜单栏：服务已重启")
+            except Exception as exc:  # noqa: BLE001
+                _log(f"菜单栏：重启服务失败：{exc}")
+
+    def _quit() -> None:
+        with lock:
+            state["stopping"] = True
+            _stop_child()
+            _log("菜单栏：服务已退出")
+
+    def _watch() -> None:
+        """网关以退出码 42 退出（设置页「重启生效」/ 自更新）时自动重新拉起。"""
+        while True:
+            time.sleep(0.4)
+            with lock:
+                if state["stopping"]:
+                    return
+                child = state.get("child")
+                if child is None:
+                    continue
+                code = child.poll()
+                if code is None:
+                    continue
+                state["child"] = None
+                if code == RESTART_EXIT_CODE:
+                    _log("服务正在重启以应用新的启动配置…")
+                    try:
+                        _spawn()
+                    except Exception as exc:  # noqa: BLE001
+                        _log(f"重启服务失败：{exc}")
+                else:
+                    _log(f"网关进程已退出（代码 {code}）")
+
+    with lock:
+        _spawn()
+    _log("后台服务宿主启动（macOS 菜单栏图标 + 网关子进程）")
+    threading.Thread(target=_watch, name="retrosyn-host-watch", daemon=True).start()
+    if open_browser:
+        threading.Thread(target=_open_admin_once, args=(port, 45.0), daemon=True).start()
+
+    try:
+        from app import tray as tray_mod
+
+        tray_mod.run_tray(
+            port,
+            on_restart=_restart,
+            on_quit=_quit,
+            on_open=lambda: _open_url(f"http://127.0.0.1:{port}/admin"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log(f"菜单栏图标启动失败，回退为纯后台守护：{exc}")
+        try:
+            while True:
+                time.sleep(0.5)
+                with lock:
+                    if state["stopping"]:
+                        return 0
+                    child = state.get("child")
+                    if child is not None and child.poll() is not None:
+                        code = child.poll()
+                        state["child"] = None
+                        if code == RESTART_EXIT_CODE:
+                            _spawn()
+                        else:
+                            return code or 0
+        except KeyboardInterrupt:
+            return 0
+    finally:
+        with lock:
+            state["stopping"] = True
+            _stop_child()
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     no_open = "--no-open" in args
     if "--tray-host" in args:
+        if sys.platform == "darwin":
+            raise SystemExit(_run_host_darwin(open_browser=not no_open))
         raise SystemExit(_run_host(open_browser=not no_open))
     tray = "--tray" in args
+    if tray and sys.platform == "darwin":
+        # macOS 的菜单栏图标必须在主线程运行：自动切换到「菜单栏宿主 + 网关子进程」模式
+        raise SystemExit(_run_host_darwin(open_browser=not no_open))
     background = "--background" in args
     host = config.gateway_host()
     port = config.gateway_port()
