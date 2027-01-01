@@ -22,6 +22,10 @@ SCHEMA: Dict[str, tuple] = {
     "local_models": ("RETROSIN_LOCAL_MODELS", [], "list"),
     "allow_model_switch": ("RETROSIN_ALLOW_MODEL_SWITCH", True, "bool"),
     "api_key_required": ("RETROSIN_API_KEY_REQUIRED", True, "bool"),
+    # 本地 Key 积分：默认关闭（行为与原版一致，不计费）；开启后仅本地 Key 调用按次扣分，
+    # 余额不足拒绝调用。仅作用于本地发布并管理的 API Key，云端账号积分体系不计入、不互通。
+    "key_credit_enabled": ("RETROSIN_KEY_CREDIT_ENABLED", False, "bool"),
+    "key_credit_cost": ("RETROSIN_KEY_CREDIT_COST", 1, "int"),
     # 共享算力默认开启：未登录也会自动申请匿名节点令牌（提供算力、不归属账号、不计积分），
     # 登录云端账号后自动换发账号节点令牌（贡献与积分计入账号）。可在「算力共享」页关闭。
     "provider_enabled": ("RETROSIN_PROVIDER_ENABLED", True, "bool"),
@@ -45,6 +49,8 @@ EDITABLE = {
     "local_models",
     "allow_model_switch",
     "api_key_required",
+    "key_credit_enabled",
+    "key_credit_cost",
     "provider_enabled",
     "provider_server",
     "provider_token",
@@ -150,6 +156,8 @@ def set(key: str, value: Any) -> Any:  # noqa: A001
         coerced = max(1, min(PROVIDER_MAX_CONCURRENCY_CAP, int(coerced or 1)))
     elif key == "provider_max_queue":
         coerced = max(0, min(PROVIDER_MAX_QUEUE_CAP, int(coerced or 0)))
+    elif key == "key_credit_cost":
+        coerced = max(0, min(100000, int(coerced or 0)))
     # 空闲卸载与懒加载强绑定：开启空闲卸载（>0）必须同时开启懒加载；
     # 关闭懒加载时自动关闭空闲卸载（否则卸载后无法再被自动加载）。
     if key == "idle_unload_s" and int(coerced or 0) > 0:

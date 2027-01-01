@@ -54,6 +54,8 @@ class Job:
         self.wait_event = wait_event
         self.lease_id: Optional[str] = None
         self.preempted = False
+        # 异步 API 作业预扣的 Key 积分：失败/取消时按此额度退回（成功则实收）
+        self.credit_charged = 0
 
     def _load_seconds(self) -> float:
         try:
@@ -503,8 +505,22 @@ class JobManager:
         job.progress = {"phase": "已取消", "percent": 0, "elapsed_s": 0}
         self._log(job, "warn", "作业已取消")
         self._record(job, "cancelled")
+        self._refund_credit(job, "作业取消退积分")
         if job.wait_event:
             job.wait_event.set()
+
+    def _refund_credit(self, job: Job, note: str) -> None:
+        """异步 API 作业失败/取消：退回提交时预扣的 Key 积分（只退一次）。"""
+        amount = int(getattr(job, "credit_charged", 0) or 0)
+        if amount <= 0:
+            return
+        job.credit_charged = 0
+        try:
+            from app.services import key_credits
+
+            key_credits.refund(job.user or {}, amount, note=note, ref=job.job_id)
+        except Exception:  # noqa: BLE001 - 退费失败不影响作业终态
+            pass
 
     # 可预期的用户/环境错误码：只在本地事件日志留一条 warn，不算服务故障，不自动上报
     _EXPECTED_FAIL_CODES = {
@@ -521,6 +537,7 @@ class JobManager:
         job.progress = {**job.progress, "phase": "失败", "percent": 100}
         self._log(job, "error", message)
         self._record(job, "failed")
+        self._refund_credit(job, "作业失败退积分")
         if job.wait_event:
             job.wait_event.set()
         if job.source != "community":
@@ -780,6 +797,7 @@ class JobManager:
             job.finished_at = time.time()
             job.progress = {"phase": "已取消", "percent": 0, "elapsed_s": 0}
             self._record(job, "cancelled")
+            self._refund_credit(job, "作业取消退积分")
             if job.wait_event:
                 job.wait_event.set()
         return job

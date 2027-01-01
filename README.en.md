@@ -580,7 +580,7 @@ curl -X POST http://127.0.0.1:8001/ \
 | `models` | Model catalog + live status (incl. OpenAI-style `data[]`) |
 | `hardware` | CPU / memory / GPU / disk + per-model runnability and ranking |
 | `health` | Health check (minimal liveness info when unauthenticated) |
-| `me` | Current key owner, today's usage and quota |
+| `me` | Current key owner, today's usage, quota and key credits (`credits`: `{enabled, balance, cost}`) |
 | `jobs` / `job` / `job/cancel` / `job/events` | Async job submit, query, cancel and SSE progress stream |
 | `chem/parse` / `chem/depict` / `chem/descriptors` | Chemistry tools (model-independent) |
 
@@ -602,6 +602,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 - **No image upload**: `multipart/form-data` returns 400 `BAD_CONTENT_TYPE` (OCR runs locally in the browser).
 - Errors return `{"ok": false, "error": "human message", "message": "...", "detail": "...", "code": "..."}`; common codes:
   - `401 UNAUTHORIZED` / `KEY_DISABLED`: missing or invalid API key
+  - `402 INSUFFICIENT_CREDITS`: the key's credit balance is insufficient (only when **Key credits** is enabled; a zero balance blocks calls — top up the key under **API Keys**)
   - `403 MODEL_NOT_READY`: requested a model that is not loaded (load it in the admin console)
   - `503 NO_READY_MODEL` / `INSUFFICIENT_MEMORY` / `NO_GPU`: no loaded model, or blocked by the memory/VRAM guard
   - `400 BAD_ACTION` / `BAD_PARAM`: invalid parameters
@@ -697,7 +698,7 @@ The sidebar is grouped as "Workspace / Models / Access & Development / Account &
 | **Models** · Models | Hardware panel (CPU/RAM/GPU + recommended model), model cards (load/unload/set default), model service config (preload, default model, resident limit, lazy load, memory guard, model switching allowed); cards show `环境缺失` with **Fix environment / Go fix runtime** when the runtime is incomplete (links to System Settings → Runtime); a **Go to Install Models** banner at the top |
 | **Models** · Install Models | **The single entry for model weights**: view/change the models directory, **online download and deploy** for the 4 models (download → MD5 verify → extract → atomic replace into the models directory) / choose a zip for offline deploy, download/import progress, cancel/resume; sidebar badge counts uninstalled models; one click to Models to load once installed |
 | **Access & Development** · Integration guide | Three-step integration: endpoint + API key + model, minimal curl example |
-| **Access & Development** · API Keys | Create / disable / delete API keys, limits and quotas |
+| **Access & Development** · API Keys | Create / disable / delete API keys, limits and quotas; **Key credits** (optional switch, off by default, only local published keys are charged, cloud account credits are neither counted nor shared): once enabled each successful call deducts the unit cost, failed/cancelled jobs are refunded automatically, and a zero balance blocks calls (402 `INSUFFICIENT_CREDITS`); top up / deduct a key, set an initial balance at creation and view the ledger (`credit_ledger`); device tokens / local anonymous / debug / community tasks are never charged |
 | **Access & Development** · API docs | Live-generated full params, response formats, error codes and copyable examples |
 | **Access & Development** · Model debug | Pick model + mode (predict / search / feasibility / forward) for synchronous tests, backend health (service and queue stats, model pool and worker health, runtime and key config, recent errors, debug history); ignores the lazy-load switch, switch models across tests |
 | **Account & Cloud** · Account & sync | Cloud account login and sync (optional) |

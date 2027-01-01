@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 from fastapi import Request
 
 from app.errors import AppError
-from app.services import auth, runtime_config, store
+from app.services import auth, key_credits, runtime_config, store
 
 ANONYMOUS_USER: Dict[str, Any] = {"id": None, "name": "local", "role": "local", "source": "anonymous"}
 DEVICE_USER: Dict[str, Any] = {"id": None, "name": "cloud-device", "role": "device", "source": "device"}
@@ -39,6 +39,7 @@ def resolve_user(token: str) -> Optional[Dict[str, Any]]:
         "source": "key",
         "quota_daily": int(user.get("quotaDaily") or 0),
         "today": int(user.get("todayCount") or 0),
+        "credits": int(user.get("credits") or 0),
     }
 
 
@@ -84,7 +85,7 @@ def require_api_user(request: Request) -> Dict[str, Any]:
     默认 `api_key_required=True`：所有访问（含本机回环）都必须带有效用户 API Key
     （Key 管理中心创建；与云端通信的凭据通过主动登录获取），并把用量归属到对应 Key；
     缺少或无效一律 401。仅当管理员在后台显式关闭「强制 API Key」时，才恢复本机回环匿名放行。
-    云端设备令牌（nsk_…）可走同一接口，但不计入本地 Key 用量。
+    云端设备令牌（nsk_…）可走同一接口，但不计入本地 Key 用量，也不计本地 Key 积分。
     """
     token = _bearer(request)
     if is_device_token(request):
@@ -104,6 +105,8 @@ def require_api_user(request: Request) -> Dict[str, Any]:
     user = resolve_user(token)
     if user is None:
         raise AppError("API Key 无效或已失效（请在 Key 管理中心检查状态或重新创建）", 401, "UNAUTHORIZED")
+    # 轻量只读入口（chem/models 等）同样受 Key 积分约束：开关开启且余额 ≤ 0 时一律拒绝
+    key_credits.precheck(user)
     request.state.user = user
     return user
 

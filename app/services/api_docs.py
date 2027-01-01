@@ -302,7 +302,7 @@ UNIFIED_ACTIONS: List[Dict[str, str]] = [
     {"action": "models", "auth": "是", "desc": "已登记模型目录、安装状态、加载状态、预估资源与可懒加载标记"},
     {"action": "hardware", "auth": "是", "desc": "CPU / GPU / 内存实时信息与逐模型硬件推荐"},
     {"action": "health", "auth": "否（最小）", "desc": "未鉴权仅返回存活信息；带 Key 或本机请求返回模型池、队列与运行时间"},
-    {"action": "me", "auth": "是", "desc": "当前 API Key 归属、配额与今日用量"},
+    {"action": "me", "auth": "是", "desc": "当前 API Key 归属、配额、今日用量与 Key 积分（credits: enabled/balance/cost）"},
     {"action": "jobs", "auth": "是", "desc": "提交异步作业，返回 job_id；懒加载开启时支持未加载模型（入队后自动加载再执行）"},
     {"action": "job", "auth": "是", "desc": "按 job_id 查询作业状态、进度、结果、错误"},
     {"action": "job/events", "auth": "是", "desc": "按 job_id 建立 SSE 进度流（snapshot/progress/log/done/failed/cancelled），支持 Last-Event-ID"},
@@ -315,6 +315,7 @@ UNIFIED_ACTIONS: List[Dict[str, str]] = [
 ERROR_CODES: List[Dict[str, str]] = [
     {"code": "401 UNAUTHORIZED", "desc": "缺少或无效 API Key（本地直连 /v1 必须携带；共享算力节点用节点令牌，见认证说明）"},
     {"code": "403 KEY_DISABLED", "desc": "API Key 已停用"},
+    {"code": "402 INSUFFICIENT_CREDITS", "desc": "Key 积分余额不足（仅当模型侧管理后台开启「Key 积分」时生效）：余额为 0 或低于单次扣分，请在管理后台「Key 管理」为该 Key 充值后再调用"},
     {"code": "429 QUOTA_EXCEEDED", "desc": "该 Key 今日配额已用尽"},
     {"code": "429 RATE_LIMITED / CONCURRENCY_LIMITED", "desc": "单 Key 每分钟频率或并发作业数超限"},
     {"code": "400 BAD_MODE / BAD_PARAM / MISSING_SMILES", "desc": "参数不合法或缺少必填项"},
@@ -335,6 +336,8 @@ AUTH_NOTE = (
     "共享算力节点不是用户调用方：节点用自签发节点令牌（nsk_ / 匿名 nsk_anon_，由云端登录流程或匿名节点接口签发）"
     "主动轮询 /api/retrosyn/v1/provider/* 领取任务、上报进度与结果，不需要本地 API Key，也不占用 Key 配额；"
     "与云端账号相关凭据一律通过主动登录获取，不在本地填写。"
+    "本地发布的 API Key 可选启用独立「Key 积分」（管理后台 Key 管理页开关，默认关闭）：开启后余额为 0 即拒绝调用（402 INSUFFICIENT_CREDITS），"
+    "仅本地 Key 生效，云端账号积分不计入、不互通；设备令牌、本机匿名、管理调试与社区任务不计费。"
 )
 
 
@@ -431,6 +434,12 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
             "required": bool(runtime_config.get("api_key_required")),
             "header": "Authorization: Bearer <API Key>",
             "alt_header": "X-API-Key: <API Key>",
+            "key_credit": {
+                "enabled": bool(runtime_config.get("key_credit_enabled")),
+                "cost": int(runtime_config.get("key_credit_cost") or 0),
+                "unit": "积分/次",
+                "note": "仅本地发布的 API Key 计费；云端账号积分不计入、不互通；可在管理后台「Key 管理」充值/扣减并查看流水",
+            },
             "note": AUTH_NOTE,
             "provider_note": "共享算力节点使用自签发节点令牌（nsk_ / 匿名 nsk_anon_），经 /api/retrosyn/v1/provider/register|heartbeat|claim|jobs/:id/progress|result|fail|release 主动轮询与上报，不需要本地 API Key",
         },

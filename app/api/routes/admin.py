@@ -143,6 +143,8 @@ def overview(request: Request) -> dict:
             "started_at": getattr(mgr, "_gateway_started_at", None),
             "auth_required": bool(runtime_config.get("api_key_required")),
             "admin_token_required": admin_auth.password_configured(),
+            "key_credit_enabled": bool(runtime_config.get("key_credit_enabled")),
+            "key_credit_cost": int(runtime_config.get("key_credit_cost") or 0),
             "models_dir": str(config.models_dir()),
             "data_dir": str(config.data_dir()),
         },
@@ -164,9 +166,10 @@ def overview(request: Request) -> dict:
             "active_users": len(enabled_users),
             "today_requests": sum(u["todayCount"] for u in users),
             "keys": [
-                {"id": u["id"], "name": u["name"], "hint": u["keyHint"], "role": u["role"], "disabled": u["disabled"], "today": u["todayCount"]}
+                {"id": u["id"], "name": u["name"], "hint": u["keyHint"], "role": u["role"], "disabled": u["disabled"], "today": u["todayCount"], "credits": int(u.get("credits") or 0)}
                 for u in users[:8]
             ],
+            "total_credits": sum(int(u.get("credits") or 0) for u in users),
         },
         "system": {"memory": runtime_info.memory_info(), "gpu": runtime_info.gpu_info(), "cpu_count": runtime_info.cpu_count()},
         "hardware": rec["device"],
@@ -510,6 +513,8 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "local_models": {"label": "本机可调用模型", "desc": "允许本地调用方使用的模型（空=按设备硬件自动推荐）；不可切换模型时以此为准", "group": "model", "type": "multi"},
     "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的可用模型间用 model 参数选择（已启动模型，以及懒加载开启时支持懒加载的模型）；加载/卸载仍仅限后台", "group": "model", "type": "bool"},
     "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：本地直连 /v1 请求必须携带有效 API Key；关闭后仅本机可匿名调用。共享算力节点使用自签发节点令牌，不需要 API Key", "group": "auth", "type": "bool"},
+    "key_credit_enabled": {"label": "启用 Key 积分", "desc": "默认关闭：本地发布的 API Key 不计积分。开启后每次成功的 Key 调用扣 1 次积分，余额为 0 时拒绝调用；仅本地 Key 生效，云端账号积分不计入、不互通，设备令牌/本机匿名/调试/社区任务不计费", "group": "auth", "type": "bool"},
+    "key_credit_cost": {"label": "Key 单次调用扣分", "desc": "开启「Key 积分」后，每次成功调用扣除的积分（整数，0 = 不扣分但余额为 0 仍拒绝调用）", "group": "auth", "type": "int", "min": 0, "max": 100000},
     "node_name": {"label": "节点名称", "desc": "由系统统一分配（主机名），不支持自定义", "group": "provider", "type": "str", "readonly": True},
     "provider_enabled": {"label": "启用共享算力", "desc": "默认开启：未登录时自动申请匿名节点凭证（只提供算力，不归属账号、不计积分），登录云端账号后自动换发账号节点凭证（贡献与积分计入账号）；开启后向后台轮询领取任务并上报运行中的模型（不影响本地 API）", "group": "provider", "type": "bool"},
     "provider_server": {"label": "后台服务器地址", "desc": "后台根地址（不含 /api）；登录云端账号时自动跟随云端地址", "group": "provider", "type": "str"},
@@ -1175,6 +1180,8 @@ def list_users() -> dict:
         "ok": True,
         "users": users,
         "api_key_required": bool(runtime_config.get("api_key_required")),
+        "key_credit_enabled": bool(runtime_config.get("key_credit_enabled")),
+        "key_credit_cost": int(runtime_config.get("key_credit_cost") or 0),
         "auth_status": admin_auth.status(),
         "stats": {
             "total": len(users),
@@ -1183,6 +1190,7 @@ def list_users() -> dict:
             "today_requests": sum(u["todayCount"] for u in users),
             "today_done": sum(u["todayDone"] for u in users),
             "total_requests": sum(u["totalCount"] for u in users),
+            "total_credits": sum(int(u.get("credits") or 0) for u in users),
         },
     }
 
@@ -1197,8 +1205,12 @@ def create_user(body: Dict[str, Any]) -> dict:
         quota = max(0, int((body or {}).get("quota_daily") or (body or {}).get("quotaDaily") or 0))
     except (TypeError, ValueError):
         quota = 0
-    user = store.create_user(name, role, quota)
-    event_log.log_event("info", "admin", f"创建 API Key 用户：{name}（{user['keyHint']}）")
+    try:
+        credits = max(0, min(100000000, int((body or {}).get("credits") or 0)))
+    except (TypeError, ValueError):
+        credits = 0
+    user = store.create_user(name, role, quota, credits)
+    event_log.log_event("info", "admin", f"创建 API Key 用户：{name}（{user['keyHint']}，初始积分 {credits}）")
     return {"ok": True, "user": user, "key": user["key"]}
 
 
@@ -1234,6 +1246,46 @@ def delete_user(user_id: int) -> dict:
     store.delete_user(user_id)
     event_log.log_event("info", "admin", f"删除 API Key 用户：{user['name']}")
     return {"ok": True}
+
+
+@router.post("/users/{user_id}/credits")
+def topup_user_credits(user_id: int, body: Dict[str, Any]) -> dict:
+    """给本地 Key 充值积分（正数=充值/调增，负数=扣减/调降）。仅本地独立积分，不影响云端。"""
+    payload = body or {}
+    try:
+        amount = int(payload.get("amount"))
+    except (TypeError, ValueError) as exc:
+        raise AppError("积分数量必须是整数", 400, "INVALID_AMOUNT") from exc
+    if amount == 0:
+        raise AppError("积分数量不能为 0", 400, "INVALID_AMOUNT")
+    if abs(amount) > 100000000:
+        raise AppError("单次积分调整不能超过 100000000", 400, "INVALID_AMOUNT")
+    note = str(payload.get("note") or "").strip()[:200]
+    user = store.get_user(user_id)
+    if user is None:
+        raise AppError("用户不存在", 404, "USER_NOT_FOUND")
+    updated = store.topup_credits(user_id, amount, operator="admin", note=note or ("管理后台充值" if amount > 0 else "管理后台扣减"))
+    if updated is None:
+        raise AppError("用户不存在", 404, "USER_NOT_FOUND")
+    event_log.log_event(
+        "info",
+        "admin",
+        f"Key 积分{'充值' if amount > 0 else '扣减'}：{updated['name']} {amount:+d} → 余额 {updated['credits']}",
+    )
+    return {"ok": True, "user": updated, "credits": updated["credits"]}
+
+
+@router.get("/users/{user_id}/credits")
+def user_credit_ledger(user_id: int, limit: int = 100) -> dict:
+    """查看某个 Key 的积分流水（按时间倒序）。"""
+    user = store.get_user(user_id)
+    if user is None:
+        raise AppError("用户不存在", 404, "USER_NOT_FOUND")
+    return {
+        "ok": True,
+        "user": {"id": user["id"], "name": user["name"], "credits": user["credits"]},
+        "ledger": store.credit_ledger(user_id, limit=max(1, min(limit, 1000))),
+    }
 
 
 # ---------------------------------------------------------------------------

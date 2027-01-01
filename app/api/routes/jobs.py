@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from app.api.deps import quota_precheck, require_api_user
 from app.errors import AppError
 from app.schemas.infer import infer_mode, normalize_params
-from app.services import access, job_manager, model_manager, store
+from app.services import access, job_manager, key_credits, model_manager, runtime_config, store
 
 router = APIRouter(prefix="/v1", tags=["inference"])
 
@@ -34,6 +34,7 @@ def _run_sync(
 ) -> Dict[str, Any]:
     """同步执行并提交到作业队列；返回统一信封。"""
     quota_precheck(user)
+    key_credits.precheck(user)
     started = time.time()
     job = job_manager.jobs.submit(
         kind,
@@ -72,6 +73,8 @@ def _run_sync(
             "lazy_models": access.lazy_models(),
         }
         raise err
+    # Key 积分只在调用成功后扣一次：失败/超时/取消不扣费
+    credit_balance = key_credits.consume(user, note=f"{kind} {job.job_id[:8]}", ref=job.job_id)
     result = job.result
     if kind == "predict":
         body: Any = {"model": job.model, "reactions": (result or {}).get("reactions", [])}
@@ -93,6 +96,7 @@ def _run_sync(
         "queue_ms": queue_ms,
         "load_seconds": load_seconds,
         "result": body,
+        "credits": credit_balance,
     }
 
 
@@ -177,6 +181,7 @@ def me(request: Request) -> dict:
             "ok": True,
             "user": {"id": None, "name": user.get("name"), "role": user.get("role"), "source": user.get("source")},
             "quota": {"daily": 0, "today": 0, "unlimited": True},
+            "credits": {"enabled": False, "balance": None, "cost": 0},
             "usage": store.usage_totals_for_period("today"),
         }
     detail = store.get_user(int(user["id"]))
@@ -197,6 +202,7 @@ def me(request: Request) -> dict:
             "today": detail["todayCount"],
             "unlimited": not detail["quotaDaily"],
         },
+        "credits": {"enabled": key_credits.enabled(), "balance": int(detail.get("credits") or 0), "cost": key_credits.cost()},
         "usage": {
             "today_count": detail["todayCount"],
             "today_done": detail["todayDone"],
@@ -225,6 +231,7 @@ def submit_job(body: JobSubmitBody, request: Request) -> dict:
     """
     user = require_api_user(request)
     quota_precheck(user)
+    key_credits.precheck(user)
     if body.kind not in ("predict", "search", "feasibility", "forward"):
         raise AppError("kind 仅支持 predict / search / feasibility / forward", 400, "BAD_KIND")
     job = job_manager.jobs.submit(
@@ -235,6 +242,18 @@ def submit_job(body: JobSubmitBody, request: Request) -> dict:
         user=user,
         client_request_id=body.client_request_id,
     )
+    # 异步作业：提交即预扣（防止并发提交刷爆余额），失败/取消时在 job_manager 内退费
+    charged = key_credits.consume(user, note=f"{body.kind} {job.job_id[:8]}", ref=job.job_id)
+    if charged is not None:
+        job.credit_charged = key_credits.cost()
+    elif key_credits.enabled() and key_credits.applies(user) and key_credits.cost() > 0:
+        # 并发下余额被其他请求抢先用完：撤销已入队的作业，避免不扣费白执行
+        job_manager.jobs.cancel(job.job_id)
+        raise AppError(
+            f"Key 积分不足：余额已被并发请求用完，本次调用需 {key_credits.cost()}。请充值后重试",
+            402,
+            "INSUFFICIENT_CREDITS",
+        )
     return {
         "ok": True,
         "job_id": job.job_id,

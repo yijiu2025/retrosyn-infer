@@ -580,7 +580,7 @@ curl -X POST http://127.0.0.1:8001/ \
 | `models` | 模型目录 + 实时状态（含 `data[]` OpenAI 风格） |
 | `hardware` | 设备 CPU/内存/GPU/磁盘 + 各模型可运行性与推荐排序 |
 | `health` | 健康检查（未鉴权只返回最小存活信息） |
-| `me` | 当前 Key 归属、今日用量与配额 |
+| `me` | 当前 Key 归属、今日用量、配额与 Key 积分（`credits`: `{enabled, balance, cost}`） |
 | `jobs` / `job` / `job/cancel` / `job/events` | 异步作业提交、查询、取消与 SSE 进度流 |
 | `chem/parse` / `chem/depict` / `chem/descriptors` | 化学工具（与模型无关） |
 
@@ -602,6 +602,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 - **不支持图片上传**：`multipart/form-data` 直接返回 400 `BAD_CONTENT_TYPE`（OCR 由前端浏览器本地完成）。
 - 错误统一返回 `{"ok": false, "error": "人话消息", "message": "...", "detail": "...", "code": "..."}`；常见错误码：
   - `401 UNAUTHORIZED` / `KEY_DISABLED`：缺少或无效 API Key
+  - `402 INSUFFICIENT_CREDITS`：Key 积分余额不足（仅当开启「Key 积分」时生效；余额为 0 即拒绝调用，请在「Key 管理」充值）
   - `403 MODEL_NOT_READY`：请求了未启动模型（先在管理后台加载）
   - `503 NO_READY_MODEL` / `INSUFFICIENT_MEMORY` / `NO_GPU`：没有已启动模型，或内存/显存不足被守卫拦截
   - `400 BAD_ACTION` / `BAD_PARAM`：参数不合法
@@ -696,7 +697,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | **模型** · 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型）；环境不完整时模型卡片标「环境缺失」并给出「修复环境 / 前往修复运行环境」跳转到「系统设置 → 运行环境」；顶部「安装模型」引导条一键跳转安装页 |
 | **模型** · 安装模型 | **模型权重的唯一安装入口**：模型权重目录查看/修改、4 个模型**直接在线下载并部署**（自动下载 → MD5 校验 → 解压 → 原子替换到权重目录）/ 选择 zip 离线部署、下载与导入进度、取消/续传；侧栏角标提示未安装数量，装好后一键去模型管理加载 |
 | **接入与开发** · 接入指南 | 三步接入：统一接口地址 + API Key + 模型，最小 curl 示例 |
-| **接入与开发** · Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
+| **接入与开发** · Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额；**Key 积分**（可选开关，默认关闭，仅本地发布的 Key 计费，云端账号积分不计入、不互通）：开启后每次成功调用按单价扣分、失败/取消自动退费，余额为 0 即拒绝调用（402 `INSUFFICIENT_CREDITS`）；支持给 Key 充值 / 扣减、自定义初始积分与查看流水（`credit_ledger`），设备令牌 / 本机匿名 / 调试 / 社区任务不计费 |
 | **接入与开发** · 接口文档 | 实时生成的完整参数、返回格式、错误码与可复制示例 |
 | **接入与开发** · 模型调试 | 选模型 + 模式（predict / search / feasibility / forward）同步测试，查看模型后端运行状况（服务与队列统计、模型池与 Worker 健康、运行环境与关键配置、最近错误、调试历史）；不受懒加载开关影响，跨模型切换测试 |
 | **账号与云端** · 账号与同步 | 云端账号登录与同步（可选） |
