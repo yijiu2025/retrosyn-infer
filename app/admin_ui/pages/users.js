@@ -41,42 +41,60 @@ export function paint(data) {
     '<button class="btn primary sm" data-global="copy-revealed">' + icon('copy') + '<span>复制</span></button><button class="btn sm ghost" id="keyRevealedClose">收起</button></div>' : '';
   const keyRequired = data.api_key_required !== false;
 
+  // 统计条只做信息展示；控制项统一收进下方「策略设置」，避免卡片高度与交互不一致
   box.innerHTML = '<div class="stats-strip">' +
     '<div class="stat"><div class="stat-label">API Key 总数</div><div class="stat-big">' + num(stats.total) + '<small>个</small></div><div class="stat-foot"><span>可用 <b>' + num(stats.active) + '</b></span><span>停用 <b>' + num(stats.disabled) + '</b></span></div></div>' +
     '<div class="stat"><div class="stat-label">今日调用次数</div><div class="stat-big">' + fmtInt(stats.today_requests) + '<small>次</small></div><div class="stat-foot"><span>成功 <b>' + fmtInt(stats.today_done) + '</b></span><span>累计 <b>' + fmtInt(stats.total_requests) + '</b></span></div></div>' +
     '<div class="stat"><div class="stat-label">Key 积分</div><div class="stat-big">' + (creditOn ? '<span class="pill green">已启用</span>' : '<span class="pill orange">未开启</span>') + '</div>' +
-      '<div class="stat-foot"><span>方式 <b>' + (creditOn ? '每次成功扣 ' + creditCost + ' 分' : '不扣分') + '</b></span><span>余额 <b>' + fmtInt(stats.total_credits) + '</b></span></div>' +
-      '<div class="stat-foot"><button class="btn sm" id="toggleKeyCredit">' + (creditOn ? '关闭 Key 积分' : '开启 Key 积分') + '</button></div></div>' +
+      '<div class="stat-foot"><span>方式 <b>' + (creditOn ? '每次成功扣 ' + creditCost + ' 分' : '不扣分') + '</b></span><span>余额 <b>' + fmtInt(stats.total_credits) + '</b></span></div></div>' +
     '<div class="stat"><div class="stat-label">访问鉴权</div><div class="stat-big">' + (keyRequired ? '<span class="pill green">强制 API Key</span>' : '<span class="pill orange">本机免 Key</span>') + '</div>' +
-      '<div class="stat-foot"><button class="btn sm" id="toggleKeyRequired">' + (keyRequired ? '临时关闭' : '开启强制 Key') + '</button></div></div></div>' +
+      '<div class="stat-foot"><span>本机调用 <b>' + (keyRequired ? '须鉴权' : '免鉴权') + '</b></span></div></div></div>' +
+    '<div class="kp-bar">' +
+      '<div class="kp-row"><div class="kp-main"><div class="kp-title">强制 API Key</div>' +
+        '<div class="kp-sub">' + (keyRequired ? '所有统一接口请求（含本机）须带有效 Key' : '本机回环可匿名调用，不计入任何 Key') + '</div></div>' +
+        '<div class="kp-ctrl"><label class="switch" title="强制 API Key">' +
+          '<input type="checkbox" id="kpKeyRequired"' + (keyRequired ? ' checked' : '') + ' aria-label="强制 API Key"><span class="track"></span></label></div></div>' +
+      '<div class="kp-row"><div class="kp-main"><div class="kp-title">Key 积分</div>' +
+        '<div class="kp-sub">' + (creditOn ? '每次成功调用扣 ' + creditCost + ' 分，余额为 0 拒绝调用' : '仅本地 Key 生效，与云端积分不互通') + '</div></div>' +
+        '<div class="kp-ctrl">' + (creditOn ? '<button class="btn sm ghost" id="setKeyCreditCost">修改扣分</button>' : '') +
+          '<label class="switch" title="Key 积分">' +
+          '<input type="checkbox" id="kpKeyCredit"' + (creditOn ? ' checked' : '') + ' aria-label="Key 积分"><span class="track"></span></label></div></div>' +
+    '</div>' +
     '<div class="card"><div class="card-head"><h3 class="card-title">Key 管理中心</h3><div class="btn-row">' +
       '<button class="btn ghost sm" data-nav="usage">查看用量明细 ' + icon('arrow') + '</button>' +
       '<button class="btn primary" id="uNew">' + icon('plus') + '<span>新建 API Key</span></button></div></div>' + reveal +
       '<div class="table-wrap"><table class="tbl"><thead><tr><th>名称 / 密钥</th><th>状态</th><th class="num">每日配额</th><th class="num">Key 积分</th><th>今日用量</th><th class="num">累计请求</th><th class="num">今日成功</th><th>最近使用</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-      '<div class="card-foot small muted">Key 积分仅本地 Key 有效，与云端积分不互通；调试 / 社区任务不计费。' +
-      (creditOn ? ' 每次成功调用扣 ' + creditCost + ' 分。<button class="btn sm ghost" id="setKeyCreditCost">修改扣分</button>' : '') + '</div></div>';
+      '<div class="card-foot small muted">Key 积分仅本地 Key 有效；调试 / 社区任务不计费。</div></div>';
 
   $('#keyRevealedClose')?.addEventListener('click', () => { state._revealedKey = ''; paint(data); });
   $('#uNew').addEventListener('click', () => openNewUserModal());
-  $('#toggleKeyRequired').addEventListener('click', () => {
-    const msg = keyRequired
-      ? '关闭后本机回环可匿名调用统一接口，且调用不计入任何 Key。确定临时关闭？'
-      : '开启后所有统一接口请求（含本机）必须带有效 API Key，确定继续？';
-    confirmDialog(keyRequired ? '临时关闭强制 API Key' : '开启强制 API Key', msg, '确定', keyRequired, async () => {
-      await api('/admin/api/settings', { method: 'PUT', body: { api_key_required: !keyRequired } });
-      toast(keyRequired ? '已关闭强制 API Key' : '已开启强制 API Key', 'ok');
-      await loadPage();
-    });
+  $('#kpKeyRequired').addEventListener('change', async e => {
+    const input = e.target, next = input.checked;
+    const ok = await confirmDialog(next ? '开启强制 API Key' : '临时关闭强制 API Key',
+      next ? '开启后所有统一接口请求（含本机）必须带有效 API Key。确定继续？'
+           : '关闭后本机回环可匿名调用统一接口，且调用不计入任何 Key。确定临时关闭？',
+      '确定', !next, async () => {
+        try {
+          await api('/admin/api/settings', { method: 'PUT', body: { api_key_required: next } });
+          toast(next ? '已开启强制 API Key' : '已关闭强制 API Key', 'ok');
+          await loadPage();
+        } catch (err) { input.checked = !next; throw err; }
+      });
+    if (!ok) input.checked = !next;
   });
-  $('#toggleKeyCredit')?.addEventListener('click', () => {
-    const msg = creditOn
-      ? '关闭后本地 Key 不再扣积分，余额为 0 也可调用（已充值积分保留）。确定关闭？'
-      : '开启后本地 Key 每次成功调用扣 ' + creditCost + ' 分，余额为 0 拒绝调用。确定开启？';
-    confirmDialog(creditOn ? '关闭 Key 积分' : '开启 Key 积分', msg, '确定', false, async () => {
-      await api('/admin/api/settings', { method: 'PUT', body: { key_credit_enabled: !creditOn } });
-      toast(creditOn ? '已关闭 Key 积分' : '已开启 Key 积分', 'ok');
-      await loadPage();
-    });
+  $('#kpKeyCredit').addEventListener('change', async e => {
+    const input = e.target, next = input.checked;
+    const ok = await confirmDialog(next ? '开启 Key 积分' : '关闭 Key 积分',
+      next ? '开启后本地 Key 每次成功调用扣 ' + creditCost + ' 分，余额为 0 拒绝调用。确定开启？'
+           : '关闭后本地 Key 不再扣积分，余额为 0 也可调用（已充值积分保留）。确定关闭？',
+      '确定', false, async () => {
+        try {
+          await api('/admin/api/settings', { method: 'PUT', body: { key_credit_enabled: next } });
+          toast(next ? '已开启 Key 积分' : '已关闭 Key 积分', 'ok');
+          await loadPage();
+        } catch (err) { input.checked = !next; throw err; }
+      });
+    if (!ok) input.checked = !next;
   });
   $('#setKeyCreditCost')?.addEventListener('click', () => {
     promptDialog('Key 单次调用扣分', '每次成功调用扣除的积分（整数，0 = 不扣分但余额为 0 仍拒绝调用）', String(creditCost), async raw => {
@@ -134,7 +152,9 @@ function openCreditModal(id, name, balance) {
     try {
       const out = await api('/admin/api/users/' + id + '/credits', { method: 'POST', body: { amount, note } });
       closeModal();
-      toast((amount > 0 ? '已充值 ' : '已扣减 ') + fmtInt(Math.abs(amount)) + ' 积分，余额 ' + fmtInt(out.credits), 'ok');
+      const delta = out.delta === undefined ? amount : out.delta;
+      if (delta === 0) { toast('余额已为 0，无需扣减', 'warn'); await loadPage(); return; }
+      toast((delta > 0 ? '已充值 ' : '已扣减 ') + fmtInt(Math.abs(delta)) + ' 积分，余额 ' + fmtInt(out.credits), 'ok');
       await loadPage();
     } catch (err) { toast(err.message, 'error'); }
   });

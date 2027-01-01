@@ -1,5 +1,5 @@
 /* 全局状态、页面调度、签名去重与自动刷新 */
-import { $, $$, esc, hashStr, loadingLabel, toast, icon } from './util.js';
+import { $, $$, esc, loadingLabel, toast, icon } from './util.js';
 import { api, getToken, showGate } from './api.js';
 import { PAGE_TITLES, statePill } from './ui.js';
 
@@ -50,11 +50,12 @@ export function canPaint() {
   if (active && active !== document.body && $('#content').contains(active) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)) return false;
   return true;
 }
+// 用 WeakMap 保存上次 HTML 原文：精确比对（无 32 位哈希碰撞），省去每次轮询的 FNV 逐字符计算
+const zoneHtml = new WeakMap();
 export function paintZone(sel, html) {
   const el = $(sel);
   if (!el) return;
-  const sig = hashStr(html);
-  if (el.dataset.sig !== sig) { el.innerHTML = html; el.dataset.sig = sig; }
+  if (zoneHtml.get(el) !== html) { el.innerHTML = html; zoneHtml.set(el, html); }
 }
 export function notifyLoadTransitions(data) {
   ((data && data.models) || []).forEach(m => {
@@ -99,6 +100,7 @@ export function paintData(page, data) {
   state.sig[page] = sigOf(data);
 }
 export function renderIfChanged(page, data) {
+  if (state.page !== page) return;
   if (state.sig[page] === sigOf(data)) return;
   paintData(page, data);
 }
@@ -168,7 +170,7 @@ export async function loadPage() {
   } catch (e) {
     if (seq !== state.reqSeq[page] || state.page !== page || e.status === 401) return;
     console.warn('加载页面失败', page, e);
-    box.innerHTML = '<div class="card"><div class="banner err">加载失败：' + e.message + '</div><button class="btn" data-global="reload">重试</button></div>';
+    box.innerHTML = '<div class="card"><div class="banner err">加载失败：' + esc(e.message) + '</div><button class="btn" data-global="reload">重试</button></div>';
   }
   scheduleRefresh(page);
 }

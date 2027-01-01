@@ -365,11 +365,15 @@ def _apply_zip(zip_path: Path) -> None:
         names = zf.namelist()
         if "app/main.py" not in names:
             raise ValueError("更新包结构不合法（缺少 app/main.py）")
+        # 先全量校验所有条目路径再落盘：避免尾部非法条目导致前面文件已被覆盖、留下半安装状态
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            # Windows 盘符路径（如 C:/...）在 Path 中被视为绝对路径，会绕过 config.ROOT 逃逸
+            if name.startswith("/") or (len(name) >= 2 and name[1] == ":") or Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("更新包包含非法路径")
         for info in zf.infolist():
             _check_cancel()
             name = info.filename.replace("\\", "/")
-            if name.startswith("/") or ".." in Path(name).parts:
-                raise ValueError("更新包包含非法路径")
             first = Path(name).parts[0] if Path(name).parts else ""
             if name.startswith(".env") or first in ("data", "models", "runtime", ".git", "portable.json"):
                 continue

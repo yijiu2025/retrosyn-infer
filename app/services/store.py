@@ -696,9 +696,13 @@ def topup_credits(user_id: int, amount: int, *, operator: str = "admin", note: s
             row = conn.execute("SELECT id, credits FROM users WHERE id = ?", (user_id,)).fetchone()
             if row is None:
                 return None
-            new_balance = int(row["credits"] or 0) + amount
-            if new_balance < 0:
-                new_balance = 0
+            old_balance = int(row["credits"] or 0)
+            # 扣减不得超过实际余额：否则流水的 delta 与 balanceAfter 不一致
+            if amount < 0:
+                amount = max(amount, -old_balance)
+            if amount == 0:
+                return get_user(user_id)
+            new_balance = old_balance + amount
             conn.execute("UPDATE users SET credits = ? WHERE id = ?", (new_balance, user_id))
             _insert_ledger_locked(
                 conn,

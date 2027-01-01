@@ -417,6 +417,26 @@ pre { margin: 0; }
 .stat-foot { font-size: var(--fs-sm); color: var(--muted); display: flex; gap: var(--sp-1); flex-wrap: wrap; align-items: center; }
 .stat-foot b { color: var(--text-2); font-weight: 500; }
 
+/* ---------- 策略设置条（与统计卡分离：统计只展示，控制集中管理） ---------- */
+.kp-bar {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 2px var(--sp-2); margin-bottom: var(--sp-2);
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px;
+}
+.kp-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 11px 0; border-bottom: 1px solid var(--border-2); min-width: 0;
+}
+.kp-bar .kp-row:nth-last-child(-n+2) { border-bottom: 0; }
+.kp-main { min-width: 0; }
+.kp-title { font-size: var(--fs-base); color: var(--text); font-weight: 500; line-height: 1.4; }
+.kp-sub { font-size: var(--fs-sm); color: var(--muted); margin-top: 2px; line-height: 1.45; }
+.kp-ctrl { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+@media (max-width: 760px) {
+  .kp-bar { grid-template-columns: 1fr; padding: 2px 14px; }
+  .kp-bar .kp-row:not(:last-child) { border-bottom: 1px solid var(--border-2); }
+}
+
 .table-wrap { overflow-x: auto; }
 table.tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-base); }
 table.tbl th { text-align: left; font-weight: 500; color: var(--muted); font-size: var(--fs-sm); padding: var(--sp-1) 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }

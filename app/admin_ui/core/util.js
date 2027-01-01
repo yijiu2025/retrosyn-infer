@@ -104,6 +104,7 @@ export function toast(msg, kind = '') {
   toast._t = setTimeout(() => el.classList.add('hidden'), kind === 'error' ? 4200 : 2400);
 }
 export function openModal(title, bodyHtml, footHtml) {
+  modalCloseHook = null;
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = bodyHtml;
   $('#modalFoot').innerHTML = footHtml || '<button class="btn" data-modal-close>关闭</button>';
@@ -127,15 +128,33 @@ export function copyText(text, okMsg = '已复制') {
     navigator.clipboard.writeText(text).then(done, () => { fallback(); done(); });
   } else { fallback(); done(); }
 }
+/** 确认弹窗：返回 Promise<boolean>，便于开关在取消 / 关闭时回滚 UI 状态 */
 export function confirmDialog(title, message, okLabel, danger, onOk) {
-  openModal(title,
-    '<p class="row">' + icon(danger ? 'info' : 'info') + '<span class="grow">' + esc(message) + '</span></p>',
-    '<button class="btn" data-modal-close>取消</button>' +
-    '<button class="btn ' + (danger ? 'danger' : 'primary') + '" id="dlgConfirm">' + esc(okLabel || '确定') + '</button>');
-  $('#dlgConfirm').addEventListener('click', async () => {
-    $('#dlgConfirm').disabled = true;
-    try { await onOk(); closeModal(); }
-    catch (e) { toast(e.message, 'error'); $('#dlgConfirm').disabled = false; }
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      modalCloseHook = null;
+      resolve(ok);
+    };
+    openModal(title,
+      '<p class="row">' + icon('info') + '<span class="grow">' + esc(message) + '</span></p>',
+      '<button class="btn" data-modal-close>取消</button>' +
+      '<button class="btn ' + (danger ? 'danger' : 'primary') + '" id="dlgConfirm">' + esc(okLabel || '确定') + '</button>');
+    setModalCloseHook(() => finish(false));
+    $('#dlgConfirm').addEventListener('click', async () => {
+      const btn = $('#dlgConfirm');
+      btn.disabled = true;
+      try {
+        if (onOk) await onOk();
+        finish(true);
+        closeModal();
+      } catch (e) {
+        toast(e.message, 'error');
+        btn.disabled = false;
+      }
+    });
   });
 }
 export function promptDialog(title, label, initial, onOk, validate) {

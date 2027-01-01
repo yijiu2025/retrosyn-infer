@@ -142,6 +142,7 @@ export async function load() {
 
 /* 只更新版本状态行与主按钮，不重绘整页（避免开关切换被覆盖、Star 横幅被重置） */
 function refreshHeader(data) {
+  if (state.page !== 'about') return;
   const wrap = $('.ab-wrap');
   if (!wrap) { renderIfChanged('about', data); return; }
   const d = data || { rt: {}, info: null, err: null, checking: false };
@@ -231,6 +232,7 @@ function bind(scope) {
 }
 
 export function paint(data) {
+  if (state.page !== 'about') return;
   const box = $('#content');
   const d = data || { rt: {}, info: null, err: null, checking: false };
   box.innerHTML = viewHtml(d.rt || {}, d.info, d.err, !!d.checking);

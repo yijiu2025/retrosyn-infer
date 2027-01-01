@@ -1291,12 +1291,13 @@ def topup_user_credits(user_id: int, body: Dict[str, Any]) -> dict:
     updated = store.topup_credits(user_id, amount, operator="admin", note=note or ("管理后台充值" if amount > 0 else "管理后台扣减"))
     if updated is None:
         raise AppError("用户不存在", 404, "USER_NOT_FOUND")
+    actual = int(updated["credits"] or 0) - int(user["credits"] or 0)
     event_log.log_event(
         "info",
         "admin",
-        f"Key 积分{'充值' if amount > 0 else '扣减'}：{updated['name']} {amount:+d} → 余额 {updated['credits']}",
+        f"Key 积分{'充值' if actual > 0 else '扣减'}：{updated['name']} {actual:+d} → 余额 {updated['credits']}",
     )
-    return {"ok": True, "user": updated, "credits": updated["credits"]}
+    return {"ok": True, "user": updated, "credits": updated["credits"], "delta": actual}
 
 
 @router.get("/users/{user_id}/credits")
