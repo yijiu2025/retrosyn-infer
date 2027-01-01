@@ -4,6 +4,8 @@
 - 配置文件只含公开地址（api_base / oauth_base / admin_base / notice），不含任何密钥。
 - 多源按序尝试：GitHub Pages → GitHub raw → jsDelivr CDN；拉取结果缓存 5 分钟并落盘，
   离线时仍可用上一次成功配置或内置兜底地址。
+- 元数据源在模型服务仓库 `yijiu2025/retrosyn-infer`：`docs/public/endpoint.json` 经
+  `docs-pages.yml` 发布到 `https://yijiu2025.github.io/retrosyn-infer/endpoint.json`。
 - 只接受 http(s)://主机[:端口] 形式的源地址，拒绝路径、查询与凭据。
 - 网络请求不与读缓存共用一把锁：管理后台等页面用 `snapshot()` 立即拿到当前配置，
   过期时由后台线程刷新，不会因为外网慢/断网把页面拖住十几秒。
@@ -22,18 +24,18 @@ from app.services import store
 
 #: 多源按序尝试。
 #: 顺序原则：**实时源的优先，CDN 缓存滞后的靠后**——
-#: - GitHub Pages（发布即构建，分钟级生效，实测最稳定）、raw 直连（海外最快）；
+#: - GitHub Pages（retrosyn-infer 的 docs/public/endpoint.json 发布，分钟级生效，实测最稳定）、raw 直连（海外最快）；
 #: - jsDelivr 各边缘节点（对 `@main` 分支存在边缘缓存滞后，作为兜底仍保留）；
 #: - ghproxy 类加速镜像（转发 raw 内容实时，但可能被国内网络拦截/限速，放最后）。
 ENDPOINT_URLS = [
-    "https://yijiu2025.github.io/retrosyn/endpoint.json",
-    "https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
-    "https://fastly.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
-    "https://testingcf.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
-    "https://gcore.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
-    "https://cdn.jsdelivr.net/gh/yijiu2025/retrosyn@main/endpoint.json",
-    "https://ghproxy.net/https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/yijiu2025/retrosyn/main/endpoint.json",
+    "https://yijiu2025.github.io/retrosyn-infer/endpoint.json",
+    "https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
+    "https://fastly.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
+    "https://testingcf.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
+    "https://gcore.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
+    "https://cdn.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
+    "https://ghproxy.net/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
 ]
 CACHE_TTL_S = 300.0
 #: 单源 HTTP 超时：主源优先，兜底源靠后，全部失败最坏约 8×3.5s

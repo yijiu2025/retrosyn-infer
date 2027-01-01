@@ -24,7 +24,7 @@ from app import config
 from app.services import diagnostics, endpoint_discovery, event_log
 
 MANAGED_DIRS = ("app", "core", "guide", "scripts")
-MANAGED_FILES = ("start.bat", "start.sh", "requirements.txt", "README.md")
+MANAGED_FILES = ("start.bat", "start.sh", "requirements.txt", "README.md", "README.zh-CN.md")
 PROTECTED_PREFIXES = ("data/", "models/", "runtime/", ".env", ".git/", "portable.json")
 MAX_DOWNLOAD = 8 * 1024 * 1024 * 1024  # 8GB（含便携 Python 的完整包）
 

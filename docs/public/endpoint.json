@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "updated_at": "2027-01-01T08:36:41+08:00",
+  "api_base": "http://103.236.82.211:5005",
+  "oauth_base": "http://103.236.82.211:5005/api/oauth2.1",
+  "admin_base": "http://103.236.82.211:5007",
+  "notice": "",
+  "release": {
+    "version": "0.3.15",
+    "min_version": "",
+    "published_at": "2026-12-31T20:37:00+08:00",
+    "notes": "设备节点身份固定：登录时按永久设备码固定云端设备节点 ID，登出/会话失效不再清除节点身份、不再换发匿名节点；匿名节点登录后原地升级为托管节点；设备登记优先复用已有节点并重新开启共享服务。",
+    "download_url": "https://github.com/yijiu2025/retrosyn-infer/releases/download/v0.3.15/RetroSyn-Node-0.3.15.zip",
+    "sha256": "ae2ec632783dc193dd923d32fbb8802834520faae6ad5e77c2a6996c53c19366",
+    "size": "1033199",
+    "force": false,
+    "channel": "stable"
+  }
+}
