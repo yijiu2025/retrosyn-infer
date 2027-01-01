@@ -1,18 +1,18 @@
 {
   "version": 1,
-  "updated_at": "2027-01-01T11:33:34+08:00",
+  "updated_at": "2027-01-02T00:00:57+08:00",
   "api_base": "http://103.236.82.211:5005",
   "oauth_base": "http://103.236.82.211:5005/api/oauth2.1",
   "admin_base": "http://103.236.82.211:5007",
   "notice": "",
   "release": {
-    "version": "0.3.16",
+    "version": "0.3.17",
     "min_version": "",
-    "published_at": "2027-01-01T11:33:34+08:00",
-    "notes": "模型服务后台登录独立记录为「模型服务后台」（model-admin），与用户前端登录（网页端）区分",
-    "download_url": "https://github.com/yijiu2025/retrosyn-infer/releases/download/v0.3.16/RetroSyn-Node-0.3.16.zip",
-    "sha256": "6d9f279e9e49dec2710bcd5f7fb6ceeb898b7421059e03e7c40453f862ee928d",
-    "size": "1063305",
+    "published_at": "2027-01-02T00:00:57+08:00",
+    "notes": "模型后台登录独立客户端 model-retrosyn，与用户前端设备隔离",
+    "download_url": "https://github.com/yijiu2025/retrosyn-infer/releases/download/v0.3.17/RetroSyn-Node-0.3.17.zip",
+    "sha256": "f141344a6f64e40d227eb4d19401467c065c2d9d3e0a7a08003058c3b6b86070",
+    "size": "1081083",
     "force": false,
     "channel": "stable"
   }
