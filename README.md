@@ -15,7 +15,7 @@ RetroSyn 的**本地逆合成模型服务**（RSIP v1）：单文件夹、零 `.
 - 逆合成单步预测、多步路线搜索、正向可行性、独立正向预测、RDKit 化学工具
 - 唯一对外接口：**`POST http://127.0.0.1:8001/`**，通过 `action` 参数区分服务（`/v1/*` 仅作内部兼容保留）
 - 网关 `:8001` 秒起（不 `import torch`），模型常驻在独立 worker 子进程（`127.0.0.1:8111~8114`）
-- 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 系统设置 / 日志等）
+- 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / 安装模型（直接在线下载并部署权重）/ Key 管理 / 接口文档 / 系统设置 / 日志等）
 - 权重不入库：仓库约 300 个源码文件，**不含 `runtime/`、`data/`、`models/`**，这三项首次使用时自动生成或由你放入
 
 > 版本口径：服务版本 **0.3.15**（`app/config.py` 的 `VERSION`，管理后台/健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
@@ -89,15 +89,17 @@ chmod +x start.sh scripts/*.sh
 #    ./start.sh --install=direct --mode=gpu    # 强制 GPU 版（没有可用 GPU 时提示并回退 CPU 版）
 #    ./start.sh --install=direct --mode=cpu    # 强制 CPU 版（约 143MB）
 
-# ③ 另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
+# ③ （可选）另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
+#    也可以跳过这一步：登录管理后台后在「安装模型」页直接在线下载并部署
 ./runtime/bin/python scripts/download_model.py --model uspto50k
 
 # ④ 浏览器打开 http://127.0.0.1:8001/admin → 首次设置管理密码 →
+#    「安装模型」页直接在线下载并部署 uspto50k（或选 zip 导入）→
 #    「模型管理」点 uspto50k 的「加载」等状态变成 ready → 「调试」页输入
 #    CC(=O)Oc1ccccc1C(=O)O（阿司匹林）即可看到逆合成预测结果
 ```
 
-- 第 ③ 步也可以完全在网页上做：后台「安装模型」页面对 `uspto50k` 点「下载」/「导入 zip」，无需命令行。
+- 第 ③ 步无需命令行：管理后台左侧 **模型 → 安装模型** 页面对 `uspto50k` 点 **「在线下载」** 即自动完成下载、MD5 校验与解压部署（也有「选择 zip 导入」离线安装方式）。
 - 第 ④ 步的命令行等价写法（加载、调试推理）见 [`docs/LINUX-MACOS-INSTALL.md`](docs/LINUX-MACOS-INSTALL.md) 第 3 节。
 - 不想要交互、要开机自启：`./start.sh --install=direct --mode=auto --mirror=tsinghua --models-dir=/data/retrosyn/models`，再配 systemd / tmux。
 - Windows：双击 `start.bat`，后续步骤相同，见第 3 节。
@@ -196,7 +198,7 @@ docker build -t retrosyn-infer:local .
 
 安装页会实时显示进度（已下载/总大小、速度、当前包名）。期间**可以随时终止并清理残留**，也可以直接关掉页面后重新双击 `start.bat`。装好后会自动跳转到管理后台 `http://127.0.0.1:8001/admin`。
 
-> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，安装完成后在管理后台左侧 **「安装模型」** 页里**在线下载**或**选择 zip 安装包安装**（模型管理页顶部的引导条也能一键跳转过去），装好后到「模型管理」点「加载」。详见第 5 节。
+> **安装阶段只装运行环境与 Python 依赖，不会自动下载或安装模型权重**。模型权重体积大（单个 0.4~4.9 GB）、需要你决定放哪个磁盘，安装完成后登录管理后台，左侧 **模型 → 安装模型** 页里可对任意模型直接点 **「在线下载」**（自动下载、校验并解压部署到权重目录）或 **「选择 zip 导入」** 离线部署（模型管理页顶部的引导条也能一键跳转过去），装好后到「模型管理」点「加载」即可推理。详见第 5 节。
 
 **第 4 步：后台常驻 + 右下角托盘**
 
@@ -385,14 +387,14 @@ Linux / macOS 下功能完全等价，只是生成在 `runtime/bin/` 下、**同
 > 四个模型现在都已配置国内备选。以后新增模型时，在 `scripts/download_model.py` 的
 > `MODELS[key]["modelscope"]` 填文件直链即可自动启用同样的「官方优先、不可用再用国内备选」逻辑。
 
-**方式一（推荐，不熟命令行）：管理后台「安装模型」页一键安装——在线下载 或 选择 zip 安装包**
+**方式一（推荐，不熟命令行）：在管理后台直接下载并部署模型**
 
-打开管理后台 → 左侧 **模型 → 安装模型**（独立一级入口，未安装模型数会显示在菜单角标上）：
+打开管理后台 → 左侧 **模型 → 安装模型**（独立一级入口，未安装模型数会显示在菜单角标上）。这一页就是**模型权重的唯一安装入口**，模型无需命令行即可在此直接下载、校验并部署到权重目录：
 
-- **模型权重目录**：页面顶部可查看/修改当前生效目录（输入框或「选择目录」），保存后若提示需重启，点「立即重启服务」即可（约 2~3 秒恢复）。
-- **在线下载安装**：点对应模型的「在线下载」即可。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像）、网络出口只使用你**手动开启/指定**的代理（`--proxy` / `RETROSIN_MODEL_PROXY` → 环境变量代理 → Windows 系统代理开启时的设置 → 直连；不会自动探测本机代理软件端口）、6 线程分片、断点续传、MD5 校验后安全解压；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。进度里会显示当前出口（如 `经 http://127.0.0.1:7897`，直连时显示「直连」或不显示）；已安装的模型按钮变为「重新下载」。
-- **选择 zip 安装**：点对应模型的「选择 zip 导入」→ **直接弹出本机原生文件选择框**选 `.zip` 文件 → 先做只读预检并**展示校验信息**（与旧版一致的逐项「通过 / 未通过」清单：路径、压缩包结构、内容结构、磁盘余量、官方 MD5，失败时列出问题），此时**不会自动导入** → 确认无误后点「**上传**」才开始导入（覆盖已安装模型时先弹二次确认窗「覆盖已安装模型」→「覆盖重装」，取消即中止；校验已过期会自动重新校验）。弹窗只显示**校验信息与模型安装路径**，先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
-- 装好后列表自动刷新为「已安装」，可点该行的「去模型管理加载」跳转（或左侧「模型管理」点卡片上的**「加载」**）；模型管理页顶部也有「前往安装模型」按钮可随时回到本页。
+- **模型权重目录**：页面顶部可查看/修改当前生效目录（输入框或「选择目录」），保存后若提示需重启，点「立即重启服务」即可（约 2~3 秒恢复）；下载与 zip 导入的新模型都会部署到这里（每个模型一个子目录）。
+- **在线下载并部署**（推荐）：点对应模型的「在线下载」即可自动完成下载 → MD5 校验 → 解压 → 原子替换部署到权重目录。自动探测 figshare 官方源（可设 `RETROSIN_MODEL_MIRROR` 走镜像），官方源不可用时回退 ModelScope 国内备选；网络出口只使用你**手动开启/指定**的代理（`--proxy` / `RETROSIN_MODEL_PROXY` → 环境变量代理 → Windows 系统代理开启时的设置 → 直连；不会自动探测本机代理软件端口）；6 线程分片、断点续传、临时目录解压后原子替换；进度、速度、日志实时刷新，可随时「取消下载」（已下载分片保留在 `data/bootstrap/models_dl`，下次自动续传）。进度里会显示当前出口（如 `经 http://127.0.0.1:7897`，直连时显示「直连」或不显示）；已安装的模型按钮变为「重新下载」。
+- **选择 zip 导入（离线部署）**：点对应模型的「选择 zip 导入」→ **直接弹出本机原生文件选择框**选 `.zip` 文件 → 先做只读预检并**展示校验信息**（逐项「通过 / 未通过」清单：路径、压缩包结构、内容结构、磁盘余量、官方 MD5，失败时列出问题），此时**不会自动导入** → 确认无误后点「**上传**」才开始导入（覆盖已安装模型时先弹二次确认窗「覆盖已安装模型」→「覆盖重装」，取消即中止；校验已过期会自动重新校验）。弹窗只显示**校验信息与模型安装路径**，先解压到临时目录校验权重齐全再原子替换，失败/取消不会破坏已有模型。
+- 装好后列表自动刷新为「已安装」（即部署完成），可点该行的「去模型管理加载」跳转（或左侧「模型管理」点卡片上的**「加载」**）；模型管理页顶部也有「前往安装模型」按钮可随时回到本页。
 
 > 说明：zip 导入**始终严格校验官方 MD5**（与 `scripts/download_model.py` 中登记的官方 zip MD5 比对，不一致直接拒绝并提示重新下载；没有关闭开关），并校验 zip 合法性与解压后的所有权重文件是否齐全；支持 zip 外层多一层顶层目录（自动剥掉）；仅接受本机磁盘路径（不经浏览器上传大文件）；覆盖已安装模型必须经二次确认（接口需显式 `force: true`）。
 
@@ -472,11 +474,11 @@ python scripts/download_model.py --model uspto50k --from-zip "D:/下载/retrochi
 
 ### 5.5 放好后怎么生效
 
-不需要重启网关：管理后台「模型管理」每 30 秒刷新一次安装状态（也可直接刷新页面），状态变为已安装后点卡片上的**「加载」**按钮即可。
+在管理后台「安装模型」页直接「在线下载」或「选择 zip 导入」成功后，模型已部署到权重目录；不需要重启网关。到「模型管理」点卡片上的**「加载」**按钮即可（模型管理页每 30 秒刷新一次安装与加载状态，也可直接刷新页面）。
 
 未安装时，模型卡片会直接显示提示：
 
-> 未找到权重目录：请前往左侧「安装模型」页在线下载，或选择 zip 压缩包导入（自动解压到 `retrochimera_uspto50k` 并校验 MD5，无需命令行）；装好后回到本页刷新即可加载。
+> 未找到权重目录：请前往左侧「安装模型」页点「在线下载」直接下载并部署（或选择 zip 压缩包导入，自动解压到 `retrochimera_uspto50k` 并校验 MD5，无需命令行）；装好后回到本页刷新即可加载。
 
 ---
 
@@ -691,7 +693,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 | **工作台** · 用量统计 | 按 Key / 模型的调用次数、耗时、时间分布 |
 | **工作台** · 任务中心 | 异步作业队列与进度 |
 | **模型** · 模型管理 | 硬件面板（CPU/内存/GPU + 推荐模型）、模型卡片（加载/卸载/设为默认）、模型服务配置（预加载、默认模型、常驻数、懒加载、内存守卫、允许切换模型）；环境不完整时模型卡片标「环境缺失」并给出「修复环境 / 前往修复运行环境」跳转到「系统设置 → 运行环境」；顶部「安装模型」引导条一键跳转安装页 |
-| **模型** · 安装模型 | **模型权重的唯一安装入口**：模型权重目录查看/修改、4 个模型在线下载 / 选择 zip 离线导入、下载与导入进度、取消/续传；侧栏角标提示未安装数量，装好后一键去模型管理加载 |
+| **模型** · 安装模型 | **模型权重的唯一安装入口**：模型权重目录查看/修改、4 个模型**直接在线下载并部署**（自动下载 → MD5 校验 → 解压 → 原子替换到权重目录）/ 选择 zip 离线部署、下载与导入进度、取消/续传；侧栏角标提示未安装数量，装好后一键去模型管理加载 |
 | **接入与开发** · 接入指南 | 三步接入：统一接口地址 + API Key + 模型，最小 curl 示例 |
 | **接入与开发** · Key 管理 | 新建 / 停用 / 删除 API Key、限额与配额 |
 | **接入与开发** · 接口文档 | 实时生成的完整参数、返回格式、错误码与可复制示例 |
@@ -719,7 +721,7 @@ curl -X POST http://127.0.0.1:8001/ -H "Content-Type: application/json" \
 确认终端窗口还在（`bootstrap.ps1` 用 TcpListener 临时服务 8001）。若被终止，重新双击 `start.bat` 会重新展示进度并自动续装；下载分片与 wheel 缓存在 `data/bootstrap/` 下。
 
 **Q4：模型管理里全显示「未安装」？**
-权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「安装模型」页点「在线下载 / 选择 zip 导入」（见 5.2），或从「模型管理」顶部引导条一键跳转过去；`python scripts/download_model.py --list` 可以直接看到安装状态。
+权重没放对位置。核对：`<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在管理后台「安装模型」页直接点「在线下载」（下载并部署到权重目录）或「选择 zip 导入」（见 5.2），或从「模型管理」顶部引导条一键跳转过去；`python scripts/download_model.py --list` 可以直接看到安装状态。
 
 **Q5：`download_model.py` 下载报 `HTTP 403` / `HTTP 202`？**
 - **`HTTP 403`（`Server: awselb/2.0`）**：figshare 按来源 IP 做的地区访问限制，不是压缩包问题，也不是 UA / Range 被拦；直连被拒、走代理通常可下。
@@ -873,7 +875,7 @@ python scripts/download_model.py --urls          # show candidate URLs (incl. cu
 python scripts/download_model.py --model uspto50k --from-zip "D:/Downloads/retrochimera_uspto50k.zip"
 ```
 
-Or, without the command line: open the admin UI → **Models → Install Models** (`模型 → 安装模型`, a top-level page with an uninstalled-count badge on the sidebar) → click **Online download** (resumable, MD5-checked, cancelable) or **Choose zip** — it opens the native file picker directly, runs a read-only pre-check and shows the per-item verification report (structure, models.json, weight files, disk space, official MD5). Nothing is imported yet: click **Upload** to start the import. If the target model is already installed, an **Overwrite installed model** confirmation dialog appears first (cancel aborts). The dialog only shows the check report and the **model install path**. Progress, logs and cancel are shown inline; existing models are only replaced after that confirmation (API requires explicit `force: true`). (The official MD5 is always verified — there is no option to skip it.) The same page also lets you view/change the models directory and restart the service when a change requires it.
+Or, without the command line: open the admin UI → **Models → Install Models** (`模型 → 安装模型`, a top-level page with an uninstalled-count badge on the sidebar) and **download and deploy models directly from the admin panel** — click **Online download** (multi-threaded, resumable, MD5-checked, cancelable; automatically falls back to ModelScope when figshare is unavailable; extracts to a temp dir and swaps atomically into the models directory = deployed) or **Choose zip** for offline deployment. Choose zip opens the native file picker directly, runs a read-only pre-check and shows the per-item verification report (structure, models.json, weight files, disk space, official MD5). Nothing is imported yet: click **Upload** to start the import. If the target model is already installed, an **Overwrite installed model** confirmation dialog appears first (cancel aborts). The dialog only shows the check report and the **model install path**. Progress, logs and cancel are shown inline; existing models are only replaced after that confirmation (API requires explicit `force: true`). (The official MD5 is always verified — there is no option to skip it.) The same page also lets you view/change the models directory and restart the service when a change requires it. Once a model shows **Installed**, open **Models** (`模型管理`) and click **Load** (or enable `lazy_load` to load on first request).
 
 Direct browser download links (all verified reachable — use `ndownloader.figshare.com`, not `figshare.com/ndownloader`):
 
@@ -998,7 +1000,7 @@ Every contribution is remembered.
 
 如果这个项目帮到了你，欢迎请作者喝杯咖啡（也可以直接打开[赞助页](https://yijiu2025.github.io/retrosyn-infer/payment.html)，手机上更好放大）：
 
-| 微信收款码（扫码直接转账） | 支付宝 |
+| 微信收款码 | 支付宝 |
 | --- | --- |
 | <img src=".github/assets/sponsor-wechat.png" width="180" alt="微信收款码"> | <img src=".github/assets/sponsor-alipay.png" width="180" alt="支付宝收款码"> |
 

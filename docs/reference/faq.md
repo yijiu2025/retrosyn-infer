@@ -25,10 +25,10 @@ python scripts/bootstrap.py --rehearse --port 18081
 ## 模型权重
 
 **Q：模型管理里全显示「未安装」？**
-权重没放对位置。核对 `<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以在「安装模型」页在线下载或选择 zip 导入；`python scripts/download_model.py --list` 可直接看安装状态。见 [放入模型权重](/guide/models)。
+权重没放对位置。核对 `<模型权重目录>/retrochimera_uspto50k/models.json` 是否存在（注意不要多套一层 `retrochimera_uspto50k/retrochimera_uspto50k/`，也不要把 zip 直接放进去）。也可以直接在管理后台 **「安装模型」** 页点「在线下载」（自动下载、校验并部署到权重目录）或「选择 zip 导入」；`python scripts/download_model.py --list` 可直接看安装状态。见 [放入模型权重](/guide/models)。
 
 **Q：`download_model.py` 下载报 `HTTP 403` / `HTTP 202`？**
-`HTTP 403`（`Server: awselb/2.0`）是 figshare 按来源 IP 的地区限制，直连被拒、走代理通常可下。脚本只使用你手动开启 / 指定的代理：`--proxy` / 环境变量 `RETROSIN_MODEL_PROXY`、`HTTP(S)_PROXY`、Windows 系统代理**开启时**的设置；**不会自动探测**本机代理软件端口。没有代理时用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再 `python scripts/download_model.py --model <key> --from-zip <zip路径>` 导入；或设置自建镜像 `RETROSIN_MODEL_MIRROR`。`HTTP 202` 是旧版走了网页入口的人机校验页，新版已默认改用 `ndownloader.figshare.com` 并自动切换三个官方源。
+`HTTP 403`（`Server: awselb/2.0`）是 figshare 按来源 IP 的地区限制，直连被拒、走代理通常可下。脚本与后台「安装模型 → 在线下载」只使用你手动开启 / 指定的代理：`--proxy` / 环境变量 `RETROSIN_MODEL_PROXY`、`HTTP(S)_PROXY`、Windows 系统代理**开启时**的设置；**不会自动探测**本机代理软件端口。没有代理时会自动回退 ModelScope 国内备选；也可用浏览器打开 `https://ndownloader.figshare.com/files/<文件id>` 下载 zip，再 `python scripts/download_model.py --model <key> --from-zip <zip路径>` 或后台「选择 zip 导入」；或设置自建镜像 `RETROSIN_MODEL_MIRROR`。`HTTP 202` 是旧版走了网页入口的人机校验页，新版已默认改用 `ndownloader.figshare.com` 并自动切换三个官方源。
 
 **Q：离线机器能用吗？**
 先在**同架构**有网电脑上装完（生成 `runtime/` 与依赖），再连同 `models/`、`data/` 一起拷过去；数据都在 `data/infer.sqlite3`。Windows → Linux 需删掉 `start.bat` 用 `./start.sh`，且 `runtime/` 不通用，要在目标机重装。

@@ -5,9 +5,11 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   chmod +x start.sh scripts/*.sh
   ./start.sh --install=direct   # ① 装环境并启动网关（进度实时显示约 6 分钟；会问 自动/GPU/CPU 版本）
   #  想直接指定版本：./start.sh --install=direct --mode=gpu（有 NVIDIA 显卡）/ --mode=cpu（纯 CPU）
-  ./runtime/bin/python scripts/download_model.py --model uspto50k   # ② 另开终端下权重（约 272MB）
+  # ② （可选）另开终端下权重（约 272MB）；也可跳过，登录后台后在「安装模型」页直接在线下载并部署
+  ./runtime/bin/python scripts/download_model.py --model uspto50k
   # ③ 浏览器打开 http://127.0.0.1:8001/admin 设置管理密码
-  # ④ 「模型管理」点 uspto50k「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
+  # ④ 「安装模型」页对 uspto50k 点「在线下载」直接下载并部署（或「选择 zip 导入」）→
+  #    「模型管理」点「加载」→ 调试页输入 CC(=O)Oc1ccccc1C(=O)O 即可出结果
   （Windows 双击 start.bat 后同 ②③④；详见 README.md 第 2.1 节 / docs/LINUX-MACOS-INSTALL.md）
 
 【启动】
@@ -124,10 +126,12 @@ RetroSyn 模型服务 · 便携版 v0.3.15
   或在终端执行：./start.sh --models-dir=/data/retrosyn/models --mode=auto --mirror=tsinghua --auto
 
 【放入模型权重】
-  将模型权重目录（retrochimera_uspto50k / retrochimera_pistachio / retrochimera_uspto_full /
+  最简单：管理后台左侧「安装模型」页，对目标模型点「在线下载」直接下载并部署（自动 MD5 校验、解压到权重目录），
+  或「选择 zip 导入」离线部署；装好后在后台「模型管理」点「加载」。
+  也可手动将模型权重目录（retrochimera_uspto50k / retrochimera_pistachio / retrochimera_uspto_full /
   forwardchimera_denovo_pistachio）放到本文件夹的 models/ 下，然后在后台「模型管理」加载。
-  如模型在其它盘，也可在「设置 · 模型权重目录」中指定绝对路径（支持中文路径）。
-  没有权重时可用自带工具准备（在应用目录执行）：
+  如模型在其它盘，也可在「安装模型 · 模型权重目录」中指定绝对路径（支持中文路径）。
+  没有权重时可用自带命令行工具准备（在应用目录执行；与后台在线下载同一套实现）：
     python scripts/download_model.py --list                     查看清单与安装状态
     python scripts/download_model.py --model uspto50k           直接下载并解压官方权重
     python scripts/download_model.py --model uspto50k --from-zip D:/下载/retrochimera_uspto50k.zip

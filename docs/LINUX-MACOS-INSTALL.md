@@ -214,15 +214,14 @@ curl http://127.0.0.1:8001/v1/health
 open http://127.0.0.1:8001/admin          # macOS；Linux 用浏览器访问或 ssh 端口转发
 ```
 
-3) 下载模型权重（全新克隆的仓库里 `models/` 是空的）。另开一个终端执行：
+3) 下载并部署模型权重（全新克隆的仓库里 `models/` 是空的）。**推荐直接在管理后台「安装模型」页对 `uspto50k` 点「在线下载」**，后台自动下载、MD5 校验并解压部署到权重目录（同一台机器也可以另开终端跑命令行）：
 
 ```bash
 ./runtime/bin/python scripts/download_model.py --model uspto50k
 # 约 272 MB，自动选可用源（官方 figshare → 国内备选 ModelScope），带 MD5 校验与断点续传
 ```
 
-也可以不走命令行：后台「安装模型」页面里点 `uspto50k` 的「下载」即可（同一套实现）；
-已经有 zip 的情况可 `--from-zip 路径/retrochimera_uspto50k.zip` 或后台「导入」。
+已经有 zip 的情况可在后台「安装模型」页点「选择 zip 导入」，或 `--from-zip 路径/retrochimera_uspto50k.zip`。
 
 4) 在后台「模型管理」里应能看到 `uspto50k` 已安装（权重在 `models/retrochimera_uspto50k`），
    点「加载」等状态变成 `ready`（首次加载会重建规则缓存，约 30~60 秒；之后约 10 秒）。

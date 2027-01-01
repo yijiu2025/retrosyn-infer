@@ -32,7 +32,7 @@ docker logs -f retrosyn-infer
 curl http://127.0.0.1:8001/v1/health
 ```
 
-启动后打开 `http://127.0.0.1:8001/admin`，首次进入设置管理密码；到 **「模型管理」** 等 `uspto50k` 状态为 `ready` 即可调用 `POST /` 或在 **「模型调试」** 页测试。
+启动后打开 `http://127.0.0.1:8001/admin`，首次进入设置管理密码；容器默认已自动下载并加载 `uspto50k`，等 **「模型管理」** 里状态为 `ready` 即可调用 `POST /` 或在 **「模型调试」** 页测试。若启动时用 `RETROSIN_AUTO_DOWNLOAD_MODELS=none` 跳过了自动下载，到 **「安装模型」** 页直接点「在线下载」下载并部署（或「选择 zip 导入」离线部署）即可。
 
 ### docker compose
 
@@ -144,7 +144,7 @@ docker run --rm -it --platform linux/amd64 \
 | 现象 | 处理 |
 | --- | --- |
 | 容器启动后立刻退出 | `docker logs retrosyn-infer` 看退出原因；确认端口未被占用、模型目录可写 |
-| 日志停在模型下载 | 首次需下约 272 MB；网络慢时设 `RETROSIN_AUTO_DOWNLOAD_MODELS=none` 跳过，之后在后台「安装模型」下载或按上文离线挂载 |
+| 日志停在模型下载 | 首次需下约 272 MB；网络慢时设 `RETROSIN_AUTO_DOWNLOAD_MODELS=none` 跳过，之后在后台「安装模型」页直接在线下载并部署，或按上文离线挂载 |
 | 打不开 `/admin` | 确认带了 `-p 8001:8001`；`curl http://127.0.0.1:8001/v1/health` 应返回 `{"status":"ok",...}`；容器内监听应为 `0.0.0.0` |
 | HEALTHCHECK 一直 unhealthy | 模型未就绪时 `/v1/health` 仍应 200；看 `docker logs` 确认网关是否起来；镜像内置每 30 秒探测一次 |
 | 日志出现「模型自动下载失败」 | 服务仍会启动；稍后在后台「模型管理 → 安装模型」重试，或 `docker exec ... python scripts/download_model.py --model uspto50k --proxy http://宿主机代理IP:端口` |

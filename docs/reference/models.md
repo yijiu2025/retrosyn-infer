@@ -31,7 +31,7 @@ models/
 
 ## 获取方式
 
-1. **管理后台「安装模型」页**（推荐）：在线下载 4 个模型（分片断点续传 + MD5 校验、可取消 / 续传），或「选择 zip 导入」离线导入；
+1. **管理后台「安装模型」页**（推荐）：直接对 4 个模型点「在线下载」并部署（自动下载、分片断点续传 + MD5 校验、可取消 / 续传、官方源不可用回退 ModelScope），或「选择 zip 导入」离线部署；
 2. **命令行**：`./runtime/bin/python scripts/download_model.py --model uspto50k`（可选 `--proxy` / `--from-zip` / `--models-dir`）；
 3. **ModelScope 国内备选**：官方源受限时自动回退（`qirly2025/*`）；也可自建镜像 `RETROSIN_MODEL_MIRROR`。
 

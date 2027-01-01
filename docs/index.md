@@ -22,7 +22,7 @@ features:
     details: 唯一对外接口 POST /，action 区分 predict / infer / forward / feasibility / chem 等；网关 :8001 秒起，模型常驻独立 worker 子进程。
   - icon: 🖥️
     title: 管理后台内置
-    details: /admin 自带模型管理、安装模型、Key 管理、接口文档、模型调试、运行日志、系统设置（运行环境 / 应用设置 / 账号与反馈），零 .env 零环境变量。
+    details: /admin 自带模型管理、安装模型（直接在线下载并部署模型权重）、Key 管理、接口文档、模型调试、运行日志、系统设置（运行环境 / 应用设置 / 账号与反馈），零 .env 零环境变量。
   - icon: 🐳
     title: Docker 双库镜像
     details: GitHub Actions 构建 linux/amd64 CPU 镜像并同步推送到 Docker Hub 与 GHCR，两个库均公开匿名可拉。

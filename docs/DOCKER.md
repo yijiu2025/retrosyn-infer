@@ -88,7 +88,7 @@ docker compose logs -f
 | `RETROSIN_HOST` | `0.0.0.0`（容器内默认） | 监听地址 |
 | `RETROSIN_PORT` | `8001` | 网关端口（同时用于 healthcheck） |
 | `RETROSIN_MODELS_DIR` | `/app/models` | 模型权重目录 |
-| `RETROSIN_AUTO_DOWNLOAD_MODELS` | `uspto50k` | 首次启动自动下载的模型，多个用逗号分隔（如 `uspto50k,pistachio`）；设为 `none` 关闭自动下载，改在管理后台「安装模型」页下载或导入 |
+| `RETROSIN_AUTO_DOWNLOAD_MODELS` | `uspto50k` | 首次启动自动下载的模型，多个用逗号分隔（如 `uspto50k,pistachio`）；设为 `none` 关闭自动下载，改在管理后台「安装模型」页直接在线下载并部署（或选择 zip 导入） |
 | `RETROSIN_DEVICE` | 自动 | 推理设备：`cpu` / `auto`；容器默认 CPU 版 PyTorch |
 | `RETROSIN_MODEL_PROXY` | 空 | 模型下载代理（如 `http://host.docker.internal:7897`）；也可用 `--proxy` 手动执行下载脚本 |
 | `RETROSIN_CONTAINER` | 自动识别 | 强制标记为容器环境（`1` 生效） |
@@ -178,10 +178,10 @@ docker run --rm -it --platform linux/amd64 \
 | 现象 | 处理 |
 | --- | --- |
 | 容器启动后退出 | `docker logs retrosyn-infer` 查看退出原因；确认端口未被占用，模型目录可写 |
-| `docker logs` 停在模型下载 | 首次启动需下载约 272 MB 权重，网络慢时可设 `RETROSIN_AUTO_DOWNLOAD_MODELS=none` 跳过，之后在后台「安装模型」页下载或用第 5 节离线挂载 |
+| `docker logs` 停在模型下载 | 首次启动需下载约 272 MB 权重，网络慢时可设 `RETROSIN_AUTO_DOWNLOAD_MODELS=none` 跳过，之后在后台「安装模型」页直接在线下载并部署，或用第 5 节离线挂载 |
 | 无法访问 `http://127.0.0.1:8001/admin` | 确认启动命令带 `-p 8001:8001`；`curl http://127.0.0.1:8001/v1/health` 应返回 `{"status":"ok",...}`；容器内监听地址应为 `0.0.0.0` |
 | 健康检查一直 unhealthy | 模型尚未加载完成时 `/v1/health` 仍应返回 200；查看 `docker logs` 确认网关是否启动；镜像内置 `HEALTHCHECK` 每 30 秒探测一次 |
-| 启动日志出现「模型自动下载失败」 | 服务仍会启动；稍后在管理后台「模型管理」→「安装模型」重试，或执行 `docker exec retrosyn-infer python scripts/download_model.py --model uspto50k --models-dir /app/models --proxy http://宿主机代理IP:端口` |
+| 启动日志出现「模型自动下载失败」 | 服务仍会启动；稍后在管理后台「模型管理」→「安装模型」页点「在线下载」重试，或执行 `docker exec retrosyn-infer python scripts/download_model.py --model uspto50k --models-dir /app/models --proxy http://宿主机代理IP:端口` |
 | 需要修改管理密码 / 重置数据 | 重置数据：删除 `retrosyn-data` 卷（`docker compose down -v`）后重建；保留数据重置密码：`docker exec retrosyn-infer python scripts/reset-admin-password.py --reset` |
 
 ## 10. 验证记录

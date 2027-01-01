@@ -19,10 +19,12 @@ chmod +x start.sh scripts/*.sh
 #    ./start.sh --install=direct --mode=gpu    # 强制 GPU 版（无可用 GPU 时提示并回退 CPU）
 #    ./start.sh --install=direct --mode=cpu    # 强制 CPU 版
 
-# ③ 另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
+# ③ （可选）另开一个终端下载默认模型权重（约 272 MB；figshare 不可用时自动改用 ModelScope）
+#    也可以跳过：登录管理后台后在「安装模型」页直接在线下载并部署
 ./runtime/bin/python scripts/download_model.py --model uspto50k
 
-# ④ 浏览器打开 http://127.0.0.1:8001/admin → 设置管理密码 → 加载 uspto50k → 调试预测
+# ④ 浏览器打开 http://127.0.0.1:8001/admin → 设置管理密码 →「安装模型」页直接在线下载并部署
+#    uspto50k（或选择 zip 导入）→「模型管理」加载 → 调试预测
 ```
 
 不需要预装 Python：安装器会自动下载便携 Python 3.10。
