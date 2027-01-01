@@ -29,13 +29,13 @@ from app.services import store
 #: - ghproxy 类加速镜像（转发 raw 内容实时，但可能被国内网络拦截/限速，放最后）。
 ENDPOINT_URLS = [
     "https://yijiu2025.github.io/retrosyn-infer/endpoint.json",
-    "https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
-    "https://fastly.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
-    "https://testingcf.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
-    "https://gcore.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
-    "https://cdn.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/endpoint.json",
-    "https://ghproxy.net/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/endpoint.json",
+    "https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/docs/public/endpoint.json",
+    "https://fastly.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/docs/public/endpoint.json",
+    "https://testingcf.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/docs/public/endpoint.json",
+    "https://gcore.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/docs/public/endpoint.json",
+    "https://cdn.jsdelivr.net/gh/yijiu2025/retrosyn-infer@main/docs/public/endpoint.json",
+    "https://ghproxy.net/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/docs/public/endpoint.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/yijiu2025/retrosyn-infer/main/docs/public/endpoint.json",
 ]
 CACHE_TTL_S = 300.0
 #: 单源 HTTP 超时：主源优先，兜底源靠后，全部失败最坏约 8×3.5s
