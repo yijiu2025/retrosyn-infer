@@ -768,7 +768,12 @@ async function onRootClick(e) {
       const issued = out.issued || {};
       const restart = out.restart_required || [];
       if (Object.keys(issued).length) showIssuedTokens(issued);
-      toast('配置已保存' + (restart.length ? '（部分设置需重启生效）' : ''), 'ok');
+      const asOut = out.autostart;
+      if (asOut && asOut.ok === false && asOut.error) {
+        toast('配置已保存，但开机自启注册失败：' + asOut.error, 'error');
+      } else {
+        toast('配置已保存' + (restart.length ? '（部分设置需重启生效）' : ''), 'ok');
+      }
       state.data.settings = { ...cur, values: out.values || cur.values };
       state.sig.settings = '';
       await load();
@@ -1032,9 +1037,24 @@ function appTabHtml(s) {
       '<span class="st-group-sub">' + esc(sub) + '</span></div>' +
       '<div class="boot-grid">' + fields + '</div></div>';
   }).join('');
-  return '<div class="st-settings-wrap">' + restartBanner + groups +
+  const autostartBlock = s.autostart ? autostartStatusHtml(s.autostart) : '';
+  return '<div class="st-settings-wrap">' + restartBanner + groups + autostartBlock +
     '<div class="st-savebar"><span class="st-hint">保存即写入本机 <code>data/infer.sqlite3</code>，无需编辑环境变量。</span>' +
     '<button class="btn primary" id="saveBoot">保存设置</button></div></div>';
+}
+
+function autostartStatusHtml(as) {
+  const pill = as.supported
+    ? (as.registered ? '<span class="pill green">已注册</span>' : (as.enabled ? '<span class="pill orange">未注册</span>' : '<span class="pill">已关闭</span>'))
+    : '<span class="pill">当前环境不支持</span>';
+  return '<div class="st-group"><div class="st-group-head"><span class="st-group-title">开机自启状态</span>' +
+    '<span class="st-group-sub">开关保存后立即生效，下次开机 / 登录时自动拉起服务</span></div>' +
+    '<div class="st-kv">' +
+      '<span class="k">当前状态</span><span class="v row">' + pill +
+      (as.detail ? '<span class="small muted">' + esc(as.detail) + '</span>' : '') + '</span>' +
+      (as.method ? '<span class="k">注册方式</span><span class="v">' + esc(as.method) + '</span>' : '') +
+      (as.registered && as.path ? '<span class="k">注册位置</span><span class="v mono">' + esc(as.path) + '</span>' : '') +
+    '</div></div>';
 }
 
 /* ---------- 标签 3：账号与反馈（云端连接、异常自动上报、手动反馈分开） ---------- */
@@ -1049,7 +1069,7 @@ function accountTabHtml(s) {
   const cloudCard = '<div class="card st-card">' +
     '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">账号与云端 ' +
       (cloud.logged_in ? '<span class="pill green">已登录</span>' : '<span class="pill orange">仅本地模式</span>') + '</div>' +
-      '<div class="st-hero-sub">' + (cloud.logged_in ? '云端同步已开启，算力贡献与积分自动记入当前账号。' : '登录后云端同步算力贡献与积分，本地推理不受影响。') + '</div></div>' +
+      '<div class="st-hero-sub">' + (cloud.logged_in ? '贡献与积分自动同步到当前账号。' : '登录后可同步贡献与积分，本地推理不受影响。') + '</div></div>' +
       '<div class="st-actions" style="margin-top:0">' +
         (cloud.logged_in
           ? '<button class="btn sm" data-nav="account">账号中心 ' + icon('arrow') + '</button>'
@@ -1064,13 +1084,13 @@ function accountTabHtml(s) {
   const autoCard = '<div class="card st-card">' +
     '<div class="st-hero"><div class="st-hero-main"><div class="st-hero-title">自动上报 ' +
       '<span class="pill green">默认开启</span></div>' +
-      '<div class="st-hero-sub">异常自动上报与匿名存在上报默认始终开启（系统固定，不可关闭），用于定位问题与统计节点存在。</div></div></div>' +
+      '<div class="st-hero-sub">异常与节点状态自动上报，用于定位问题（系统固定开启）。</div></div></div>' +
     '<div class="st-list">' +
       '<div class="st-item"><div class="st-item-main"><div class="st-item-title">自动上报异常</div>' +
-        '<div class="st-item-sub">出现报错时自动脱敏上报，同一错误只报一次；令牌/密码/邮箱/用户目录均已脱敏</div></div>' +
+        '<div class="st-item-sub">报错自动脱敏上报，同一错误只报一次</div></div>' +
         '<span class="pill green">已开启</span></div>' +
       '<div class="st-item"><div class="st-item-main"><div class="st-item-title">匿名存在上报</div>' +
-        '<div class="st-item-sub">只报节点存在与是否提供算力，不含用户记录与积分</div></div>' +
+        '<div class="st-item-sub">仅上报节点在线状态，不含用户数据</div></div>' +
         '<span class="pill green">已开启</span></div>' +
     '</div>' +
     '<div class="st-subcard"><div class="st-kv">' +

@@ -779,6 +779,14 @@ python scripts/bootstrap.py --rehearse --port 18081
 **Q14：如何把服务开放给局域网 / 公网？**
 在「系统设置 → 应用设置」改「监听地址」为 `0.0.0.0`（或指定内网 IP）；公网请置于 TLS 反向代理后并限制来源 IP，不要直接把 `:8001` 暴露公网。`/docs` 与 `/openapi.json` 默认关闭（可开「公开 OpenAPI 文档」动态开启，无需重启）。
 
+**Q15：能开机自启吗？**
+支持，且默认开启。「系统设置 → 应用设置 → 开机自启」开关保存后立即注册 / 取消注册，均按**当前用户**进行、不要求管理员权限：
+- **Windows**：当前用户「启动」文件夹写入 VBS（无黑窗静默拉起，托盘常驻，等同双击 `start.bat`）；
+- **macOS**：`~/Library/LaunchAgents/cn.retrosyn.modelbackend.plist`（登录时启动，KeepAlive 看护）；
+- **Linux**：`~/.config/systemd/user/retrosyn-modelbackend.service`（需要 `systemctl --user` 可用；服务器想未登录也自启，平台会尝试 `loginctl enable-linger`，失败不影响注册）。
+
+容器环境不注册（由容器编排负责拉起）。每次服务启动会自动校准注册路径：整个文件夹挪动位置后无需重新设置。设置页「重启生效」（退出码 42）在 systemd / launchd 看护下同样能被自动拉起。
+
 ---
 
 ## 12. 目录结构与配置

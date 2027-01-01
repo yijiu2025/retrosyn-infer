@@ -102,6 +102,13 @@ def _bootstrap() -> None:
     except Exception as exc:  # noqa: BLE001
         event_log.log_event("error", "gateway", f"更新检查线程启动异常：{type(exc).__name__}: {exc}")
     try:
+        from app.services import autostart
+
+        # 开机自启路径自愈：目录被整体挪动后重写注册内容（仅配置开启且平台支持时写文件）
+        autostart.sync_from_config()
+    except Exception as exc:  # noqa: BLE001
+        event_log.log_event("error", "gateway", f"开机自启注册异常：{type(exc).__name__}: {exc}")
+    try:
         from app.services import diagnostics, endpoint_discovery
 
         endpoint_discovery.fetch()

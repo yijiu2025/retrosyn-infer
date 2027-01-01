@@ -706,13 +706,34 @@ def get_boot_settings() -> dict:
         "hostname": runtime_info.hostname(),
         "db_name": store.db_path().name,
         "launcher_managed": os.environ.get("RETROSIN_LAUNCHER") == "1",
+        "autostart": _autostart_status(),
         "version": config.VERSION,
     }
+
+
+def _autostart_status() -> Optional[Dict[str, Any]]:
+    """开机自启注册状态；模块异常时返回 None（设置页不展示状态块）。"""
+    try:
+        from app.services import autostart
+
+        return autostart.status()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @router.put("/settings/boot")
 def put_boot_settings(body: Dict[str, Any]) -> dict:
     out = boot_config.set_values(body or {})
+    if "AUTOSTART" in out.get("changed", []):
+        # 开关变化立即注册 / 取消注册；失败不回滚配置（界面上以错误提示呈现，可重试保存）
+        try:
+            from app.services import autostart
+
+            out["autostart"] = autostart.sync_from_config()
+        except AppError as exc:
+            out["autostart"] = {"ok": False, "error": exc.message}
+        except Exception as exc:  # noqa: BLE001
+            out["autostart"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     return {"ok": True, **out}
 
 

@@ -21,6 +21,7 @@ SCHEMA: List[tuple] = [
     ("HOST", "监听地址", "basic", "str", "127.0.0.1", True, "默认仅本机可访问；对外提供服务请置于 TLS 反向代理之后", False),
     ("PORT", "服务端口", "basic", "int", 8001, True, "网关与本机管理后台端口（1~65535）", False),
     ("MODELS_DIR", "模型权重目录", "basic", "dir", "", True, "留空使用单文件夹内 models/；支持中文路径", False),
+    ("AUTOSTART", "开机自启", "basic", "bool", True, False, "开启后开机/登录时自动启动本服务（Windows 写入当前用户启动文件夹、macOS 写 LaunchAgent、Linux 写 systemd 用户服务；均不要求管理员权限，容器内不适用），默认开启", False),
     ("WORKER_PORT_BASE", "Worker 端口起点", "basic", "int", 8110, True, "模型 worker 实际占用为「起点 +1 ~ +4」", False),
     ("RULE_WORKERS", "规则子进程数", "basic", "int", 1, True, "每个规则子进程约 4~8GB 内存，按机器内存调整", False),
     ("FORWARD_CANON_WORKERS", "正向规范化子进程", "models", "int", 2, True, "Windows 建议 2，避免子进程过多", False),
