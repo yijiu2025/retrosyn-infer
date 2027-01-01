@@ -976,7 +976,9 @@ def start() -> None:
             # （只提供算力，不归属账号、不计积分）；登录后再由 ensure_node_token 换发托管令牌
             if runtime_config.get("provider_enabled") and not str(runtime_config.get("provider_token") or "").strip():
                 try:
-                    ensure_anonymous_node_token()
+                    res = ensure_anonymous_node_token()
+                    if not res.get("ok") and res.get("reason") not in ("logged_in", "manual"):
+                        _log.warning("匿名算力令牌申请失败: %s", res.get("message") or res.get("reason"))
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("匿名算力令牌申请失败: %s", exc)
             return
@@ -1012,15 +1014,19 @@ def start() -> None:
                 _log.warning("自动同步异常: %s", exc)
 
     def _init() -> None:
-        """启动后立即执行一次：先发现云端地址，再同步 / 自动签发节点令牌（不等待 60s）。"""
-        try:
-            discover_endpoint(force=True)
-        except Exception as exc:  # noqa: BLE001
-            _log.warning("云端地址自动发现异常: %s", exc)
+        """启动后立即执行一次：先同步 / 自动签发节点令牌，再刷新云端地址（不等待 60s）。
+
+        顺序不能反：discover_endpoint 最坏会串行尝试多个外网源（数十秒），
+        若放在前面会拖住默认开启的匿名算力令牌签发，导致算力共享迟迟上不了线。
+        """
         try:
             _once()
         except Exception as exc:  # noqa: BLE001
             _log.warning("启动云端同步异常: %s", exc)
+        try:
+            discover_endpoint(force=True)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("云端地址自动发现异常: %s", exc)
 
     threading.Thread(target=_init, name="gateway-cloud-sync-init", daemon=True).start()
     threading.Thread(target=_loop, name="gateway-cloud-sync", daemon=True).start()
