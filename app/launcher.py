@@ -158,7 +158,12 @@ def _serve(host: str, port: int, *, tray: bool) -> None:
             tray_mod.start_tray_thread(port, on_restart=_restart_via_launcher if managed else None)
         except Exception as exc:  # noqa: BLE001 - 托盘失败不影响网关
             _log(f"托盘图标启动失败（服务不受影响）：{exc}")
-    server.run()
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        # Ctrl+C：uvicorn 恢复信号后会重新抛出 SIGINT，这里静默退出，
+        # 不再打印 KeyboardInterrupt 堆栈（服务已完成优雅关闭）。
+        pass
 
 
 def _run_host(open_browser: bool = True) -> int:
@@ -200,6 +205,9 @@ def _run_host(open_browser: bool = True) -> int:
                 continue
             _log(f"网关进程已退出（代码 {code}）")
             return code or 0
+    except KeyboardInterrupt:
+        _log("收到中断信号，正在退出…")
+        return 0
     finally:
         if child is not None and child.poll() is None:
             try:
@@ -303,6 +311,9 @@ def _run_host_darwin(open_browser: bool = True) -> int:
             on_quit=_quit,
             on_open=lambda: _open_url(f"http://127.0.0.1:{port}/admin"),
         )
+    except KeyboardInterrupt:
+        # Ctrl+C 退出：finally 会终止网关子进程，无需打印堆栈
+        pass
     except Exception as exc:  # noqa: BLE001
         _log(f"菜单栏图标启动失败，回退为纯后台守护：{exc}")
         try:
