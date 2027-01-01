@@ -39,8 +39,16 @@ function openCloudLogin() {
     '<button class="btn" data-modal-close>取消</button>');
   setModalCloseHook(stopSsoLogin);
   const frame = $('#ssoFrame');
-  const hideLoading = () => { const l = $('#ssoLoading'); if (l) l.remove(); };
-  frame.addEventListener('load', () => setTimeout(hideLoading, 3000));
+  let ssoReady = false;
+  const hideLoading = () => { ssoReady = true; const l = $('#ssoLoading'); if (l) l.remove(); };
+  frame.addEventListener('load', () => setTimeout(() => {
+    if (ssoReady) return;
+    const l = $('#ssoLoading');
+    if (l) {
+      l.classList.add('slow');
+      l.innerHTML = '登录界面加载异常？<a href="' + esc(url) + '" target="_blank" rel="noopener">在新窗口打开</a>';
+    }
+  }, 4000));
   ssoHandler = async event => {
     if (event.origin !== window.location.origin || !frame || event.source !== frame.contentWindow) return;
     const d = event.data || {};
