@@ -436,7 +436,7 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
                 "enabled": bool(runtime_config.get("key_credit_enabled")),
                 "cost": int(runtime_config.get("key_credit_cost") or 0),
                 "unit": "积分/次",
-                "note": "仅本地 Key 生效，与云端积分不互通",
+                "note": "仅开启「积分限制」的本地 Key 生效，与云端积分不互通",
             },
             "note": AUTH_NOTE,
             "rules": AUTH_RULES,

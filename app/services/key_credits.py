@@ -3,7 +3,8 @@
 仅作用于「本地发布并管理的 API Key」（user.source == "key" 且 user.id 非空）：
 - 云端设备令牌（device）、本机匿名（anonymous）、管理调试（admin）、社区任务（community）一律不计；
 - 云端账号积分体系独立，这里完全不读写云端，也不向云端上报本地 Key 余额；
-- 开关 `key_credit_enabled` 默认关闭：关闭时行为与原版完全一致，不做任何余额校验与扣费。
+- 全局开关 `key_credit_enabled` 默认关闭，且单个 Key 需显式开启「积分限制」(`credit_limited`)：
+  只有两者同时开启时，该 Key 才做积分余额校验与扣费；不限额账户永不被积分余额约束。
 """
 from __future__ import annotations
 
@@ -25,12 +26,14 @@ def cost() -> int:
 
 
 def applies(user: Optional[Dict[str, Any]]) -> bool:
-    """仅本地 API Key 调用计费。"""
+    """仅对开启「积分限制」的本地 API Key 计费；不限额账户不受积分余额约束。"""
     if not isinstance(user, dict):
         return False
     if user.get("source") != "key":
         return False
-    return user.get("id") is not None
+    if user.get("id") is None:
+        return False
+    return bool(user.get("credit_limited"))
 
 
 def precheck(user: Dict[str, Any]) -> None:
@@ -74,8 +77,13 @@ def consume(user: Dict[str, Any], *, note: str = "", ref: str = "") -> Optional[
 
 
 def refund(user: Dict[str, Any], amount: int, *, note: str = "", ref: str = "") -> None:
-    """预扣后执行失败/取消时退回积分。"""
-    if amount <= 0 or not applies(user):
+    """预扣后执行失败/取消时退回积分（即使期间关闭了积分限制也必须退）。"""
+    if (
+        amount <= 0
+        or not isinstance(user, dict)
+        or user.get("source") != "key"
+        or user.get("id") is None
+    ):
         return
     updated = store.topup_credits(
         int(user["id"]),

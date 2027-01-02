@@ -223,7 +223,10 @@ def _fingerprint() -> Dict[str, Any]:
 
     try:
         users_fp = tuple(
-            (u.get("id"), u.get("disabled"), u.get("todayCount"), u.get("credits"), u.get("lastUsedAt"))
+            (
+                u.get("id"), u.get("disabled"), u.get("quotaDaily"),
+                u.get("creditLimited"), u.get("credits"), u.get("creditTotal"), u.get("lastUsedAt"),
+            )
             for u in store.list_users()
         )
         last_event = store.list_events(limit=1)

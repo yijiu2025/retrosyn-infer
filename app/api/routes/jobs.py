@@ -202,7 +202,12 @@ def me(request: Request) -> dict:
             "today": detail["todayCount"],
             "unlimited": not detail["quotaDaily"],
         },
-        "credits": {"enabled": key_credits.enabled(), "balance": int(detail.get("credits") or 0), "cost": key_credits.cost()},
+        "credits": {
+            "enabled": key_credits.enabled() and bool(detail.get("creditLimited")),
+            "limited": bool(detail.get("creditLimited")),
+            "balance": int(detail.get("credits") or 0),
+            "cost": key_credits.cost(),
+        },
         "usage": {
             "today_count": detail["todayCount"],
             "today_done": detail["todayDone"],

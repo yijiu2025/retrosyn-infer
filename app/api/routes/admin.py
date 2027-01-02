@@ -513,7 +513,7 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "local_models": {"label": "本机可调用模型", "desc": "允许本地调用方使用的模型（空=按设备硬件自动推荐）；不可切换模型时以此为准", "group": "model", "type": "multi"},
     "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的可用模型间用 model 参数选择（已启动模型，以及懒加载开启时支持懒加载的模型）；加载/卸载仍仅限后台", "group": "model", "type": "bool"},
     "api_key_required": {"label": "强制 API Key 访问", "desc": "默认开启：本地直连 /v1 请求必须携带有效 API Key；关闭后仅本机可匿名调用。共享算力节点使用自签发节点令牌，不需要 API Key", "group": "auth", "type": "bool"},
-    "key_credit_enabled": {"label": "启用 Key 积分", "desc": "默认关闭：本地发布的 API Key 不计积分。开启后每次成功的 Key 调用扣 1 次积分，余额为 0 时拒绝调用；仅本地 Key 生效，云端账号积分不计入、不互通，设备令牌/本机匿名/调试/社区任务不计费", "group": "auth", "type": "bool"},
+    "key_credit_enabled": {"label": "启用 Key 积分", "desc": "总开关，默认关闭。开启后仅「已开启积分限制」的本地 Key 按余额计费，余额为 0 时拒绝调用；未开启积分限制的 Key 视为不限额账户，不受积分约束。云端账号积分不计入、不互通，设备令牌/本机匿名/调试/社区任务不计费", "group": "auth", "type": "bool"},
     "key_credit_cost": {"label": "Key 单次调用扣分", "desc": "开启「Key 积分」后，每次成功调用扣除的积分（整数，0 = 不扣分但余额为 0 仍拒绝调用）", "group": "auth", "type": "int", "min": 0, "max": 100000},
     "node_name": {"label": "节点名称", "desc": "由系统统一分配（主机名），不支持自定义", "group": "provider", "type": "str", "readonly": True},
     "provider_enabled": {"label": "启用共享算力", "desc": "默认开启：未登录时自动申请匿名节点凭证（只提供算力，不归属账号、不计积分），登录云端账号后自动换发账号节点凭证（贡献与积分计入账号）；开启后向后台轮询领取任务并上报运行中的模型（不影响本地 API）", "group": "provider", "type": "bool"},
@@ -1211,6 +1211,7 @@ def list_users() -> dict:
             "total": len(users),
             "active": sum(1 for u in users if not u["disabled"]),
             "disabled": sum(1 for u in users if u["disabled"]),
+            "credit_limited": sum(1 for u in users if u.get("creditLimited")),
             "today_requests": sum(u["todayCount"] for u in users),
             "today_done": sum(u["todayDone"] for u in users),
             "total_requests": sum(u["totalCount"] for u in users),
@@ -1233,19 +1234,27 @@ def create_user(body: Dict[str, Any]) -> dict:
         credits = max(0, min(100000000, int((body or {}).get("credits") or 0)))
     except (TypeError, ValueError):
         credits = 0
-    user = store.create_user(name, role, quota, credits)
-    event_log.log_event("info", "admin", f"创建 API Key 用户：{name}（{user['keyHint']}，初始积分 {credits}）")
+    credit_limited = bool((body or {}).get("credit_limited") or (body or {}).get("creditLimited"))
+    if credits > 0 and not credit_limited:
+        raise AppError("未开启积分限制的 Key 不能设置初始积分", 400, "CREDIT_LIMIT_DISABLED")
+    try:
+        user = store.create_user(name, role, quota, credits, credit_limited=credit_limited)
+    except ValueError as exc:
+        raise AppError(str(exc), 400, "CREDIT_LIMIT_DISABLED") from exc
+    event_log.log_event("info", "admin", f"创建 API Key 用户：{name}（{user['keyHint']}，积分限制 {'开' if credit_limited else '关'}，初始积分 {credits}）")
     return {"ok": True, "user": user, "key": user["key"]}
 
 
 @router.patch("/users/{user_id}")
 def update_user(user_id: int, body: Dict[str, Any]) -> dict:
     fields: Dict[str, Any] = {}
-    for key in ("name", "role", "quota_daily", "disabled"):
+    for key in ("name", "role", "quota_daily", "credit_limited", "disabled"):
         if key in (body or {}):
             fields[key] = body[key]
     if "quotaDaily" in (body or {}) and "quota_daily" not in fields:
         fields["quota_daily"] = body["quotaDaily"]
+    if "creditLimited" in (body or {}) and "credit_limited" not in fields:
+        fields["credit_limited"] = body["creditLimited"]
     user = store.update_user(user_id, **fields)
     if user is None:
         raise AppError("用户不存在", 404, "USER_NOT_FOUND")
@@ -1272,6 +1281,29 @@ def delete_user(user_id: int) -> dict:
     return {"ok": True}
 
 
+@router.post("/users/batch-credits")
+def batch_topup_user_credits(body: Dict[str, Any]) -> dict:
+    """一键充值：只给开启「积分限制」的 Key 各充值固定积分，跳过不限额账户。"""
+    payload = body or {}
+    try:
+        amount = int(payload.get("amount"))
+    except (TypeError, ValueError) as exc:
+        raise AppError("积分数量必须是整数", 400, "INVALID_AMOUNT") from exc
+    if amount <= 0 or amount > 100000000:
+        raise AppError("单次充值积分须为 1 ~ 100000000 的整数", 400, "INVALID_AMOUNT")
+    note = str(payload.get("note") or "").strip()[:200]
+    try:
+        out = store.batch_topup_credits(amount, operator="admin", note=note or "一键充值")
+    except ValueError as exc:
+        raise AppError(str(exc), 400, "INVALID_AMOUNT") from exc
+    event_log.log_event(
+        "info",
+        "admin",
+        f"一键充值 Key 积分：每个 +{amount}，成功 {len(out['charged'])} 个，跳过不限额 {len(out['skipped'])} 个",
+    )
+    return {"ok": True, **out, "count": len(out["charged"])}
+
+
 @router.post("/users/{user_id}/credits")
 def topup_user_credits(user_id: int, body: Dict[str, Any]) -> dict:
     """给本地 Key 充值积分（正数=充值/调增，负数=扣减/调降）。仅本地独立积分，不影响云端。"""
@@ -1288,6 +1320,8 @@ def topup_user_credits(user_id: int, body: Dict[str, Any]) -> dict:
     user = store.get_user(user_id)
     if user is None:
         raise AppError("用户不存在", 404, "USER_NOT_FOUND")
+    if amount > 0 and not user.get("creditLimited"):
+        raise AppError("该 Key 未开启积分限制，不能充值；请先开启后再充值，避免影响不限额账户", 400, "CREDIT_LIMIT_DISABLED")
     updated = store.topup_credits(user_id, amount, operator="admin", note=note or ("管理后台充值" if amount > 0 else "管理后台扣减"))
     if updated is None:
         raise AppError("用户不存在", 404, "USER_NOT_FOUND")

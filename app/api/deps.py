@@ -38,6 +38,7 @@ def resolve_user(token: str) -> Optional[Dict[str, Any]]:
         "role": user.get("role", "user"),
         "source": "key",
         "quota_daily": int(user.get("quotaDaily") or 0),
+        "credit_limited": bool(user.get("creditLimited")),
         "today": int(user.get("todayCount") or 0),
         "credits": int(user.get("credits") or 0),
     }

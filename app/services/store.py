@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS users (
     key_hint TEXT NOT NULL DEFAULT '',
     quota_daily INTEGER NOT NULL DEFAULT 0,
     credits INTEGER NOT NULL DEFAULT 0,
+    credit_limited INTEGER NOT NULL DEFAULT 0,
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     last_used_at REAL,
@@ -125,6 +126,8 @@ def _migrate_locked(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
     if "credits" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0")
+    if "credit_limited" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN credit_limited INTEGER NOT NULL DEFAULT 0")
 
 
 def _now_parts(ts: Optional[float] = None) -> Tuple[float, str, int]:
@@ -477,6 +480,7 @@ def _user_public(row: sqlite3.Row) -> Dict[str, Any]:
         "keyPrefix": data["key_prefix"],
         "keyHint": data["key_hint"],
         "quotaDaily": data["quota_daily"],
+        "creditLimited": bool(data.get("credit_limited")),
         "credits": int(data.get("credits") or 0),
         "creditTotal": user_credit_total(data["id"]),
         "disabled": bool(data["disabled"]),
@@ -504,16 +508,28 @@ def user_credit_total(user_id: int) -> int:
         conn.close()
 
 
-def create_user(name: str, role: str = "user", quota_daily: int = 0, credits: int = 0) -> Dict[str, Any]:
-    """创建 API Key 用户；返回含明文 key（仅此一次）。"""
+def create_user(
+    name: str,
+    role: str = "user",
+    quota_daily: int = 0,
+    credits: int = 0,
+    credit_limited: bool = False,
+) -> Dict[str, Any]:
+    """创建 API Key 用户；返回含明文 key（仅此一次）。
+
+    未开启「积分限制」的 Key 属于不限额账户，禁止预置积分，避免充值后反被积分余额约束。
+    """
     init_db()
+    credit_limited = bool(credit_limited)
+    if int(credits) > 0 and not credit_limited:
+        raise ValueError("未开启积分限制的 Key 不能设置初始积分")
     key = "sk-rs-" + secrets.token_hex(16)
     prefix, hint = _mask_key(key)
     with _WRITE_LOCK:
         conn = _connect()
         try:
             cur = conn.execute(
-                "INSERT INTO users(name, role, key_hash, key_prefix, key_hint, quota_daily, credits, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO users(name, role, key_hash, key_prefix, key_hint, quota_daily, credits, credit_limited, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     name.strip()[:60] or "未命名",
                     role if role in ("user", "admin") else "user",
@@ -522,6 +538,7 @@ def create_user(name: str, role: str = "user", quota_daily: int = 0, credits: in
                     hint,
                     max(0, int(quota_daily)),
                     int(credits),
+                    1 if credit_limited else 0,
                     time.time(),
                 ),
             )
@@ -566,13 +583,13 @@ def get_user(user_id: int) -> Optional[Dict[str, Any]]:
 
 def update_user(user_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
     init_db()
-    allowed = {"name", "role", "quota_daily", "disabled"}
+    allowed = {"name", "role", "quota_daily", "credit_limited", "disabled"}
     sets = []
     values: List[Any] = []
     for key, value in fields.items():
         if key not in allowed:
             continue
-        if key == "disabled":
+        if key in ("disabled", "credit_limited"):
             value = 1 if value else 0
         if key == "quota_daily":
             value = max(0, int(value or 0))
@@ -675,13 +692,15 @@ def _insert_ledger_locked(
     note: str = "",
     ref: str = "",
     ts: Optional[float] = None,
+    prune: bool = True,
 ) -> None:
     conn.execute(
         "INSERT INTO credit_ledger(ts, user_id, delta, balance_after, kind, operator, note, ref) VALUES(?,?,?,?,?,?,?,?)",
         (time.time() if ts is None else ts, user_id, int(delta), int(balance_after), kind, operator[:60], note[:255], ref[:120]),
     )
     # 只保留最近 20000 条流水，避免长期运行后无限膨胀
-    conn.execute("DELETE FROM credit_ledger WHERE id NOT IN (SELECT id FROM credit_ledger ORDER BY id DESC LIMIT 20000)")
+    if prune:
+        conn.execute("DELETE FROM credit_ledger WHERE id NOT IN (SELECT id FROM credit_ledger ORDER BY id DESC LIMIT 20000)")
 
 
 def topup_credits(user_id: int, amount: int, *, operator: str = "admin", note: str = "", kind: str = "topup", ref: str = "") -> Optional[Dict[str, Any]]:
@@ -718,6 +737,52 @@ def topup_credits(user_id: int, amount: int, *, operator: str = "admin", note: s
         finally:
             conn.close()
     return get_user(user_id)
+
+
+def batch_topup_credits(amount: int, *, operator: str = "admin", note: str = "") -> Dict[str, Any]:
+    """一键充值：仅给开启「积分限制」的 Key 各加 amount 积分，单事务原子提交。
+
+    未开启积分限制的不限额账户一律跳过，避免充值后反被积分余额约束。
+    """
+    init_db()
+    amount = int(amount)
+    if amount <= 0 or amount > 100000000:
+        raise ValueError("单次充值积分须为 1 ~ 100000000 的整数")
+    memo = (note or "一键充值")[:255]
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, name, credits FROM users WHERE credit_limited = 1 ORDER BY id ASC"
+            ).fetchall()
+            skipped = conn.execute(
+                "SELECT id, name FROM users WHERE credit_limited = 0 OR credit_limited IS NULL ORDER BY id ASC"
+            ).fetchall()
+            charged = []
+            for row in rows:
+                old_balance = int(row["credits"] or 0)
+                new_balance = old_balance + amount
+                conn.execute("UPDATE users SET credits = ? WHERE id = ?", (new_balance, row["id"]))
+                _insert_ledger_locked(
+                    conn,
+                    user_id=row["id"],
+                    delta=amount,
+                    balance_after=new_balance,
+                    kind="topup",
+                    operator=operator,
+                    note=memo,
+                    prune=False,
+                )
+                charged.append({"id": row["id"], "name": row["name"], "before": old_balance, "after": new_balance})
+            conn.execute("DELETE FROM credit_ledger WHERE id NOT IN (SELECT id FROM credit_ledger ORDER BY id DESC LIMIT 20000)")
+            conn.commit()
+            return {
+                "amount": amount,
+                "charged": charged,
+                "skipped": [{"id": r["id"], "name": r["name"]} for r in skipped],
+            }
+        finally:
+            conn.close()
 
 
 def consume_credits(user_id: int, cost: int, *, note: str = "", ref: str = "") -> Optional[int]:
