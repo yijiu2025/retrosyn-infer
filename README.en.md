@@ -814,9 +814,9 @@ retrosyn-infer/
 
 ## 13. Sponsorship and official account
 
-If this project helps you, please don't carry an extra burden for it — **if you're still working hard to make a living, do not sponsor me**.
+If this project has helped you, don't let it cost you a thing — **if you're still fighting to make a living, give me nothing, not a cent**.
 
-Pass this along to someone with more room to give: to those who have reached financial freedom yet still hunger for a purpose worth pursuing. Even a single coffee is warmly received — every contribution fuels one shared ambition: **pushing the frontier of open science together**.
+Pass this invitation on to those who can afford to care: people who have already reached financial freedom, yet still ache to burn for something bigger than themselves. **Don't let a dream wait for "someday when I'm rich" — fuel it now.** Even the price of one coffee is gratefully received, and turned into a spark that pushes open-source science further into the unknown.
 
 (Or open the [sponsorship page](https://yijiu2025.github.io/retrosyn-infer/payment.html) — same codes, easier to zoom on a phone):
 
