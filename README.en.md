@@ -814,7 +814,11 @@ retrosyn-infer/
 
 ## 13. Sponsorship and official account
 
-If this project helps you, feel free to buy the author a coffee (or open the [sponsorship page](https://yijiu2025.github.io/retrosyn-infer/payment.html) — same codes, easier to zoom on a phone):
+If this project helps you, please don't carry an extra burden for it — **if you're still working hard to make a living, do not sponsor me**.
+
+Pass this along to someone with more room to give: to those who have reached financial freedom yet still hunger for a purpose worth pursuing. Even a single coffee is warmly received — every contribution fuels one shared ambition: **pushing the frontier of open science together**.
+
+(Or open the [sponsorship page](https://yijiu2025.github.io/retrosyn-infer/payment.html) — same codes, easier to zoom on a phone):
 
 | WeChat Pay (scan to transfer) | Alipay |
 | --- | --- |
