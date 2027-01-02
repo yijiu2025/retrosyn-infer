@@ -187,9 +187,18 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _admin_write_bump(request: Request, call_next):
-        """管理后台写操作成功后立即广播变更，UI 无需等下一次采样。"""
-        response = await call_next(request)
+        """管理后台写操作成功后立即广播变更，UI 无需等下一次采样。
+
+        例外：批量充值走「谁请求、谁更新」——不向 SSE 订阅者推送，
+        由发起方在响应成功后自行刷新当前视图，避免打断其他窗口。
+        """
         path = request.url.path
+        if path == "/admin/api/users/batch-credits" and request.method == "POST":
+            from app.api.views import silent_view_broadcast
+
+            with silent_view_broadcast():
+                return await call_next(request)
+        response = await call_next(request)
         if path.startswith("/admin/api/") and request.method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= response.status_code < 300:
             try:
                 from app.api.views import bus

@@ -13,6 +13,7 @@ import json
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, Request
@@ -26,6 +27,34 @@ router = APIRouter(prefix="/admin/api", tags=["admin-views"], dependencies=[Depe
 _MAX_HISTORY = 128
 _HEARTBEAT_S = 15.0
 _SAMPLE_INTERVAL_S = 1.5
+
+# 静默广播窗口：窗口内状态变化不推送给 SSE 订阅者，退出时吸收指纹。
+# 用于「谁请求、谁更新」的写操作（如批量充值），由发起方自行刷新当前视图。
+_CLOCK_LOCK = threading.Lock()
+_CLOCK_PREV: Dict[str, Any] = {}
+_SILENT_DEPTH = 0
+
+
+@contextmanager
+def silent_view_broadcast():
+    """暂停 SSE 广播并同步指纹，避免低频采样把窗口内的变化补推给所有客户端。"""
+    global _SILENT_DEPTH
+    with _CLOCK_LOCK:
+        _SILENT_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _CLOCK_LOCK:
+            _SILENT_DEPTH = max(0, _SILENT_DEPTH - 1)
+            zero = _SILENT_DEPTH == 0
+        if zero:
+            try:
+                cur = _fingerprint()
+            except Exception:  # noqa: BLE001
+                cur = None
+            with _CLOCK_LOCK:
+                if _SILENT_DEPTH == 0 and cur is not None:
+                    _CLOCK_PREV = cur
 
 
 class ViewBus:
@@ -255,17 +284,24 @@ def _fingerprint() -> Dict[str, Any]:
 
 def start_view_clock() -> None:
     """后台低频采样：把异步状态变化（模型加载进度、队列、日志、云端任务）广播给 SSE。"""
-    prev: Dict[str, Any] = {}
+    global _CLOCK_PREV
+    try:
+        _CLOCK_PREV = _fingerprint()
+    except Exception:  # noqa: BLE001
+        _CLOCK_PREV = {}
 
     def _run() -> None:
-        nonlocal prev
         while True:
             try:
                 cur = _fingerprint()
-                changed = [k for k, v in cur.items() if prev.get(k) != v]
-                prev = cur
-                if changed:
-                    bus.bump(*changed)
+                with _CLOCK_LOCK:
+                    silent = _SILENT_DEPTH > 0
+                    prev = _CLOCK_PREV
+                    _CLOCK_PREV = cur
+                if not silent:
+                    changed = [k for k, v in cur.items() if prev.get(k) != v]
+                    if changed:
+                        bus.bump(*changed)
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(_SAMPLE_INTERVAL_S)

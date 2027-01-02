@@ -236,6 +236,7 @@
   - 管理写操作后 2.5 s 内 SSE 触发 1 次增量视图刷新；13 个页面巡检 0 报错、0 个 ≥400 响应、0 条控制台错误。
   - 空闲 10 s revision 增量 0（已修复 `provider_agent.snapshot()` 刷新 `busy.ts` 造成的采样自触发）。
   - 聚合视图 TTFB 中位数 245 ms（overview），低于旧 `/admin/api/overview` 的 349 ms；150 ms 目标仍受硬件探测/SQLite 热路径限制，留待 P4。
+  - 批量充值例外：走 `silent_view_broadcast()` 静默窗口（不 `bus.bump` 且采样吸收指纹），只由发起方 `loadPage()` 刷新，其他窗口不被动推送。
 - **回滚**：`core/api.js` 的 `VIEW_BUNDLE_ENABLED` 改为 `false`，即回到原定时轮询路径，后端新路由可保留。
 
 ### P3 · 组件化与源码瘦身（−55~70%）

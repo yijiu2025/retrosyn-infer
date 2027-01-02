@@ -197,6 +197,7 @@ function openBatchTopupModal(data) {
       const out = await api('/admin/api/users/batch-credits', { method: 'POST', body: { amount, note: ($('#btNote').value || '').trim() } });
       closeModal();
       toast('已给 ' + out.count + ' 个限额 Key 各充值 ' + fmtInt(out.amount) + ' 分，跳过 ' + out.skipped.length + ' 个不限额账户', 'ok');
+      // 批量充值走被动更新：不通过 SSE 广播给其他窗口，只由发起方自己刷新
       await loadPage();
     } catch (err) { toast(err.message, 'error'); }
   });
