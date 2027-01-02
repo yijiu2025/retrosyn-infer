@@ -23,6 +23,19 @@ from app.services import catalog, rule_cache  # noqa: E402
 
 
 def main() -> None:
+    try:
+        from retrochimera.chem import rules as _rules
+        lazy = bool(getattr(_rules, "LAZY_RULE_COMPILE", False))
+    except Exception:  # noqa: BLE001
+        lazy = False
+    if lazy:
+        print(
+            "[skip] 规则库已改为按需懒编译（LAZY_RULE_COMPILE=True）："
+            "加载时只读取 template_lib.json（约 1 秒），不再需要也不会生成解析缓存；"
+            "新设备无需任何预处理。权重文件的 *.infer.pt 会在首次加载时自动生成。",
+            flush=True,
+        )
+        return
     os.environ.setdefault("RETROSIN_MODELS_DIR", str(config.models_dir()))
     keys = sys.argv[1:] or catalog.reverse_keys()
     for key in keys:

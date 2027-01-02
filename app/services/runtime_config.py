@@ -100,10 +100,10 @@ _kv_lock = threading.Lock()
 
 
 def _stored_all() -> Dict[str, Any]:
-    """一次查询缓存全部 kv（1 秒），避免 public_settings 连续开 17 次 SQLite 连接。"""
+    """一次查询缓存全部 kv（2 秒；所有写入路径都会 _invalidate），避免连续开 SQLite 连接。"""
     now = time.time()
     with _kv_lock:
-        if _kv_cache["data"] is not None and now - _kv_cache["at"] < 1.0:
+        if _kv_cache["data"] is not None and now - _kv_cache["at"] < 2.0:
             return _kv_cache["data"]
     try:
         data = store.kv_all()
@@ -132,6 +132,22 @@ def system_node_name() -> str:
     return (name or "本机算力节点")[:NODE_NAME_MAX]
 
 
+#: 空闲卸载：0 = 不自动卸载；开启后最小 60 秒（避免秒级频繁卸载/重载），最大 24 小时
+IDLE_UNLOAD_MIN_S = 60
+IDLE_UNLOAD_MAX_S = 86400
+
+
+def normalize_idle_unload(value: Any) -> int:
+    """把空闲卸载秒数归一：<=0 → 0（不自动卸载）；>0 → 夹在 [60, 86400]。"""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0:
+        return 0
+    return max(IDLE_UNLOAD_MIN_S, min(IDLE_UNLOAD_MAX_S, n))
+
+
 def get(key: str) -> Any:
     # 节点名称固定为系统分配值：历史自定义值一律忽略（不读、不写、不展示自定义名）
     if key == "node_name":
@@ -142,7 +158,11 @@ def get(key: str) -> Any:
     stored = _stored_all().get("cfg:" + key)
     if stored is None:
         return default
-    return _coerce(key, stored)
+    coerced = _coerce(key, stored)
+    if key == "idle_unload_s":
+        # 兼容历史误存的 1~59 秒：统一按最小 60 秒解释，避免秒级反复卸载
+        return normalize_idle_unload(coerced)
+    return coerced
 
 
 #: 社区任务并发硬上限：单节点最多同时持有 2 个社区任务，避免大量接单占着不执行
@@ -161,6 +181,8 @@ def set(key: str, value: Any) -> Any:  # noqa: A001
         coerced = max(0, min(PROVIDER_MAX_QUEUE_CAP, int(coerced or 0)))
     elif key == "key_credit_cost":
         coerced = max(0, min(100000, int(coerced or 0)))
+    elif key == "idle_unload_s":
+        coerced = normalize_idle_unload(coerced)
     # 空闲卸载与懒加载强绑定：开启空闲卸载（>0）必须同时开启懒加载；
     # 关闭懒加载时自动关闭空闲卸载（否则卸载后无法再被自动加载）。
     if key == "idle_unload_s" and int(coerced or 0) > 0:
@@ -178,11 +200,12 @@ def all_values() -> Dict[str, Any]:
 
 def env_overrides() -> Dict[str, Any]:
     """旧版 env:RETROSIN_* 遗留键（后台展示用，保存 Web 设置后自动清除）。"""
-    out = {}
-    for key, (env_name, _default, _kind) in SCHEMA.items():
-        if store.kv_get("env:" + env_name):
-            out[key] = env_name
-    return out
+    stored = _stored_all()
+    return {
+        key: env_name
+        for key, (env_name, _default, _kind) in SCHEMA.items()
+        if stored.get("env:" + env_name)
+    }
 
 
 def reset(key: str) -> None:

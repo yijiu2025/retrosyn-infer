@@ -9,7 +9,7 @@ RetroSyn 模型服务（`retrosyn-infer`）是 RetroSyn 的**本地逆合成模�
 - 自带本机管理后台 `http://127.0.0.1:8001/admin`（模型管理 / Key 管理 / 接口文档 / 系统设置 / 日志等）
 - 权重不入库：仓库不含 `runtime/`、`data/`、`models/`，这三项首次使用时自动生成或由你放入
 
-> 版本口径：服务版本 **0.3.16**（`app/config.py` 的 `VERSION`，管理后台 / 健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
+> 版本口径：服务版本 **0.3.19**（`app/config.py` 的 `VERSION`，管理后台 / 健康检查显示这个）；安装器版本 **0.4.0**（`scripts/bootstrap.py` 的 `VERSION`，用于旧版本地环境与安装计划判断）。
 
 ## 它解决什么问题
 

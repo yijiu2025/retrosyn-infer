@@ -747,13 +747,22 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
     logged_in = _has_credential()
     if logged_in and sync:
         return sync_now()
-    snap = _kv("sync") or {}
-    node_id = str(_kv("node_id") or "")
-    managed = str(_kv("node_token") or "")
-    anon = str(_kv("anon_token") or "")
+    # 一次读取全部 kv，避免下方十余次 _kv() 各自开 SQLite 连接（单次请求可省 40~60ms）
+    try:
+        allkv = store.kv_all()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("读取云端配置失败: %s", exc)
+        allkv = {}
+
+    def kv(key: str, default: Any = None) -> Any:
+        return allkv.get(_K[key], default)
+
+    snap = kv("sync") or {}
+    node_id = str(kv("node_id") or "")
+    managed = str(kv("node_token") or "")
+    anon = str(kv("anon_token") or "")
     current_token = str(cfg.get("provider_token") or "")
     # 绑定态：登录签发的托管令牌（managed）或未登录申请的匿名令牌（anonymous）
-    managed = str(_kv("node_token") or "")
     provider_bound = bool(current_token) and current_token == managed and bool(node_id)
     provider_anonymous = bool(anon) and current_token == anon
     manual_legacy = bool(current_token) and current_token not in (managed, anon)
@@ -769,7 +778,7 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
         "server": server(),
         "default_server": DEFAULT_SERVER,
         "endpoint": {
-            "auto": not bool(_kv("server_manual")),
+            "auto": not bool(kv("server_manual")),
             "source": ep.get("source") or "local_cache",
             "urls": endpoint_discovery.ENDPOINT_URLS,
             "fetched_at": ep.get("fetched_at") or 0,
@@ -777,16 +786,16 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
             "notice": (ep.get("config") or {}).get("notice") or "",
         },
         "client_id": CLIENT_ID,
-        "auth_mode": ("session" if _kv("cookie") else ("jwt" if _kv("access") else "")),
-        "user": _kv("user") or {},
+        "auth_mode": ("session" if kv("cookie") else ("jwt" if kv("access") else "")),
+        "user": kv("user") or {},
         "credits": snap.get("credits") or {},
         "contribution": snap.get("contribution") or {},
-        "my_devices": _kv("my_devices") or [],
-        "device_owner": _kv("device_owner") or {},
+        "my_devices": kv("my_devices") or [],
+        "device_owner": kv("device_owner") or {},
         "device_code": local_device_code,
         "synced_at": snap.get("synced_at") or 0,
-        "last_error": _kv("error") or "",
-        "auto_sync": bool(_kv("auto", True)),
+        "last_error": kv("error") or "",
+        "auto_sync": bool(kv("auto", True)),
         "node_public_id": node_id,
         "provider_bound": provider_bound or provider_anonymous,
         "provider_anonymous": provider_anonymous,
@@ -795,7 +804,7 @@ def status(sync: bool = True, refresh_node: bool = False) -> Dict[str, Any]:
             else ("managed" if provider_bound else ("legacy_manual" if manual_legacy else "none"))
         ),
         "provider_enabled": bool(cfg.get("provider_enabled")),
-        "provider_server_follow": bool(_kv("provider_follow", True)),
+        "provider_server_follow": bool(kv("provider_follow", True)),
         "provider_server": cfg.get("provider_server") or "",
         "node_name": cfg.get("node_name") or "",
         "local_only_notice": "未登录云端账号：本地推理可正常使用；可直接开启算力共享（匿名提供，不归属账号、不计积分）；登录后自动换发账号节点令牌，贡献与积分计入当前账号",

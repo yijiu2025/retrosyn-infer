@@ -22,7 +22,7 @@ PARAM_DESC: Dict[str, Dict[str, str]] = {
         "max_calls": "逆合成模型最大调用次数（5~400）",
         "time_limit": "搜索时间上限（秒，10~600）",
         "max_depth": "最大逆推深度（1~8）",
-        "max_heavy_atoms": "起始物料重原子上限（1~40，内置库存判定）",
+        "max_heavy_atoms": "起始物料重原子上限（0=自动：按目标大小取 10~40；显式 1~40 优先）",
         "preset": "搜索预设档位：fast（默认，等价上游 CLI）/ balanced（复杂度启发式）/ broad（BFS）/ verified（正向过滤）/ mcts（MolSetGraph 蒙特卡洛树）/ pdvn（双价值 AND/OR 树）；显式参数覆盖预设",
         "value_fn": "节点估值函数（Retro*）：constant（纯按反应概率 best-first）/ complexity（按重原子数启发式）；mcts/pdvn 固定使用上游 ConstantNodeEvaluator",
         "mcts_bound_constant": "MCTS 探索常数（上游 mcts_config.bound_constant，默认 1.0）",
@@ -359,7 +359,7 @@ def _params_for(mode: str) -> List[Dict[str, Any]]:
     return out
 
 
-def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[str, Any]:
+def build_docs(base_url: str, snippets: Dict[str, str] | None = None, access_info: Dict[str, Any] | None = None) -> Dict[str, Any]:
     mgr = model_manager.manager
     default = access_policy.assigned_model()
     states = {s.spec.key: s.state for s in mgr.slots.values()}
@@ -426,6 +426,10 @@ def build_docs(base_url: str, snippets: Dict[str, str] | None = None) -> Dict[st
         "base_url": base_url,
         "endpoint_url": base_url,
         "v1_url": base_url,
+        "access_urls": (access_info or {}).get("urls") or [],
+        "lan_urls": (access_info or {}).get("lan_urls") or [],
+        "listen_host": (access_info or {}).get("listen_host") or "",
+        "lan_enabled": bool((access_info or {}).get("lan_enabled")),
         "actions": UNIFIED_ACTIONS,
         "device_summary": device_summary,
         "auth": {
@@ -501,4 +505,11 @@ def get_docs(request) -> Dict[str, Any]:
     from app.api.routes.admin import access
 
     # 不返回任何真实服务器地址：统一用占位符，前端展示/复制时再按当前访问来源注入
-    return build_docs("{base_url}", access(request).get("snippets") or {})
+    info = access(request)
+    net = {
+        "urls": info.get("access_urls") or [],
+        "lan_urls": info.get("lan_urls") or [],
+        "listen_host": info.get("listen_host") or "",
+        "lan_enabled": bool(info.get("lan_enabled")),
+    }
+    return build_docs("{base_url}", info.get("snippets") or {}, net)

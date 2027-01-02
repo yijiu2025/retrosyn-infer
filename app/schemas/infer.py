@@ -44,9 +44,11 @@ MODE_SCHEMAS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "smiles": {"type": "str", "required": True},
         "max_routes": {"type": "int", "default": 5, "min": 1, "max": 20},
         "max_calls": {"type": "int", "default": 60, "min": 5, "max": 400},
-        "time_limit": {"type": "float", "default": 120.0, "min": 10.0, "max": 600.0},
+        "time_limit": {"type": "float", "default": 180.0, "min": 10.0, "max": 600.0},
         "max_depth": {"type": "int", "default": 3, "min": 1, "max": 8},
-        "max_heavy_atoms": {"type": "int", "default": 10, "min": 1, "max": 40},
+        # 0 = 自动：小分子（≤20 重原子）用 10，大分子按目标重原子数的 80% 取 10~40，
+        # 避免默认 10 把大分子的所有前体判成不可购买而必然 0 路线；显式传 1~40 优先。
+        "max_heavy_atoms": {"type": "int", "default": 0, "min": 0, "max": 40},
         # 预设档位：fast（默认，等价上游 CLI）/ balanced / broad / verified / mcts / pdvn；显式参数优先级更高
         "preset": {"type": "str", "default": "fast", "enum": ("fast", "balanced", "broad", "verified", "mcts", "pdvn")},
         "value_fn": {"type": "str", "default": "constant", "enum": ("constant", "complexity")},

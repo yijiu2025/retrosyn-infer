@@ -44,12 +44,37 @@ const engineering = [
   { text: '极致工程化重构总设计', link: '/engineering/master-refactor-design' }
 ];
 
+const articles = [
+  { text: '文章中心', link: '/articles/' },
+  { text: '单文件夹设计哲学', link: '/articles/one-folder-design' },
+  { text: '统一 POST 网关', link: '/articles/single-post-gateway' },
+  { text: '多模型常驻与内存守卫', link: '/articles/memory-guard-models' },
+  { text: '第一次逆合成调用', link: '/articles/first-retrosynthesis-call' }
+];
+
 export default defineConfig({
   lang: 'zh-CN',
   title: 'retrosyn-infer',
   description: 'RetroSyn 本地逆合成模型服务：单文件夹、零 .env、统一 POST / 接口，Windows / Linux / macOS / Docker 全平台',
 
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${BASE}logo.svg` }]],
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${BASE}logo.svg` }],
+    ['meta', { name: 'theme-color', content: '#4f46e5' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:title', content: 'retrosyn-infer · 本地逆合成模型服务' }],
+    ['meta', { property: 'og:description', content: '单文件夹、零 .env、统一 POST / 接口，Windows / Linux / macOS / Docker 全平台' }]
+  ],
+
+  // 仓库内部说明文档与开发报告不进入站点（也不进入搜索索引）
+  srcExclude: [
+    'README.md',
+    'DOCKER.md',
+    'LINUX-MACOS-INSTALL.md',
+    'installer-fixes-*.md',
+    'huggingface-*.md',
+    'engineering/admin-console-*.md',
+    'engineering/model-load-optimization-analysis.md'
+  ],
 
   // GitHub Pages 项目站点挂在 /retrosyn-infer/ 子路径下
   base: BASE,
@@ -66,6 +91,7 @@ export default defineConfig({
     nav: [
       { text: '指南', link: '/guide/introduction', activeMatch: '/guide/' },
       { text: '参考', link: '/reference/api', activeMatch: '/reference/' },
+      { text: '文章', link: '/articles/', activeMatch: '/articles/' },
       { text: '工程', link: '/engineering/docker-publish', activeMatch: '/engineering/' },
       {
         text: '相关链接',
@@ -80,6 +106,7 @@ export default defineConfig({
     sidebar: {
       '/guide/': [{ text: '指南', items: guide }],
       '/reference/': [{ text: '参考', items: reference }],
+      '/articles/': [{ text: '工程文章', items: articles }],
       '/engineering/': [{ text: '工程', items: engineering }]
     },
 

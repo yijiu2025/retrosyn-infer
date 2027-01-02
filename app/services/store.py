@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_events(day);
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_events(user_id);
+CREATE INDEX IF NOT EXISTS idx_usage_user_day ON usage_events(user_id, day);
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +57,8 @@ CREATE TABLE IF NOT EXISTS users (
     last_used_at REAL,
     rotate_count INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_users_disabled ON users(disabled);
+CREATE INDEX IF NOT EXISTS idx_users_credit_limited ON users(credit_limited);
 
 -- Key 积分流水（本地独立账本，与云端积分体系互不相通）
 CREATE TABLE IF NOT EXISTS credit_ledger (
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_credit_ledger_user ON credit_ledger(user_id);
 CREATE INDEX IF NOT EXISTS idx_credit_ledger_ts ON credit_ledger(ts);
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_kind_user ON credit_ledger(kind, user_id, delta);
 
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
@@ -284,6 +288,26 @@ def _percentile(values: Iterable[float], pct: float) -> float:
     return round(data[k], 1)
 
 
+def usage_fingerprint_today() -> Tuple[int, float, float]:
+    """今日用量的低成本指纹（单条聚合 SQL，供 SSE 视图时钟判定是否变化）：(次数, 总耗时 ms, 最近写入 ts)。"""
+    init_db()
+    since, _days = _range_seconds("today")
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(duration_ms), 0) AS d, COALESCE(MAX(ts), 0) AS m "
+            "FROM usage_events WHERE ts >= ?",
+            (since,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return (
+        int(row["c"] or 0),
+        round(float(row["d"] or 0.0), 1),
+        round(float(row["m"] or 0.0), 3),
+    )
+
+
 def usage_summary(period: str = "today") -> Dict[str, Any]:
     """用量分析聚合：总览 + 每日 + 按模型/类型/来源/小时/用户。"""
     init_db()
@@ -470,9 +494,16 @@ def usage_totals_for_period(period: str = "today") -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # users (API keys)
 # ---------------------------------------------------------------------------
-def _user_public(row: sqlite3.Row) -> Dict[str, Any]:
+def _user_public(
+    row: sqlite3.Row,
+    stats: Optional[Dict[str, Any]] = None,
+    credit_total: Optional[int] = None,
+) -> Dict[str, Any]:
     data = dict(row)
-    stats = user_usage_stats(data["id"])
+    if stats is None:
+        stats = user_usage_stats(data["id"])
+    if credit_total is None:
+        credit_total = user_credit_total(data["id"])
     return {
         "id": data["id"],
         "name": data["name"],
@@ -482,7 +513,7 @@ def _user_public(row: sqlite3.Row) -> Dict[str, Any]:
         "quotaDaily": data["quota_daily"],
         "creditLimited": bool(data.get("credit_limited")),
         "credits": int(data.get("credits") or 0),
-        "creditTotal": user_credit_total(data["id"]),
+        "creditTotal": int(credit_total),
         "disabled": bool(data["disabled"]),
         "createdAt": data["created_at"],
         "lastUsedAt": data["last_used_at"],
@@ -562,11 +593,244 @@ def create_user(
 
 
 def list_users() -> List[Dict[str, Any]]:
+    """批量取用户列表 + 用量/累计积分：3 条聚合查询替代每用户 3 条 N+1 查询。"""
     init_db()
+    _ts, day, _hour = _now_parts()
     conn = _connect()
     try:
         rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
-        return [_user_public(r) for r in rows]
+        today = {
+            r["user_id"]: r
+            for r in conn.execute(
+                "SELECT user_id, COUNT(*) AS c, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d "
+                "FROM usage_events WHERE day = ? GROUP BY user_id",
+                (day,),
+            )
+        }
+        total = {
+            r["user_id"]: r
+            for r in conn.execute(
+                "SELECT user_id, COUNT(*) AS c, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d "
+                "FROM usage_events GROUP BY user_id"
+            )
+        }
+        credit = {
+            r["user_id"]: int(r["s"] or 0)
+            for r in conn.execute(
+                "SELECT user_id, COALESCE(SUM(delta), 0) AS s FROM credit_ledger "
+                "WHERE kind = 'topup' AND delta > 0 GROUP BY user_id"
+            )
+        }
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            uid = row["id"]
+            t, a = today.get(uid), total.get(uid)
+            stats = {
+                "today": int(t["c"] or 0) if t else 0,
+                "today_done": int(t["d"] or 0) if t else 0,
+                "total": int(a["c"] or 0) if a else 0,
+                "total_done": int(a["d"] or 0) if a else 0,
+            }
+            out.append(_user_public(row, stats=stats, credit_total=credit.get(uid, 0)))
+        return out
+    finally:
+        conn.close()
+
+
+def count_users() -> int:
+    init_db()
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()
+        return int(row["c"] or 0)
+    finally:
+        conn.close()
+
+
+def users_fingerprint() -> Tuple[Any, ...]:
+    """用户/积分变更的低成本指纹：单条聚合 SQL，面向万级 Key 不做全量对象构造。"""
+    init_db()
+    conn = _connect()
+    try:
+        u = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS mid, COALESCE(SUM(disabled), 0) AS d, "
+            "COALESCE(SUM(quota_daily), 0) AS q, COALESCE(SUM(credit_limited), 0) AS cl, "
+            "COALESCE(SUM(credits), 0) AS cr, COALESCE(MAX(last_used_at), 0) AS lu, "
+            "COALESCE(SUM(created_at), 0) AS ca, COALESCE(SUM(rotate_count), 0) AS rc, "
+            "COALESCE(SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END), 0) AS adm, "
+            "COALESCE(SUM(LENGTH(key_hint)), 0) AS kh "
+            "FROM users"
+        ).fetchone()
+        led = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(delta), 0) AS s FROM credit_ledger WHERE kind = 'topup' AND delta > 0"
+        ).fetchone()
+        # 名称摘要：捕捉同长度改名等任意名称变化，同时不构造用户对象
+        names = "\x1f".join((r["name"] or "") for r in conn.execute("SELECT name FROM users ORDER BY id"))
+        name_digest = hashlib.sha1(names.encode("utf-8", "replace")).hexdigest()[:16]
+        return (
+            int(u["c"] or 0), int(u["mid"] or 0), int(u["d"] or 0), int(u["q"] or 0), int(u["cl"] or 0),
+            int(u["cr"] or 0), round(float(u["lu"] or 0.0), 3), name_digest, int(u["ca"] or 0),
+            int(u["rc"] or 0), int(u["adm"] or 0), int(u["kh"] or 0),
+            int(led["c"] or 0), int(led["s"] or 0),
+        )
+    finally:
+        conn.close()
+
+
+def query_users(
+    q: str = "",
+    status: str = "all",
+    credit: str = "all",
+    sort: str = "newest",
+    page: int = 1,
+    page_size: int = 10,
+) -> Dict[str, Any]:
+    """Key 管理分页查询：服务端搜索（名称 / 密钥片段 / ID）、筛选、排序与全局统计。
+
+    仅对当前页用户聚合用量与累计充值，避免万级 Key 时全表构造对象；
+    全局统计走单独聚合 SQL，保证顶部统计始终反映全量数据。
+    """
+    init_db()
+    _ts, day, _hour = _now_parts()
+    q = (q or "").strip()[:120]
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = max(1, min(100, int(page_size or 10)))
+    except (TypeError, ValueError):
+        page_size = 10
+
+    where: List[str] = []
+    params: List[Any] = []
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        clauses = ["name LIKE ? ESCAPE '\\'", "key_hint LIKE ? ESCAPE '\\'", "key_prefix LIKE ? ESCAPE '\\'"]
+        params.extend([like, like, like])
+        raw_id = q[1:] if q.startswith("#") else q
+        if raw_id.isdigit():
+            clauses.append("id = ?")
+            params.append(int(raw_id))
+        where.append("(" + " OR ".join(clauses) + ")")
+    status_key = (status or "all").lower()
+    if status_key in ("active", "enabled"):
+        where.append("disabled = 0")
+    elif status_key in ("disabled", "off"):
+        where.append("disabled = 1")
+    credit_key = (credit or "all").lower()
+    if credit_key in ("limited", "on"):
+        where.append("credit_limited = 1")
+    elif credit_key in ("unlimited", "off"):
+        where.append("credit_limited = 0")
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
+    sort_key = (sort or "newest").lower()
+    if sort_key == "oldest":
+        order_sql = "id ASC"
+        order_params: List[Any] = []
+    elif sort_key == "name":
+        order_sql = "name COLLATE NOCASE ASC, id ASC"
+        order_params = []
+    elif sort_key == "last_used":
+        order_sql = "(last_used_at IS NULL) ASC, last_used_at DESC, id DESC"
+        order_params = []
+    elif sort_key == "today":
+        order_sql = (
+            "(SELECT COUNT(*) FROM usage_events e WHERE e.user_id = users.id AND e.day = ?) DESC, id DESC"
+        )
+        order_params = [day]
+    else:
+        sort_key = "newest"
+        order_sql = "id DESC"
+        order_params = []
+
+    conn = _connect()
+    try:
+        total = int(conn.execute("SELECT COUNT(*) AS c FROM users" + where_sql, params).fetchone()["c"] or 0)
+        pages = max(1, (total + page_size - 1) // page_size)
+        if page > pages:
+            page = pages
+        offset = (page - 1) * page_size
+        rows = conn.execute(
+            "SELECT * FROM users" + where_sql + " ORDER BY " + order_sql + " LIMIT ? OFFSET ?",
+            params + order_params + [page_size, offset],
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        today_map: Dict[int, sqlite3.Row] = {}
+        total_map: Dict[int, sqlite3.Row] = {}
+        credit_map: Dict[int, int] = {}
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            today_map = {
+                int(r["user_id"]): r
+                for r in conn.execute(
+                    "SELECT user_id, COUNT(*) AS c, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d "
+                    "FROM usage_events WHERE day = ? AND user_id IN (" + marks + ") GROUP BY user_id",
+                    [day] + ids,
+                )
+            }
+            total_map = {
+                int(r["user_id"]): r
+                for r in conn.execute(
+                    "SELECT user_id, COUNT(*) AS c, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d "
+                    "FROM usage_events WHERE user_id IN (" + marks + ") GROUP BY user_id",
+                    ids,
+                )
+            }
+            credit_map = {
+                int(r["user_id"]): int(r["s"] or 0)
+                for r in conn.execute(
+                    "SELECT user_id, COALESCE(SUM(delta), 0) AS s FROM credit_ledger "
+                    "WHERE kind = 'topup' AND delta > 0 AND user_id IN (" + marks + ") GROUP BY user_id",
+                    ids,
+                )
+            }
+
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            uid = int(row["id"])
+            t, a = today_map.get(uid), total_map.get(uid)
+            stats = {
+                "today": int(t["c"] or 0) if t else 0,
+                "today_done": int(t["d"] or 0) if t else 0,
+                "total": int(a["c"] or 0) if a else 0,
+                "total_done": int(a["d"] or 0) if a else 0,
+            }
+            items.append(_user_public(row, stats=stats, credit_total=credit_map.get(uid, 0)))
+
+        urow = conn.execute(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(disabled), 0) AS disabled, "
+            "COALESCE(SUM(credit_limited), 0) AS credit_limited, COALESCE(SUM(credits), 0) AS total_credits "
+            "FROM users"
+        ).fetchone()
+        trow = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS d "
+            "FROM usage_events WHERE day = ?",
+            (day,),
+        ).fetchone()
+        arow = conn.execute("SELECT COUNT(*) AS c FROM usage_events").fetchone()
+        total_users = int(urow["total"] or 0)
+        disabled_users = int(urow["disabled"] or 0)
+        stats = {
+            "total": total_users,
+            "active": total_users - disabled_users,
+            "disabled": disabled_users,
+            "credit_limited": int(urow["credit_limited"] or 0),
+            "today_requests": int(trow["c"] or 0),
+            "today_done": int(trow["d"] or 0),
+            "total_requests": int(arow["c"] or 0),
+            "total_credits": int(urow["total_credits"] or 0),
+        }
+        return {
+            "users": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "pages": pages,
+            "sort": sort_key,
+            "stats": stats,
+        }
     finally:
         conn.close()
 

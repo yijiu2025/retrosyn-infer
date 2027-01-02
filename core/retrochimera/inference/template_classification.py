@@ -22,8 +22,10 @@ class TemplateClassificationModel(RuleBasedRetrosynthesizer, ExternalBackwardRea
         super().__init__(*args, **kwargs)
         self.start_server(rulebase_dir=self.model_dir)
 
-        self.model = MCCModel.load_from_checkpoint(
-            get_unique_file_in_dir(self.model_dir, pattern="*.ckpt")
+        from retrochimera.utils.checkpoint import load_inference_model
+
+        self.model = load_inference_model(
+            MCCModel, get_unique_file_in_dir(self.model_dir, pattern="*.ckpt")
         )
         self.model.to(self.device)
         self.model.eval()

@@ -21,6 +21,7 @@ API 服务（`web/app.py`）只通过 HTTP 转接，自己**不再加载模型**
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -703,8 +704,184 @@ def extract_routes(graph, *, max_routes=5, required_materials=None):
     return routes, sorted(starting_materials), filtered_out
 
 
-def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=120.0,
-                     max_depth=3, max_heavy_atoms=10, value_fn="complexity",
+def _target_heavy_atom_count(smiles: str) -> int:
+    """目标分子的重原子数（用于自适应库存阈值；解析失败返回 0）。"""
+    try:
+        from rdkit import Chem
+
+        mol = Chem.MolFromSmiles(str(smiles or ""))
+        if mol is not None:
+            return int(mol.GetNumHeavyAtoms())
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def auto_max_heavy_atoms(target_heavy_atoms: int) -> int:
+    """按目标分子大小自适应「可购买原料」重原子阈值。
+
+    - 小分子（≤20 重原子）：沿用上游默认的 10；
+    - 更大的分子：取目标重原子数的 80%（上限 40）。
+
+    为什么需要自适应：默认阈值 10 对 50 重原子的大分子（如 PROTAC 类）过于苛刻——
+    模型最先预测出的前体往往仍有 30~50 个重原子，永远无法被判定为可购买原料，
+    只能继续向下拆，在几秒~几百秒的预算内几乎必然 0 路线。提高阈值后，几十个
+    重原子的关键中间体可作为路线终点，能稳定搜出 1~3 步路线，再用这些中间体
+    继续分段搜索即可。显式传入 `max_heavy_atoms`（1~40）仍然优先，不启用自适应。
+    """
+    try:
+        h = int(target_heavy_atoms or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if h <= 20:
+        return 10
+    return max(10, min(40, int(round(h * 0.8))))
+
+
+def diagnose_empty_search(
+    *,
+    target_heavy_atoms: int,
+    max_heavy_atoms: int,
+    max_heavy_atoms_source: str,
+    max_calls: int,
+    calls_used: int,
+    time_limit: float,
+    search_s: float,
+    max_depth: int,
+    stats: Optional[dict] = None,
+    filtered_out: int = 0,
+) -> dict:
+    """0 条路线时给出可操作的原因诊断与参数推荐（不会空手而归）。"""
+    stats = stats or {}
+    H = int(target_heavy_atoms or 0)
+    calls_used = int(calls_used or 0)
+    max_calls = int(max_calls or 0)
+    time_limit = float(time_limit or 0.0)
+    search_s = float(search_s or 0.0)
+    max_depth = int(max_depth or 0)
+    max_heavy_atoms = int(max_heavy_atoms or 0)
+    auto_heavy = auto_max_heavy_atoms(H)
+    reasons: list[dict] = []
+    suggestions: list[str] = []
+    rec: dict = {}
+
+    def add_reason(code: str, text: str) -> None:
+        reasons.append({"code": code, "text": text})
+
+    if int(filtered_out or 0) > 0:
+        add_reason(
+            "required_materials",
+            f"搜索找到了路线，但被「必需原料」条件过滤掉了 {int(filtered_out)} 条",
+        )
+        suggestions.append("放宽或清空 required_materials 后重试")
+
+    time_hit = time_limit > 0 and search_s >= max(1.0, time_limit - 1.0)
+    calls_hit = max_calls > 0 and calls_used >= max_calls - 1
+    inventory_tight = H > 0 and max_heavy_atoms < auto_heavy
+
+    if time_hit:
+        add_reason(
+            "time_limit",
+            f"已达到时间上限（{time_limit:g} 秒，实际搜索 {search_s:.1f} 秒），"
+            f"期间只完成了 {calls_used} 次模型调用（上限 {max_calls} 次）",
+        )
+        if time_limit >= 180:
+            new_time = min(600, max(180, int(round(time_limit * 2))))
+        else:
+            new_time = 180
+        if new_time > time_limit:
+            rec["time_limit"] = float(new_time)
+            suggestions.append(f"把时间上限提高到 {new_time} 秒")
+    if calls_hit:
+        add_reason("call_limit", f"已达到模型调用上限（{calls_used}/{max_calls} 次）")
+        new_calls = min(400, max(100, max_calls * 2))
+        rec["max_calls"] = int(new_calls)
+        suggestions.append(f"把调用上限提高到 {new_calls} 次")
+    if inventory_tight:
+        add_reason(
+            "inventory_too_small",
+            f"目标分子有 {H} 个重原子，而「原料重原子上限」只有 {max_heavy_atoms}："
+            f"模型预测出的较大前体（通常仍有几十个重原子）都无法被当作可购买原料，"
+            f"搜索只能继续向下拆分，预算内很难走到 ≤{max_heavy_atoms} 重原子的终点",
+        )
+        rec["max_heavy_atoms"] = int(auto_heavy)
+        suggestions.append(
+            f"把原料重原子上限提高到 {auto_heavy}（按目标大小自动推荐），"
+            f"允许几十个重原子的关键中间体作为原料"
+        )
+        if H >= 21 and max_depth < 3:
+            rec["max_depth"] = 3
+            suggestions.append("把最大深度提高到 3，保证 2~3 步的大分子断键路线能展开")
+        if time_limit > 0 and time_limit < 180 and "time_limit" not in rec:
+            rec["time_limit"] = 180.0
+            suggestions.append("把时间上限提高到 180 秒，给大分子多步展开留出预算")
+        if max_calls > 0 and max_calls < 60 and "max_calls" not in rec:
+            rec["max_calls"] = 60
+            suggestions.append("把调用上限提高到 60 次")
+        if max_depth <= 3:
+            new_depth = min(8, max(4, max_depth + 1))
+            suggestions.append(
+                f"若希望保留小原料阈值（≤{max_heavy_atoms}），需要同时把最大深度提高到 {new_depth} 以上、"
+                f"时间上限提高到 300 秒以上（大分子拆到小片段通常要 5 步以上）"
+            )
+    elif H >= 21 and max_depth < 3:
+        add_reason(
+            "depth_limit",
+            f"目标分子有 {H} 个重原子，但最大深度只有 {max_depth}："
+            f"大分子通常需要更多步才能形成完整路线",
+        )
+        rec["max_depth"] = 3
+        suggestions.append("把最大深度提高到 3")
+
+    if calls_used == 0 or (not stats.get("and_nodes") and not reasons):
+        add_reason(
+            "no_prediction",
+            "模型没有为该目标预测出可用的前体反应（可能超出模型覆盖范围，或立体化学/结构导致模板匹配失败）",
+        )
+        suggestions.append(
+            "先用「单步预测」确认该目标能否给出候选前体；如带立体化学，可尝试开启 remove_stereo_from_targets 后重试"
+        )
+    if bool(stats.get("target_in_inventory")) and not reasons:
+        add_reason(
+            "target_is_purchasable",
+            "目标本身已被判定为可购买原料，但搜索未展开出 0 步路线",
+        )
+        rec["expand_purchasable_target"] = True
+        suggestions.append("开启 expand_purchasable_target 或检查搜索预设后重试")
+    if not reasons:
+        add_reason(
+            "exhausted",
+            f"搜索在预算内结束（用时 {search_s:.1f} 秒、模型调用 {calls_used} 次、"
+            f"展开 {int(stats.get('expansions') or 0)} 个节点），但未形成完整路线树",
+        )
+        if H > 20:
+            suggestions.append("可尝试放宽原料重原子上限、提高最大深度/时间上限，或换用 balanced / mcts 预设")
+            if max_depth < 3:
+                rec["max_depth"] = 3
+            if time_limit > 0 and time_limit < 180:
+                rec["time_limit"] = 180.0
+            if max_calls > 0 and max_calls < 60:
+                rec["max_calls"] = 60
+
+    if max_heavy_atoms_source == "auto" and inventory_tight:
+        # 理论上不会发生（auto 值就是 auto_heavy），保留兜底提示
+        suggestions.append("已启用自动原料重原子阈值，仍失败时请提高时间上限或最大深度")
+
+    summary = "；".join(r["text"] for r in reasons)
+    if suggestions:
+        summary += "。建议：" + "；".join(suggestions[:2])
+    return {
+        "has_routes": False,
+        "summary": summary,
+        "reasons": reasons,
+        "suggestions": suggestions,
+        "recommended_params": rec,
+        "can_retry": bool(rec),
+    }
+
+
+def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=180.0,
+                     max_depth=3, max_heavy_atoms=0, value_fn="complexity",
                      purchasable=None, required_materials=None,
                      use_forward_filter=False, forward_top_k=5, forward_model=None,
                      algorithm="retro_star", save_graph=False, cli_results_dir=None,
@@ -746,7 +923,16 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
     max_calls = max(5, min(int(max_calls), 400))
     time_limit = max(10.0, min(float(time_limit), 600.0))
     max_depth = max(1, min(int(max_depth), 8))
-    max_heavy_atoms = max(1, min(int(max_heavy_atoms), 40))
+    # max_heavy_atoms: 0 / None / "auto" 表示按目标大小自适应（见 auto_max_heavy_atoms）；
+    # 显式传入 1~40 则按调用方给定值使用（兼容旧调用，不改变显式语义）。
+    _heavy_raw = max_heavy_atoms
+    if isinstance(_heavy_raw, str) and _heavy_raw.strip().lower() in ("", "auto", "0"):
+        _heavy_raw = 0
+    try:
+        max_heavy_atoms = int(_heavy_raw) if _heavy_raw is not None else 0
+    except (TypeError, ValueError):
+        max_heavy_atoms = 0
+    max_heavy_atoms = max(0, min(max_heavy_atoms, 40))
     forward_top_k = max(1, min(int(forward_top_k), 50))
     limit_iterations = max(1, min(int(limit_iterations), 10_000_000))
     limit_graph_nodes = max(1, min(int(limit_graph_nodes), 1_000_000_000))
@@ -775,6 +961,16 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
         from syntheseus.cli.search import remove_stereo_information
 
         smiles = remove_stereo_information(Molecule(smiles)).smiles
+
+    # ---- 可购买原料阈值：大分子自动放宽，避免默认 10 直接把所有大前体判成不可购买 ----
+    target_heavy_atoms = _target_heavy_atom_count(smiles)
+    if max_heavy_atoms <= 0:
+        max_heavy_atoms = auto_max_heavy_atoms(target_heavy_atoms)
+        max_heavy_atoms_source = "auto"
+    else:
+        max_heavy_atoms_source = "explicit"
+    if max_heavy_atoms <= 0:  # SMILES 解析失败等极端情况兜底
+        max_heavy_atoms = 10
 
     inventory = make_inventory(max_heavy_atoms, purchasable)
     # 本服务库存比对始终使用 canonical SMILES，等价于上游 canonicalize_inventory=True。
@@ -881,6 +1077,10 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
         "forward_filter": wrapped,
         "forward_top_k": forward_top_k if wrapped else None,
         "acceptance_rate": round(search_model.acceptance_rate, 4) if wrapped else None,
+        # 大分子自适应：实际生效的原料重原子上限及其来源（auto=按目标大小自动推荐，explicit=调用方指定）
+        "target_heavy_atoms": target_heavy_atoms,
+        "max_heavy_atoms": max_heavy_atoms,
+        "max_heavy_atoms_source": max_heavy_atoms_source,
         "stats": {
             "or_nodes": len(or_nodes),
             "and_nodes": len(and_nodes),
@@ -888,6 +1088,7 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
             "graph_type": graph_type,
             "expansions": len(and_nodes) + max(0, len(molset_nodes) - 1),
             "max_heavy_atoms": max_heavy_atoms,
+            "target_heavy_atoms": target_heavy_atoms,
             # 上游 stats.json 等价字段直接随响应返回，不写磁盘也能看到完整统计
             "index": 0,
             "smiles": smiles,
@@ -899,6 +1100,21 @@ def run_retro_search(model, *, smiles, max_routes=5, max_calls=60, time_limit=12
         },
         "search_seconds": round(search_s, 1),
     }
+
+    # 0 条路线时给出原因诊断与可执行推荐（前端展示 + 一键重试；API 调用方同样可读）
+    if not routes:
+        result["no_result"] = diagnose_empty_search(
+            target_heavy_atoms=target_heavy_atoms,
+            max_heavy_atoms=max_heavy_atoms,
+            max_heavy_atoms_source=max_heavy_atoms_source,
+            max_calls=max_calls,
+            calls_used=result["stats"]["rxn_model_calls_used"],
+            time_limit=time_limit,
+            search_s=search_s,
+            max_depth=max_depth,
+            stats=result["stats"],
+            filtered_out=filtered_out,
+        )
 
     # 可选落盘：默认关闭（模型服务只提供算力，不积累用户文件）。
     # 仅当管理员在 Web「设置」开启「保留 CLI 图文件」时写 stats.json / graph.pkl，
@@ -1048,6 +1264,10 @@ class ModelHost:
         #:   而不是拿「总耗时」直接套 —— 总耗时含前面阶段的时长，直接除会让
         #:   阶段一进来就跳一截（实测 model 阶段一进就 30%+）。
         self._stage_started_at = 0.0
+        #: 当前阶段的进度插值元数据（写入 state 文件，网关据此平滑推进，无需 worker 心跳线程）
+        self._phase_from = 0.0
+        self._phase_to = 0.0
+        self._phase_est = 0.0
         #: 实际推理设备（cuda:0 / mps / cpu）；MPS 自检失败后自动回退 CPU 并记录 cpu。
         self.device = ""
         #: 一旦 MPS 运行失败回退 CPU，后续重载都直接用 CPU，不再反复尝试 MPS。
@@ -1075,6 +1295,17 @@ class ModelHost:
                 "model": 8.0,
                 "rules": 42.0,
             }.get(name, self.progress)
+            self._phase_from = float(self.progress)
+            self._phase_to = {
+                "import": 8.0,
+                "model": 42.0,
+                "rules": 98.0,
+            }.get(name, self._phase_from)
+            self._phase_est = {
+                "import": 10.0,
+                "model": 28.0,
+                "rules": 60.0,
+            }.get(name, 0.0)
             self._stage_started_at = time.time()
             if on_phase:
                 try:
@@ -1288,12 +1519,19 @@ class ModelHost:
         else:
             # 阶段起点还没记（理论上 load() 第一个 _phase 就会记）—— 兜底用总耗时
             stage_elapsed = max(0.0, time.time() - self.started_at)
-        # 三段各自的预估时长（秒）与目标上界
-        if self.progress < 8.0:
-            lo, hi, est = 0.0, 8.0, 10.0
-        elif self.progress < 42.0:
-            lo, hi, est = 8.0, 42.0, 28.0
+        # 三段各自的预估时长（秒）与目标上界（优先用 _phase 记录的插值元数据）
+        lo, hi, est = float(self._phase_from), float(self._phase_to), float(self._phase_est)
+        if hi <= lo or est <= 0:
+            if self.progress < 8.0:
+                lo, hi, est = 0.0, 8.0, 10.0
+            elif self.progress < 42.0:
+                lo, hi, est = 8.0, 42.0, 28.0
+            else:
+                lo, hi, est = 42.0, 98.0, 60.0
+        # 预估时长内线性推进到阶段区间的 70%；超出预估后改为指数渐近（永不僵在阶段上限），
+        # 冷启动读盘慢于预估时进度条仍持续缓慢前进，不会卡在 42% 不动直到加载完成。
+        if stage_elapsed <= est:
+            frac = 0.7 * (stage_elapsed / max(est, 0.001))
         else:
-            lo, hi, est = 42.0, 98.0, 60.0
-        frac = min(1.0, stage_elapsed / max(est, 0.001))
+            frac = 1.0 - 0.3 * math.exp(-(stage_elapsed - est) / max(est * 0.6, 1.0))
         return min(hi, lo + (hi - lo) * frac)

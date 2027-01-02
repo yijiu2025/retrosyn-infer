@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import threading
@@ -60,7 +61,7 @@ def _boot_config_value(short_name: str) -> str:
 
 
 class ForwardHost:
-    def __init__(self, key: str, path: str) -> None:
+    def __init__(self, key: str, path: str, on_phase: Any = None) -> None:
         self.key = key
         self.path = path
         self.model: Any = None
@@ -70,19 +71,52 @@ class ForwardHost:
         self.progress = 0.0
         self.load_seconds = 0.0
         self.started_at = 0.0
+        self._stage_started_at = 0.0
+        self._phase_from = 0.0
+        self._phase_to = 0.0
+        self._phase_est = 0.0
+        self.on_phase = on_phase
         self._lock = threading.Lock()
         self._inference_lock = threading.Lock()
 
-    def load(self) -> None:
-        from retrochimera import ForwardChimeraDeNovoModel
+    def _begin_phase(self, text: str, lo: float, hi: float, est: float) -> None:
+        """记录阶段与插值区间（只改内存，不写文件）；阶段切换时通过 on_phase 写一次状态文件，
+        网关用 phase_from/to/est + phase_started_at 在两次写入之间平滑推进进度，无需心跳线程。"""
+        self.phase = text
+        self.progress = float(lo)
+        self._phase_from = float(lo)
+        self._phase_to = float(hi)
+        self._phase_est = float(est)
+        self._stage_started_at = time.time()
+        if self.on_phase:
+            try:
+                self.on_phase()
+            except Exception:  # noqa: BLE001
+                pass
 
+    def _progress_now(self) -> float:
+        if self.state == "ready":
+            return 100.0
+        if self.state != "loading" or not self.started_at:
+            return float(self.progress)
+        lo, hi, est = self._phase_from, self._phase_to, self._phase_est
+        if hi <= lo or est <= 0:
+            return float(self.progress)
+        base = self._stage_started_at or self.started_at
+        elapsed = max(0.0, time.time() - base)
+        if elapsed <= est:
+            frac = 0.7 * (elapsed / max(est, 0.001))
+        else:
+            frac = 1.0 - 0.3 * math.exp(-(elapsed - est) / max(est * 0.6, 1.0))
+        return min(hi, lo + (hi - lo) * frac)
+
+    def load(self) -> None:
         self.state = "loading"
         self.error = ""
         self.started_at = time.time()
-        self.phase = "导入正向模型依赖（retrochimera / torch）"
-        self.progress = 15.0
-        self.phase = f"加载正向模型权重：{os.path.basename(self.path)}"
-        self.progress = 88.0
+        self._begin_phase("导入正向模型依赖（retrochimera / torch）", 2.0, 28.0, 9.0)
+        from retrochimera import ForwardChimeraDeNovoModel
+
         # 防御：若 worker 以 pythonw 启动，把 loky 子进程解释器换成 python.exe
         try:
             from app.services.proc import fix_loky_executable
@@ -94,6 +128,7 @@ class ForwardHost:
         # 正向请求并发低，2 个进程足够且稳定（Web「设置 · 正向规范化子进程」可调整）。
         raw_canon = _boot_config_value("FORWARD_CANON_WORKERS")
         canon_workers = max(1, int(raw_canon or 2))
+        self._begin_phase(f"加载正向模型权重：{os.path.basename(self.path)}", 30.0, 92.0, 8.0)
         model = ForwardChimeraDeNovoModel(
             model_dir=self.path,
             canonicalization_processes=canon_workers,
@@ -101,6 +136,9 @@ class ForwardHost:
         self.model = model
         self.load_seconds = round(time.time() - self.started_at, 1)
         self.progress = 100.0
+        self._phase_from = 100.0
+        self._phase_to = 100.0
+        self._phase_est = 0.0
         self.phase = ""
         self.state = "ready"
 
@@ -112,23 +150,33 @@ class ForwardHost:
             self.progress = 0.0
             self.phase = ""
             self.load_seconds = 0.0
+            self.started_at = 0.0
+            self._stage_started_at = 0.0
+            self._phase_from = 0.0
+            self._phase_to = 0.0
+            self._phase_est = 0.0
         _release_cuda_if_oom(RuntimeError("out of memory"))
 
     def status(self) -> Dict[str, Any]:
+        prog = round(self._progress_now(), 1)
         return {
             "ok": True,
             "key": self.key,
             "state": self.state,
             "load_seconds": self.load_seconds,
             "phase": self.phase,
-            "progress": round(self.progress, 1),
+            "progress": prog,
+            "phase_from": round(self._phase_from, 1),
+            "phase_to": round(self._phase_to, 1),
+            "phase_est_s": self._phase_est,
+            "phase_started_at": self._stage_started_at,
             "error": self.error,
             "loaded": self.state == "ready" and self.model is not None,
             "forward": {
                 "key": self.key,
                 "state": self.state,
                 "load_seconds": self.load_seconds,
-                "progress": round(self.progress, 1),
+                "progress": prog,
                 "error": self.error,
                 "loaded": self.state == "ready" and self.model is not None,
             },
@@ -286,7 +334,7 @@ def main() -> None:
         raise SystemExit(f"正向模型目录不存在或不完整：{path}")
 
     writer = StateWriter(Path(args.state_file), args.forward, args.port)
-    host = ForwardHost(args.forward, path)
+    host = ForwardHost(args.forward, path, on_phase=lambda: writer.write(host.status()))
     writer.write({**host.status(), "state": "loading", "phase": "准备加载正向模型", "progress": 0.0})
     print(f"[forward {args.forward}] 开始加载（端口 {args.port}）…", flush=True)
     try:
@@ -297,6 +345,11 @@ def main() -> None:
         host.state = "failed"
         host.error = f"{type(exc).__name__}: {exc}"
         host.phase = ""
+        host._phase_from = 0.0  # noqa: SLF001
+        host._phase_to = 0.0  # noqa: SLF001
+        host._phase_est = 0.0  # noqa: SLF001
+        host._stage_started_at = 0.0  # noqa: SLF001
+        host.progress = 0.0
         writer.write({**host.status(), "traceback": traceback.format_exc()[-4000:]})
         print(f"[forward {args.forward}] ✕ 加载失败：{host.error}", flush=True)
         traceback.print_exc()

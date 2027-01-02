@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -41,6 +42,39 @@ def _atomic_write(path: Path, payload: Dict[str, Any]) -> None:
         os.replace(str(tmp), str(path))
     except OSError:
         pass
+
+
+def _smooth_loading_progress(sf: Dict[str, Any], now: float) -> float:
+    """把 worker 状态文件里的阶段进度锚点按阶段耗时平滑推进（0~99）。
+
+    worker 只在阶段切换时写一次状态文件（不额外起心跳线程：Windows 下加载阶段
+    进程内已有线程会让 spawn 规则子进程死锁）。状态文件同时写入阶段插值元数据
+    `phase_from / phase_to / phase_est_s / phase_started_at`，网关每 0.4s 读一次
+    并按经过时间推进，前端即可看到连续爬升的百分比。"""
+    try:
+        raw = float(sf.get("progress") or 0.0)
+    except (TypeError, ValueError):
+        raw = 0.0
+    if sf.get("state") != "loading":
+        return raw
+    try:
+        lo = float(sf.get("phase_from", raw) or 0.0)
+        hi = float(sf.get("phase_to", raw) or 0.0)
+        est = float(sf.get("phase_est_s", 0.0) or 0.0)
+        started = float(sf.get("phase_started_at", 0.0) or 0.0)
+        if started <= 0.0:
+            started = float(sf.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        return raw
+    if hi <= lo or est <= 0.0 or started <= 0.0:
+        return raw
+    elapsed = max(0.0, now - started)
+    if elapsed <= est:
+        frac = 0.7 * (elapsed / max(est, 0.001))
+    else:
+        frac = 1.0 - 0.3 * math.exp(-(elapsed - est) / max(est * 0.6, 1.0))
+    val = lo + (hi - lo) * frac
+    return max(raw, min(99.0, val))
 
 
 class _ModelSlot:
@@ -398,6 +432,11 @@ class ModelManager:
                     # Linux/macOS 独立进程组：卸载/取消时可一次终止 worker 及其规则子进程
                     start_new_session = True
                 log_fh = open(slot.log_file, "ab")
+                # 清理上一次加载遗留的 state 文件：新 worker 启动前若读到旧 ready/failed 会被误判
+                try:
+                    slot.state_file.unlink()
+                except OSError:
+                    pass
                 try:
                     proc = subprocess.Popen(
                         cmd,
@@ -445,14 +484,21 @@ class ModelManager:
                         if slot.state != "loading" or slot.pid != my_pid:
                             return slot.public(self._default_model(), self._preload_list())
                         if sf.get("model") == key or sf.get("state") in ("loading", "ready", "failed"):
+                            sf_state = sf.get("state")
                             slot.phase = sf.get("phase") or slot.phase
-                            slot.progress = float(sf.get("progress") or slot.progress)
+                            if sf_state == "loading":
+                                # 状态文件只在阶段切换时写一次；这里按阶段元数据平滑插值，
+                                # 让前端进度条/百分比/阶段文案持续前进（旧值不回退）
+                                smooth = _smooth_loading_progress(sf, time.time())
+                                slot.progress = max(slot.progress, smooth) if slot.progress < 100.0 else smooth
+                            else:
+                                slot.progress = float(sf.get("progress") or slot.progress)
                             # 规则子进程上报的真实进度（缓存读取字节 / 规则重建条数）优先于时间插值
                             rp = load_progress.read(key, slot.load_session)
-                            if rp and sf.get("state") == "loading":
+                            if rp and sf_state == "loading":
                                 real = 42.0 + 56.0 * float(rp.get("percent") or 0.0) / 100.0
                                 if real >= slot.progress:
-                                    slot.progress = real
+                                    slot.progress = min(98.0, real)
                                     slot.phase = rp.get("detail") or slot.phase
                             if isinstance(sf.get("forward"), dict):
                                 slot.forward = {**slot.forward, **sf["forward"]}

@@ -549,7 +549,7 @@ curl -X POST http://127.0.0.1:8001/ \
 ```
 
 - `preset`: `fast` (default, same as upstream CLI) / `balanced` / `broad` / `verified` / `mcts` / `pdvn`
-- Common params: `max_routes` (5) `max_calls` (60) `time_limit` (120 s) `max_depth` (3) `max_heavy_atoms` (10) `use_forward_filter` (false) `model` (pick among loaded models)
+- Common params: `max_routes` (5) `max_calls` (60) `time_limit` (180 s) `max_depth` (3) `max_heavy_atoms` (0 = auto, 10–40 by target size) `use_forward_filter` (false) `model` (pick among loaded models)
 
 ### 7.3 Standalone forward prediction (requires `forward_pistachio` loaded)
 

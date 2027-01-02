@@ -18,7 +18,7 @@ from app.services import store
 # (key, label, group, type, default, restart_required, description, secret)
 # key 为短名，落库为 `rs:<key>`；对应环境变量兼容名为 `RETROSIN_<key>`（仅供子进程透传，不要求用户设置）。
 SCHEMA: List[tuple] = [
-    ("HOST", "监听地址", "basic", "str", "127.0.0.1", True, "默认仅本机可访问；对外提供服务请置于 TLS 反向代理之后", False),
+    ("HOST", "监听地址", "basic", "str", "127.0.0.1", True, "127.0.0.1 仅本机可访问；改为 0.0.0.0 允许局域网内其他设备通过本机 IP 访问（需重启；若系统弹出防火墙提示请允许）", False),
     ("PORT", "服务端口", "basic", "int", 8001, True, "网关与本机管理后台端口（1~65535）", False),
     ("MODELS_DIR", "模型权重目录", "basic", "dir", "", True, "留空使用单文件夹内 models/；支持中文路径", False),
     ("AUTOSTART", "开机自启", "basic", "bool", True, False, "开启后开机/登录时自动启动本服务（Windows 写入当前用户启动文件夹、macOS 写 LaunchAgent、Linux 写 systemd 用户服务；均不要求管理员权限，容器内不适用），默认开启", False),
@@ -105,6 +105,22 @@ def _validate(name: str, value: Any) -> str:
     text = str(value if value is not None else "").strip()
     if len(text) > 400:
         raise AppError(f"{row[1]} 过长", 400, "INVALID_SETTING")
+    if name == "HOST":
+        import ipaddress
+        import re
+
+        if not text:
+            return "127.0.0.1"
+        if any(ch.isspace() for ch in text) or "://" in text or "/" in text:
+            raise AppError("监听地址只填 IP 或主机名（如 127.0.0.1、0.0.0.0），不要带 http:// 或端口", 400, "INVALID_SETTING")
+        try:
+            ipaddress.ip_address(text)
+        except Exception:
+            if text.lower() != "localhost" and not re.fullmatch(
+                r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)*", text
+            ):
+                raise AppError("监听地址格式不正确：请填写 127.0.0.1、0.0.0.0 或本机局域网 IP", 400, "INVALID_SETTING")
+        return text
     if kind in ("path", "dir"):
         if "\x00" in text or any(ch in text for ch in '<>"|?*'):
             raise AppError(f"{row[1]} 包含非法字符", 400, "INVALID_SETTING")

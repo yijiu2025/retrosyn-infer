@@ -549,7 +549,7 @@ curl -X POST http://127.0.0.1:8001/ \
 ```
 
 - `preset` 可选：`fast`（默认，等价上游 CLI）/ `balanced` / `broad` / `verified` / `mcts` / `pdvn`
-- 常用参数：`max_routes`(默认5) `max_calls`(60) `time_limit`(120s) `max_depth`(3) `max_heavy_atoms`(10) `use_forward_filter`(false) `model`（在已启动模型里指定）
+- 常用参数：`max_routes`(默认5) `max_calls`(60) `time_limit`(180s) `max_depth`(3) `max_heavy_atoms`(0=自动，按目标大小取 10~40) `use_forward_filter`(false) `model`（在已启动模型里指定）
 
 ### 7.3 独立正向预测（需先加载 `forward_pistachio`）
 

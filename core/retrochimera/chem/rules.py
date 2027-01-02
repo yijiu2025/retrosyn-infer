@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence, Union
 
@@ -21,14 +21,33 @@ lg.setLevel(RDLogger.ERROR)
 logger = get_logger(__name__)
 
 
+# 规则 SMARTS 懒编译：加载规则库时只保留字符串，第一次访问 `rule.rxn` 时才解析
+# 成 RDKit 反应对象。推理时一次预测只会用到 top-k 条规则，因此省掉了启动阶段对
+# 全部 14 万+ 条规则的串行解析（实测 ≈1.7 ms/条、约 4~5 分钟）与常驻内存。
+LAZY_RULE_COMPILE = True
+
+
 @dataclass
 class ReactionRule:
-    rxn: Rewrite
     smarts: str  # Reaction SMARTS
     rule_id: int  # ID for the rule (e.g. for template classification)
     rule_hash: Optional[str]  # Hash of the rule (useful for database lookup)
     name: Optional[str]  # Name of the rule, if available
     n_support: int = -1  # Number of times the rule appeared in the dataset it was extracted from
+    _rxn: Optional[Rewrite] = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def rxn(self) -> Rewrite:
+        """编译后的 RDKit 反应对象（按需编译并缓存在实例上）。"""
+        rxn = self._rxn
+        if rxn is None:
+            rxn = Rewrite.from_rdkit(self.smarts)
+            self._rxn = rxn
+        return rxn
+
+    @rxn.setter
+    def rxn(self, value: Rewrite) -> None:
+        self._rxn = value
 
 
 class RuleBase:
@@ -61,13 +80,14 @@ class RuleBase:
             rule_id = len(self.rules)
 
         rule = ReactionRule(
-            rxn=Rewrite.from_rdkit(smarts),
             smarts=smarts,
             rule_id=rule_id,
             rule_hash=rule_hash,
             name=name,
             n_support=n_support,
         )
+        if not LAZY_RULE_COMPILE:
+            rule.rxn = Rewrite.from_rdkit(smarts)
 
         self.rules[rule_id] = rule
 
@@ -102,7 +122,9 @@ class RuleBase:
         with open(output_dir / filename, mode="wt") as f:
             for rule in self.rules.values():
                 rule_dict = {
-                    key: value for (key, value) in dataclasses.asdict(rule).items() if key != "rxn"
+                    key: value
+                    for (key, value) in dataclasses.asdict(rule).items()
+                    if key not in ("rxn", "_rxn")
                 }
                 f.write(json.dumps(rule_dict) + "\n")
 

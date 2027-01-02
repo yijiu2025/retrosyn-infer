@@ -27,6 +27,7 @@ router = APIRouter(prefix="/admin/api", tags=["admin-views"], dependencies=[Depe
 _MAX_HISTORY = 128
 _HEARTBEAT_S = 15.0
 _SAMPLE_INTERVAL_S = 1.5
+_LOADING_SAMPLE_INTERVAL_S = 0.8  # 有模型加载中时加快采样，驱动 SSE 推送实时进度
 
 # 静默广播窗口：窗口内状态变化不推送给 SSE 订阅者，退出时吸收指纹。
 # 用于「谁请求、谁更新」的写操作（如批量充值），由发起方自行刷新当前视图。
@@ -148,6 +149,25 @@ def _query_str(request: Request, key: str, default: str = "") -> str:
     return (request.query_params.get(key) or default)[:120]
 
 
+def _users_view(r: Any, request: Request) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    q = _query_str(request, "q")
+    status = _query_str(request, "status", "all") or "all"
+    credit = _query_str(request, "credit", "all") or "all"
+    sort = _query_str(request, "sort", "newest") or "newest"
+    has_page = "page" in request.query_params or "page_size" in request.query_params
+    # 未携带分页/筛选时保留旧的全量返回，兼容外部直接调用 view/users
+    if not has_page and not q.strip() and status in ("all", "") and credit in ("all", "") and sort in ("newest", ""):
+        return r.list_users(), {}
+    return r.list_users(
+        q=q,
+        status=status,
+        credit=credit,
+        sort=sort,
+        page=_query_int(request, "page", 1, 1, 1000000),
+        page_size=_query_int(request, "page_size", 10, 1, 100),
+    ), {}
+
+
 def build_view(page: str, request: Request) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """返回 (data, extra)；data 与对应旧 REST 路由返回值逐字段一致。"""
     r = _admin_routes()
@@ -170,7 +190,7 @@ def build_view(page: str, request: Request) -> Tuple[Dict[str, Any], Dict[str, A
         "settings": lambda: (r.get_settings(), {}),
         "cloud": lambda: (r.cloud_status(), {}),
         "usage": lambda: (r.usage(_query_str(request, "period", "today") or "today"), {}),
-        "users": lambda: (r.list_users(), {}),
+        "users": lambda: _users_view(r, request),
         "about": lambda: (r.about(), {}),
         "update-notify": lambda: (r.update_notify(), {}),
     }
@@ -221,6 +241,64 @@ async def events(request: Request) -> StreamingResponse:
     )
 
 
+def _cloud_snapshot_fp() -> tuple:
+    """云端同步快照指纹：后台 cloud_sync 更新配额/积分/设备后触发 cloud SSE。"""
+    from app.services import store
+
+    kv = store.kv_all() or {}
+    snap = kv.get("cloud:sync")
+    snap = snap if isinstance(snap, dict) else {}
+
+    def _d(v):
+        return v if isinstance(v, dict) else {}
+
+    def _l(v):
+        return v if isinstance(v, list) else []
+
+    def _row(d, keys):
+        d = d if isinstance(d, dict) else {}
+        return tuple(d.get(k) for k in keys)
+
+    try:
+        synced_at = round(float(snap.get("synced_at") or 0), 2)
+    except Exception:  # noqa: BLE001
+        synced_at = 0.0
+
+    credits = _d(snap.get("credits"))
+    contrib = _d(snap.get("contribution"))
+    user = _d(kv.get("cloud:user"))
+    providers = tuple(
+        _row(p, ("publicId", "name", "status", "online", "sharedEnabled", "lastHeartbeatAt", "dailyUsed", "dailyJobLimit"))
+        for p in _l(contrib.get("providers")) if isinstance(p, dict)
+    )
+    devices = tuple(
+        _row(d, ("publicId", "name", "status", "online", "sharedEnabled", "directEnabled", "dailyUsed", "dailyJobLimit", "lastHeartbeatAt"))
+        for d in _l(kv.get("cloud:my_devices")) if isinstance(d, dict)
+    )
+    credit_recent = tuple(
+        _row(r, ("id", "publicId", "createdAt", "created_at", "credits", "delta", "balanceAfter", "note", "status"))
+        for r in _l(credits.get("recent"))[:10] if isinstance(r, dict)
+    )
+    contrib_recent = tuple(
+        _row(r, ("id", "publicId", "createdAt", "created_at", "credits", "delta", "note", "status"))
+        for r in _l(contrib.get("recent"))[:10] if isinstance(r, dict)
+    )
+    cfg_vals = tuple(sorted((str(k), str(v)) for k, v in _d(credits.get("configValues")).items()))
+    base_cost = tuple(sorted((str(k), str(v)) for k, v in _d(credits.get("baseCost")).items()))
+    return (
+        synced_at,
+        user.get("username"), user.get("name"), user.get("email"),
+        user.get("avatar") or user.get("avatarUrl") or user.get("avatar_url") or "",
+        credits.get("balance"), credits.get("earnBalance"), credits.get("purchasedBalance"),
+        credits.get("earnPerSec"), credits.get("dailyEarnCap"), credits.get("maxEarnPerJob"),
+        cfg_vals, base_cost, credit_recent,
+        contrib.get("credits"), contrib.get("done_jobs"), contrib.get("suspicious_jobs"), contrib.get("online_providers"),
+        tuple(str(x) for x in _l(contrib.get("shared_models"))), contrib_recent, providers, devices,
+        kv.get("cloud:last_error"), kv.get("cloud:auto_sync"), kv.get("cloud:node_public_id"),
+        kv.get("cloud:device_owner"), bool(kv.get("cloud:node_token")), bool(kv.get("cloud:anonymous_node_token")),
+    )
+
+
 def _fingerprint() -> Dict[str, Any]:
     """低成本状态指纹：仅读内存快照与轻量 SQLite 计数，不触发推理或网络请求。"""
     from app.services import job_manager, provider_agent, runtime_config, store
@@ -228,8 +306,15 @@ def _fingerprint() -> Dict[str, Any]:
     try:
         mgr = _admin_routes()._mgr()
         model_fp = tuple(
-            (m.get("key"), m.get("state"), round(float(m.get("progress") or 0), 1),
-             m.get("load_seconds"), m.get("error"))
+            (
+                m.get("key"),
+                m.get("state"),
+                round(float(m.get("progress") or 0), 1),
+                int(float(m.get("elapsed") or 0) or 0),
+                m.get("load_seconds"),
+                m.get("error"),
+                m.get("phase") or "",
+            )
             for m in mgr.status_list()
         )
         default_model = mgr.default_model()
@@ -251,13 +336,8 @@ def _fingerprint() -> Dict[str, Any]:
         provider_fp = ()
 
     try:
-        users_fp = tuple(
-            (
-                u.get("id"), u.get("disabled"), u.get("quotaDaily"),
-                u.get("creditLimited"), u.get("credits"), u.get("creditTotal"), u.get("lastUsedAt"),
-            )
-            for u in store.list_users()
-        )
+        # 轻量指纹：单条 SQL 聚合，避免每轮采样构造全量用户对象
+        users_fp = store.users_fingerprint()
         last_event = store.list_events(limit=1)
         event_id = last_event[0].get("id") if last_event else None
     except Exception:  # noqa: BLE001
@@ -268,18 +348,63 @@ def _fingerprint() -> Dict[str, Any]:
     except Exception:  # noqa: BLE001
         cfg_fp = ()
 
+    # 概览「设备资源」实时占用：device_info 自带 5s 缓存（GPU 15s 后台刷新），这里只按 UI 展示精度取整，
+    # 避免采样噪声每个周期都广播；内存 / 显存 / 磁盘占用变化时推送 overview 页刷新。
+    try:
+        from app.services import hardware
+
+        dev = hardware.device_info() or {}
+        mem = dev.get("memory") or {}
+        gpu = dev.get("gpu") or {}
+        disk = ((dev.get("disk") or {}).get("models") or {})
+        gpu_fp = None
+        if gpu:
+            gpu_fp = (
+                round(float(gpu.get("memory_used_mb") or 0) / 102.4) / 10.0,  # 0.1 GB 步进
+                int(round(float(gpu.get("utilization") or 0) / 5.0)) * 5,    # 5% 步进
+                int(round(float(gpu.get("temperature") or 0))),
+            )
+        hw_fp = (
+            int(round(float(mem.get("percent") or 0))),
+            round(float(mem.get("used_gb") or 0), 1),
+            gpu_fp,
+            round(float(disk.get("free_gb") or 0), 1),
+        )
+    except Exception:  # noqa: BLE001
+        hw_fp = ()
+
+    # 今日请求统计 / 用量页：一次聚合 SQL 的低成本指纹，新请求写入后立即推送
+    try:
+        usage_fp = store.usage_fingerprint_today()
+    except Exception:  # noqa: BLE001
+        usage_fp = ()
+
+    try:
+        cloud_fp = _cloud_snapshot_fp()
+    except Exception:  # noqa: BLE001
+        cloud_fp = ()
+
     return {
-        "overview": (model_fp, default_model, queue_fp, provider_fp, users_fp, event_id, cfg_fp),
+        "overview": (model_fp, default_model, queue_fp, provider_fp, users_fp, event_id, cfg_fp, hw_fp, usage_fp),
         "models": (model_fp, default_model, cfg_fp),
         "provider": provider_fp,
         "jobs": (queue_fp, event_id),
         "logs": (event_id,),
         "debug": (model_fp, queue_fp),
         "settings": (cfg_fp,),
-        "cloud": (event_id, cfg_fp),
+        "cloud": (event_id, cfg_fp, cloud_fp),
         "users": (users_fp,),
-        "usage": (users_fp, event_id),
+        "usage": (users_fp, event_id, usage_fp),
     }
+
+
+def _models_loading(cur: Dict[str, Any]) -> bool:
+    """指纹快照中是否有模型处于 loading（用于缩短采样间隔）。"""
+    try:
+        model_fp = (cur.get("models") or ((),))[0]
+        return any(len(row) > 1 and row[1] == "loading" for row in model_fp)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def start_view_clock() -> None:
@@ -291,7 +416,9 @@ def start_view_clock() -> None:
         _CLOCK_PREV = {}
 
     def _run() -> None:
+        global _CLOCK_PREV  # 少了这句时 _CLOCK_PREV 会被当成 _run 的局部变量 → UnboundLocalError 被 except 吞掉，时钟线程空转
         while True:
+            cur: Dict[str, Any] = {}
             try:
                 cur = _fingerprint()
                 with _CLOCK_LOCK:
@@ -304,6 +431,6 @@ def start_view_clock() -> None:
                         bus.bump(*changed)
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(_SAMPLE_INTERVAL_S)
+            time.sleep(_LOADING_SAMPLE_INTERVAL_S if _models_loading(cur) else _SAMPLE_INTERVAL_S)
 
     threading.Thread(target=_run, name="view-bus-clock", daemon=True).start()

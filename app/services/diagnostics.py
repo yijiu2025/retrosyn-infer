@@ -48,13 +48,21 @@ _lock = threading.Lock()
 _recent: Dict[str, float] = {}
 
 
+_device_code_cache: Dict[str, str] = {}
+
+
 def device_code() -> str:
-    """每台设备永久唯一码，首次调用生成并持久化到本机 SQLite。"""
+    """每台设备永久唯一码，首次调用生成并持久化到本机 SQLite（进程内缓存，避免每次查询都读库）。"""
+    cached = _device_code_cache.get("value")
+    if cached:
+        return cached
     existing = store.kv_get("diag:device_code", "")
     if isinstance(existing, str) and existing.startswith("RS-"):
+        _device_code_cache["value"] = existing
         return existing
     fresh = "RS-" + "-".join(secrets.token_hex(4).upper() for _ in range(3))
     store.kv_set("diag:device_code", fresh)
+    _device_code_cache["value"] = fresh
     return fresh
 
 

@@ -144,6 +144,12 @@ def install() -> bool:
         from retrochimera.chem import rules as rules_mod
     except Exception:
         return False
+    if getattr(rules_mod, "LAZY_RULE_COMPILE", False):
+        # 规则已改为按需懒编译（启动只读 JSON），不再需要解析缓存补丁，
+        # 也不再生成/读取数百 MB 的 pickle 缓存文件。
+        _INSTALLED = True
+        print("[rule-cache] 规则库已启用懒编译，跳过解析缓存", flush=True)
+        return True
 
     orig_from_rdkit: Callable[[str], Any] = rw_mod.Rewrite.from_rdkit
     orig_load = rules_mod.RuleBase.load_from_file

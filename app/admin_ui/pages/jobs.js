@@ -11,7 +11,11 @@ export async function load() {
   state.data.jobs = data;
   renderIfChanged('jobs', data);
 }
-export const silent = load;
+export async function silent() {
+  const q = state.jobsFilter;
+  const data = await api('/admin/api/jobs?status=' + encodeURIComponent(q.status) + '&kind=' + encodeURIComponent(q.kind) + '&source=' + encodeURIComponent(q.source));
+  return state.page === 'jobs' ? data : null;
+}
 
 function detailHtml(d) {
   const rows = [
@@ -42,12 +46,12 @@ export function paint() {
     let actions = '';
     if (j.status === 'queued' || j.status === 'running') actions += '<button class="btn sm danger" data-jact="cancel" data-id="' + esc(j.job_id) + '">取消</button> ';
     actions += '<button class="btn sm" data-jact="detail" data-id="' + esc(j.job_id) + '">详情</button>';
-    return '<tr><td class="mono small">' + esc(j.job_id) + '</td><td>' + esc(j.kind) + '</td><td>' + esc(j.model) + '</td>' +
-      '<td>' + sourcePill(j.source) + '</td><td>' + jobPill(j.status) + '</td>' +
-      '<td class="small muted">' + esc(progress.phase || '') + ' ' + (j.status === 'running' ? num(progress.elapsed_s).toFixed(0) + 's' : '') + '</td>' +
-      '<td class="num small">' + (j.finished_at && j.started_at ? fmtMs((j.finished_at - j.started_at) * 1000) : '—') + '</td>' +
-      '<td class="num small">' + (j.load_seconds ? fmtDuration(j.load_seconds) : '—') + '</td>' +
-      '<td class="small muted">' + fmtTime(j.created_at) + '</td><td class="nowrap">' + actions + '</td></tr>';
+    return '<tr><td class="mono small cell-main">' + esc(j.job_id) + '</td><td data-label="类型">' + esc(j.kind) + '</td><td data-label="模型">' + esc(j.model) + '</td>' +
+      '<td data-label="来源">' + sourcePill(j.source) + '</td><td data-label="状态">' + jobPill(j.status) + '</td>' +
+      '<td class="small muted" data-label="进度">' + esc(progress.phase || '') + ' ' + (j.status === 'running' ? num(progress.elapsed_s).toFixed(0) + 's' : '') + '</td>' +
+      '<td class="num small" data-label="调用耗时">' + (j.finished_at && j.started_at ? fmtMs((j.finished_at - j.started_at) * 1000) : '—') + '</td>' +
+      '<td class="num small" data-label="启动耗时">' + (j.load_seconds ? fmtDuration(j.load_seconds) : '—') + '</td>' +
+      '<td class="small muted" data-label="创建时间">' + fmtTime(j.created_at) + '</td><td class="nowrap cell-actions">' + actions + '</td></tr>';
   }).join('') : '<tr><td colspan="10"><div class="empty">暂无作业</div></td></tr>';
 
   const html = '<div class="card"><div class="card-head"><h3 class="card-title">任务队列</h3><div class="btn-row">' +
@@ -59,7 +63,7 @@ export function paint() {
     '<select id="jbSource" class="w-source" title="sync=同步调用 / api=异步作业 / community=社区任务 / admin=调试调用"><option value="">全部来源</option>' + ['sync', 'api', 'community', 'admin'].map(s =>
       '<option value="' + s + '" ' + (f.source === s ? 'selected' : '') + '>' + esc(SOURCE_LABEL[s] || s) + '</option>').join('') + '</select>' +
     '<button class="btn sm" id="jbApply">筛选</button></div></div>' +
-    '<div class="table-wrap"><table class="tbl"><thead><tr><th>Job ID</th><th>类型</th><th>模型</th><th>来源</th><th>状态</th><th>进度</th><th class="num">调用耗时</th><th class="num">启动耗时</th><th>创建时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+    '<div class="table-wrap"><table class="tbl resp"><thead><tr><th>Job ID</th><th>类型</th><th>模型</th><th>来源</th><th>状态</th><th>进度</th><th class="num">调用耗时</th><th class="num">启动耗时</th><th>创建时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 
   // 仅筛选条件变化才重建整卡；否则只局部更新 tbody 与计数，避免打断下拉/按钮
   if (state._jobsFiltersKey !== qs) {

@@ -2,6 +2,7 @@
 import { $, $$, esc, icon, toast, openModal, closeModal, setModalCloseHook, copyText, fillBaseUrl, SNIPPET_TITLES } from './util.js';
 import { api, getToken, setToken, showGate, hideGate, isGateSetup } from './api.js';
 import { state, setPages, navigate, refreshCloudStatus, updateCloudTopbar, updateCloudNotice, installPointerGuards } from './state.js';
+import { initNav } from './nav.js';
 import { checkUpdate, showUpdateModal, startUpdateNotify, initUpdateNotice } from './update.js';
 import * as overview from '../pages/overview.js';
 import * as usage from '../pages/usage.js';
@@ -104,7 +105,10 @@ function showDefaultKeyModal(key) {
 }
 
 function bindEvents() {
-  $$('.nav-item').forEach(el => el.addEventListener('click', () => navigate(el.getAttribute('data-page'))));
+  $$('.nav-item').forEach(el => el.addEventListener('click', e => {
+    if (el.tagName === 'A') e.preventDefault();
+    navigate(el.getAttribute('data-page'));
+  }));
   $('#btnRefresh').addEventListener('click', () => navigate(state.page));
   $('#btnUpdate').addEventListener('click', async () => {
     const info = await checkUpdate(true);
@@ -161,9 +165,11 @@ function bindEvents() {
     const nav = e.target.closest('[data-nav]');
     if (nav) {
       closeModal();
-      // 支持带标签页的跳转（如 data-nav="settings" data-settings-tab="env" → 设置·运行环境）
+      // 支持带标签页/定位字段的跳转（如 data-nav="settings" data-settings-tab="env" → 设置·运行环境）
       const tab = nav.getAttribute('data-settings-tab');
       if (tab) state.settingsTab = tab;
+      const focus = nav.getAttribute('data-settings-focus');
+      if (focus) state.settingsFocus = focus;
       navigate(nav.getAttribute('data-nav'));
       return;
     }
@@ -222,4 +228,6 @@ async function boot() {
   navigate(state.page);
 }
 
+// 模块脚本在 DOM 解析完成后立即执行：先恢复导航折叠状态，避免首帧闪动
+initNav();
 document.addEventListener('DOMContentLoaded', boot);

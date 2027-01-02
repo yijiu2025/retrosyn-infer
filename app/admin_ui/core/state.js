@@ -1,10 +1,12 @@
 /* 全局状态、页面调度、签名去重与自动刷新 */
-import { $, $$, esc, loadingLabel, toast, icon } from './util.js';
+import { $, $$, esc, loadingLabel, loadingMeta, toast, icon } from './util.js';
 import { api, getToken, showGate, VIEW_BUNDLE_ENABLED } from './api.js';
 import { startViewBundle } from './view-bundle.js';
 import { PAGE_TITLES, statePill } from './ui.js';
+import { revealNavGroup } from './nav.js';
 
 const SAFETY_POLL_MS = 60000;  // SSE 活跃时的兜底轮询间隔（防事件流长时间静默）
+const ACCOUNT_POLL_MS = 5000;  // 账号与同步页：云端快照（配额 / 积分 / 同步时间）变化较快，保留 5s 主动轮询兜底
 
 /* 提醒条「单列 / 横排」判定阈值（与 admin.css 的 @container toparea 保持一致）：
  * 主区宽度 < 880px（标题 + 说明 + 两个按钮 + 关闭一行放不下）时切到单列排布；
@@ -44,14 +46,27 @@ export const state = {
 let pages = {};
 export function setPages(map) { pages = map; }
 
+let timerKey = 0;
 export function clearTimer() {
+  timerKey += 1;
   if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+}
+/** 用唯一代号武装计时器：任何旧链（换页、SSE 触发、手动刷新）都会被自动作废。 */
+function armTimer(fn, ms) {
+  clearTimer();
+  const key = timerKey;
+  state.timer = setTimeout(() => { state.timer = null; if (key === timerKey) fn(); }, ms);
 }
 function sigOf(data) { try { return JSON.stringify(data); } catch (e) { return ''; } }
 export function canPaint() {
   if (state.pointer.down || Date.now() - state.pointer.lastUp < 450) return false;
   const active = document.activeElement;
-  if (active && active !== document.body && $('#content').contains(active) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)) return false;
+  if (active && active !== document.body && $('#content').contains(active) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)) {
+    // 模型页：焦点在配置卡内时仍允许刷新模型表/硬件（renderConfig 会跳过脏表单或焦点中的配置卡），
+    // 避免模型加载完成/进度变化被卡在 pendingPaint，直到用户移开焦点才更新。
+    if (state.page === 'models' && active.closest && active.closest('#mdCfgCard')) return true;
+    return false;
+  }
   return true;
 }
 // 用 WeakMap 保存上次 HTML 原文：精确比对（无 32 位哈希碰撞），省去每次轮询的 FNV 逐字符计算
@@ -77,7 +92,7 @@ export function patchLiveProgress(data) {
     const tr = $('#ovModelPool tr[data-live-key="' + byKey + '"]');
     if (tr) {
       const bar = $('progress', tr);
-      if (bar && m.state === 'loading') bar.value = Math.max(3, Math.min(100, num(m.progress)));
+      if (bar && m.state === 'loading') bar.value = Math.max(0, Math.min(100, num(m.progress)));
       const ph = $('.live-phase', tr);
       if (ph && m.state === 'loading') ph.textContent = loadingLabel(m);
       const pill = $('.live-pill', tr);
@@ -88,9 +103,18 @@ export function patchLiveProgress(data) {
     const row = $('#mdTbl tr[data-live-key="' + byKey + '"]');
     if (row) {
       const rbar = $('progress.md-prog', row);
-      if (rbar && m.state === 'loading') rbar.value = Math.max(3, Math.min(100, num(m.progress)));
+      if (rbar && m.state === 'loading') rbar.value = Math.max(0, Math.min(100, num(m.progress)));
       const rph = $('.live-phase', row);
-      if (rph && m.state === 'loading') rph.textContent = loadingLabel(m);
+      if (rph && m.state === 'loading') {
+        const rn = $('.live-phase-name', rph), rm = $('.live-phase-meta', rph);
+        if (rn && rm) {
+          rn.textContent = m.phase || '加载中';
+          rm.textContent = loadingMeta(m);
+          rph.title = loadingLabel(m);
+        } else {
+          rph.textContent = loadingLabel(m);
+        }
+      }
     }
   });
 }
@@ -126,7 +150,12 @@ export function navigate(page) {
   state.page = page;
   state.nav.page = page;
   localStorage.setItem('rs_admin_page', page);
-  $$('.nav-item').forEach(el => el.classList.toggle('active', el.getAttribute('data-page') === page));
+  $$('.nav-item').forEach(el => {
+    const on = el.getAttribute('data-page') === page;
+    el.classList.toggle('active', on);
+    if (on) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+  });
+  revealNavGroup(page);
   $('#pageTitle').textContent = PAGE_TITLES[page] || page;
   if (changed) {
     clearTimer();
@@ -180,58 +209,85 @@ export async function loadPage() {
   }
   scheduleRefresh(page);
 }
+function anyModelLoading(page) {
+  const d = state.data[page];
+  if (!d) return false;
+  const m = d.models;
+  const arr = Array.isArray(m) ? m : (m && Array.isArray(m.models) ? m.models : null);
+  return !!(arr && arr.some(x => x && x.state === 'loading'));
+}
+function refreshInterval(page) {
+  if (page === 'account') return ACCOUNT_POLL_MS;
+  const loading = anyModelLoading(page);
+  // SSE 活跃时仍保留兜底轮询：无模型加载时 60s 安全兜底；有模型加载中时缩短到 1.2s，
+  // 即使事件流延迟/断开，进度条与已用时间也会持续刷新
+  if (VIEW_BUNDLE_ENABLED) return loading ? 1200 : SAFETY_POLL_MS;
+  return page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (loading ? 1200 : 5000));
+}
 function scheduleRefresh(page) {
   if (state.logsPaused && page === 'logs') return;
-  const live = ['overview', 'models', 'provider', 'jobs', 'logs', 'debug'];
-  if (!live.includes(page)) return;
-  const anyLoading = ((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading');
-  const interval = VIEW_BUNDLE_ENABLED ? SAFETY_POLL_MS : (page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000)));
-  state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
+  if (!VIEW_PAGES[page]) return;
+  armTimer(() => { if (state.page === page && !document.hidden) silentRefresh(); }, refreshInterval(page));
 }
-const VIEW_PAGES = { overview: 1, models: 1, provider: 1, jobs: 1, logs: 1, debug: 1 };
+const VIEW_PAGES = { overview: 1, usage: 1, models: 1, provider: 1, jobs: 1, logs: 1, debug: 1, account: 1 };
 function onViewChange(evt) {
   if (document.hidden || state.switching) return;
   const page = state.page;
   const changed = evt.pages || ['*'];
-  if (!changed.includes('*') && !changed.includes(page)) return;
+  // cloud 事件代表云端同步快照更新，账号与同步页直接消费该事件静默刷新
+  const hit = changed.includes('*') || changed.includes(page) || (page === 'account' && changed.includes('cloud'));
+  if (!hit) return;
   if (!VIEW_PAGES[page] || typeof pages[page]?.silent !== 'function') {
-    // 非订阅页（如设置 / 账号）：标记签名失效，切回时重绘
+    // 非订阅页（如设置）：标记签名失效，切回时重绘
     state.sig[page] = '';
     return;
   }
   silentRefresh();
 }
+
+let silentRunning = false;
+let silentAgain = false;
+
 export async function silentRefresh() {
+  if (silentRunning) { silentAgain = true; return; }
   const page = state.page;
   const fn = pages[page];
   if (!fn || !fn.silent) return;
-  const anyLoading = ((state.data[page] && state.data[page].models) || []).some(m => m.state === 'loading');
-  const interval = VIEW_BUNDLE_ENABLED ? SAFETY_POLL_MS : (page === 'logs' ? 8000 : (page === 'debug' ? 6000 : (anyLoading ? 1200 : 5000)));
+  if (state.logsPaused && page === 'logs') return;
+  silentRunning = true;
+  clearTimer();
+  const interval = refreshInterval(page);
   const seq = (state.reqSeq[page] || 0) + 1;
   state.reqSeq[page] = seq;
+  let nextMs = interval;
+  let stale = false;
   try {
     const data = await fn.silent();
-    if (!data || seq !== state.reqSeq[page] || state.page !== page) return;
-    state.pollFails = 0;
-    state.data[page] = data;
-    notifyLoadTransitions(data);
-    const sig = sigOf(data);
-    if (sig !== state.sig[page]) {
-      if (canPaint()) { state.sig[page] = sig; state.pendingPaint = false; paintData(page, data); }
-      else { patchLiveProgress(data); state.pendingPaint = true; }
-    }
-    if (!(state.logsPaused && page === 'logs')) {
-      state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, interval);
+    stale = state.page !== page || seq !== state.reqSeq[page];
+    if (!stale) {
+      state.pollFails = 0;
+      // silent() 必须返回最新数据；即使数据没变化也要继续武装下一次（兜底轮询链不能断）
+      if (data) {
+        state.data[page] = data;
+        notifyLoadTransitions(data);
+        const sig = sigOf(data);
+        if (sig !== state.sig[page]) {
+          if (canPaint()) { state.sig[page] = sig; state.pendingPaint = false; paintData(page, data); }
+          else { patchLiveProgress(data); state.pendingPaint = true; }
+        }
+      }
     }
   } catch (e) {
     state.pollFails += 1;
     console.warn('静默刷新失败', page, e);
     // 连续失败时指数退避（最高 15s），避免离线或服务重启期间持续打请求
-    const backoff = state.pollFails >= 3 ? Math.min(15000, interval * Math.pow(2, Math.min(3, state.pollFails - 2))) : interval;
-    if (!(state.logsPaused && page === 'logs')) {
-      state.timer = setTimeout(() => { if (state.page === page && !document.hidden) silentRefresh(); }, backoff);
-    }
+    nextMs = state.pollFails >= 3 ? Math.min(15000, interval * Math.pow(2, Math.min(3, state.pollFails - 2))) : interval;
+  } finally {
+    silentRunning = false;
   }
+  if (stale) return;
+  if (silentAgain) { silentAgain = false; silentRefresh(); return; }
+  armTimer(() => { if (state.page === page && !document.hidden) silentRefresh(); }, nextMs);
 }
 
 export function updateTopbar(ov) {
@@ -334,7 +390,7 @@ bindCloudNoticeLayout();
 // 标签页重新可见时立即补一次刷新，不必等退避计时器走完
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
-  if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  clearTimer();
   state.pollFails = 0;
   silentRefresh();
 });

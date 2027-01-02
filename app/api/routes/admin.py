@@ -22,6 +22,7 @@ from app.services import (
     auth as admin_auth,
     boot_config,
     catalog,
+    chem_toolkit,
     cloud_sync,
     endpoint_discovery,
     event_log,
@@ -39,6 +40,11 @@ from app.services import (
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"], dependencies=[Depends(admin_guard)])
+
+# 进程实际监听地址（导入时快照）：修改 HOST/PORT 需重启才真正生效，
+# 避免「已保存未重启」时概览/接口文档误报当前可用地址。
+_PROCESS_LISTEN_HOST = config.gateway_host()
+_PROCESS_LISTEN_PORT = config.gateway_port()
 
 
 def _mgr():
@@ -61,7 +67,7 @@ def auth_status(request: Request) -> dict:
     try:
         token = _admin_credential(request)
         if token and admin_auth.verify_credential(token):
-            out["keys_count"] = len(store.list_users())
+            out["keys_count"] = store.count_users()
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -74,7 +80,7 @@ def auth_setup(body: Dict[str, Any]) -> dict:
         raise AppError("管理密码已设置，请使用登录或修改密码接口", 409, "ALREADY_SETUP")
     token = admin_auth.set_password((body or {}).get("password") or "")
     default_key = None
-    if not store.list_users():
+    if not store.count_users():
         created = store.create_user("本地前端接入", "user", 0)
         default_key = created["key"]
         event_log.log_event("info", "admin", "初始化管理密码并创建默认 API Key：本地前端接入")
@@ -123,13 +129,15 @@ def overview(request: Request) -> dict:
     usage = store.usage_summary("today")
     week = store.usage_summary("7d")
     provider = provider_agent.agent.snapshot()
-    users = store.list_users()
-    enabled_users = [u for u in users if not u["disabled"]]
+    # 万级 Key 场景：只取前 8 个 Key 明细 + 全量聚合统计，不再加载全部用户对象
+    users_page = store.query_users(page=1, page_size=8, sort="oldest")
+    users_stats = users_page["stats"]
     try:
         queue = job_manager.jobs.queue_snapshot()
     except Exception:  # noqa: BLE001
         queue = {"queued": 0, "running": 0}
     rec = hardware.recommendations(state_by_key={s.spec.key: s.state for s in mgr.slots.values()})
+    net = runtime_info.access_urls(_PROCESS_LISTEN_PORT, _PROCESS_LISTEN_HOST)
 
     return {
         "ok": True,
@@ -137,9 +145,13 @@ def overview(request: Request) -> dict:
             "name": "retrosyn-infer",
             "version": config.VERSION,
             "protocol_version": config.PROTOCOL_VERSION,
-            "host": config.gateway_host(),
-            "port": config.gateway_port(),
+            "host": _PROCESS_LISTEN_HOST,
+            "port": _PROCESS_LISTEN_PORT,
             "base_url": _base_url(request),
+            "access_urls": net["urls"],
+            "lan_urls": net["lan_urls"],
+            "listen_host": net["listen_host"],
+            "lan_enabled": net["lan_enabled"],
             "started_at": getattr(mgr, "_gateway_started_at", None),
             "auth_required": bool(runtime_config.get("api_key_required")),
             "admin_token_required": admin_auth.password_configured(),
@@ -162,14 +174,14 @@ def overview(request: Request) -> dict:
         },
         "queue": queue,
         "access": {
-            "users": len(users),
-            "active_users": len(enabled_users),
-            "today_requests": sum(u["todayCount"] for u in users),
+            "users": int(users_stats.get("total") or 0),
+            "active_users": int(users_stats.get("active") or 0),
+            "today_requests": int(users_stats.get("today_requests") or 0),
             "keys": [
                 {"id": u["id"], "name": u["name"], "hint": u["keyHint"], "role": u["role"], "disabled": u["disabled"], "today": u["todayCount"], "credits": int(u.get("credits") or 0)}
-                for u in users[:8]
+                for u in users_page["users"]
             ],
-            "total_credits": sum(int(u.get("credits") or 0) for u in users),
+            "total_credits": int(users_stats.get("total_credits") or 0),
         },
         "system": {"memory": runtime_info.memory_info(), "gpu": runtime_info.gpu_info(), "cpu_count": runtime_info.cpu_count()},
         "hardware": rec["device"],
@@ -192,8 +204,9 @@ def usage(period: str = "today") -> dict:
     if period not in ("hour", "today", "7d", "30d"):
         raise AppError("period 仅支持 hour / today / 7d / 30d", 400, "BAD_PERIOD")
     data = store.usage_summary(period)
-    users = store.list_users()
-    user_by_id = {u["id"]: u for u in users}
+    # 万级 Key 场景：不再加载全量用户；by_user 明细与全量计数来自聚合结果
+    page_users = store.query_users(page=1, page_size=100, sort="last_used")["users"]
+    user_by_id = {u["id"]: u for u in page_users}
     # 把用户用量条（含没有请求的 key，方便看配额占用）
     for row in data["by_user"]:
         uid = row.get("user_id")
@@ -203,7 +216,8 @@ def usage(period: str = "today") -> dict:
             row["today"] = u["todayCount"]
             row["hint"] = u["keyHint"]
             row["disabled"] = u["disabled"]
-    # Key 维度使用次数（含 0 次调用的 Key，便于核对）
+    period_count_by_user = {r.get("user_id"): r["count"] for r in data["by_user"] if r.get("user_id")}
+    # Key 维度使用次数（最多返回 100 个，按今日用量优先；全量请到 Key 管理搜索）
     by_key = [
         {
             "id": u["id"],
@@ -211,15 +225,15 @@ def usage(period: str = "today") -> dict:
             "hint": u["keyHint"],
             "disabled": u["disabled"],
             "quota_daily": u["quotaDaily"],
-            "period_count": next((r["count"] for r in data["by_user"] if r.get("user_id") == u["id"]), 0),
+            "period_count": period_count_by_user.get(u["id"], 0),
             "today_count": u["todayCount"],
             "total_count": u["totalCount"],
             "total_done": u["totalDone"],
             "last_used_at": u["lastUsedAt"],
         }
-        for u in users
+        for u in page_users
     ]
-    return {"ok": True, **data, "by_key": by_key, "users": [{**u} for u in users]}
+    return {"ok": True, **data, "by_key": by_key, "by_key_total": store.count_users(), "users": [{**u} for u in page_users]}
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +522,7 @@ _SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "preload_models": {"label": "启动时预加载", "desc": "网关启动时自动加载的模型（all=全部已安装，none=不预加载）", "group": "model", "type": "multi"},
     "lazy_load": {"label": "懒加载", "desc": "开启后：请求未启动但已安装且硬件可运行的模型时，入队后自动加载再执行；关闭后：请求未启动模型直接报错，且空闲卸载同步关闭", "group": "model", "type": "bool"},
     "max_resident": {"label": "最大常驻逆合成模型数", "desc": "默认 3（三个逆合成模型可同时常驻，独立正向进程不占名额）；四模型同时驻留仍需内存/显存足够", "group": "model", "type": "int", "min": 1, "max": 5},
-    "idle_unload_s": {"label": "空闲卸载（秒）", "desc": "0 = 不自动卸载；设为大于 0 会自动开启懒加载（卸载后由下次请求自动拉回，默认模型同样适用）", "group": "model", "type": "int", "min": 0, "max": 86400},
+    "idle_unload_s": {"label": "空闲卸载（秒）", "desc": "0 = 不自动卸载；开启后最小 60 秒（推荐 5 分钟起）；设为大于 0 会自动开启懒加载（卸载后由下次请求自动拉回，默认模型同样适用）", "group": "model", "type": "int", "min": 0, "max": 86400},
     "memory_guard": {"label": "严格内存守卫", "desc": "加载前预判内存与显存；关闭时仍按裸峰值硬拦，仅不额外预留安全余量", "group": "model", "type": "bool"},
     "local_models": {"label": "本机可调用模型", "desc": "允许本地调用方使用的模型（空=按设备硬件自动推荐）；不可切换模型时以此为准", "group": "model", "type": "multi"},
     "allow_model_switch": {"label": "允许调用方按参数选择模型", "desc": "默认开启：可在 GET /v1/models/available 返回的可用模型间用 model 参数选择（已启动模型，以及懒加载开启时支持懒加载的模型）；加载/卸载仍仅限后台", "group": "model", "type": "bool"},
@@ -561,6 +575,12 @@ def _validate_setting(key: str, value: Any) -> Any:
         hi = int(meta.get("max", 2**31 - 1))
         if n < lo or n > hi:
             raise AppError(f"{meta['label']} 需在 {lo} ~ {hi} 之间", 400, "INVALID_SETTING")
+        if key == "idle_unload_s" and 0 < n < runtime_config.IDLE_UNLOAD_MIN_S:
+            raise AppError(
+                f"空闲卸载开启后最小 {runtime_config.IDLE_UNLOAD_MIN_S} 秒（关闭请填 0）",
+                400,
+                "INVALID_SETTING",
+            )
         return n
     if kind == "multi":
         items = [str(x).strip() for x in (value or []) if str(x).strip()] if not isinstance(value, str) else [x.strip() for x in value.split(",") if x.strip()]
@@ -689,9 +709,18 @@ def get_boot_settings() -> dict:
     """单文件夹便携版启动配置：所有用户设置都可在 Web 修改，无需编辑 .env。"""
     # 非阻塞读取：云端地址过期时由后台线程刷新，不让外网慢/断网拖住设置页
     ep = endpoint_discovery.snapshot()
+    values = boot_config.public_values()
+    host_meta = values.get("HOST")
+    port_meta = values.get("PORT")
+    saved_host = host_meta.get("value") if isinstance(host_meta, dict) else host_meta
+    saved_port = port_meta.get("value") if isinstance(port_meta, dict) else port_meta
+    net = runtime_info.access_urls(saved_port or config.gateway_port(), saved_host or config.gateway_host())
+    net["running_host"] = _PROCESS_LISTEN_HOST
+    net["running_port"] = _PROCESS_LISTEN_PORT
     return {
         "ok": True,
-        "values": boot_config.public_values(),
+        "values": values,
+        "network": net,
         "runtime": runtime_config.public_settings(),
         "schema": _SCHEMA_META,
         "model_keys": catalog.reverse_keys() + [catalog.FORWARD_MODEL.key],
@@ -970,6 +999,36 @@ def admin_cancel_job(job_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# chem（管理页内联结构式渲染：模型调试页的路线可视化）
+# ---------------------------------------------------------------------------
+@router.post("/chem/depict")
+def admin_chem_depict(body: Optional[Dict[str, Any]] = None) -> dict:
+    """批量把 SMILES 渲染成内联 SVG，供调试页展示结构式路线（结果带短缓存）。"""
+    data = body or {}
+    raw = data.get("smiles")
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = [x for x in raw if isinstance(x, str)]
+    else:
+        items = []
+    try:
+        width = int(data.get("width") or 360)
+        height = int(data.get("height") or 280)
+    except (TypeError, ValueError):
+        width, height = 360, 280
+    width = max(160, min(900, width))
+    height = max(120, min(700, height))
+    images: Dict[str, Any] = {}
+    for smiles in items[:80]:
+        key = smiles.strip()
+        if not key or key in images:
+            continue
+        images[key] = chem_toolkit.capture_route_svg(key, width, height)
+    return {"ok": True, "images": images, "count": len(images)}
+
+
+# ---------------------------------------------------------------------------
 # debug（模型调试页：运行状况 + 直接调用模型测试）
 # ---------------------------------------------------------------------------
 _DEBUG_USER = {"id": None, "name": "debug", "role": "admin", "source": "admin"}
@@ -1198,16 +1257,24 @@ def debug_run(body: Optional[Dict[str, Any]] = None) -> dict:
 # users（账号池 / API 密钥）
 # ---------------------------------------------------------------------------
 @router.get("/users")
-def list_users() -> dict:
-    users = store.list_users()
-    return {
-        "ok": True,
-        "users": users,
+def list_users(
+    q: str = "",
+    status: str = "all",
+    credit: str = "all",
+    sort: str = "newest",
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+) -> dict:
+    meta = {
         "api_key_required": bool(runtime_config.get("api_key_required")),
         "key_credit_enabled": bool(runtime_config.get("key_credit_enabled")),
         "key_credit_cost": int(runtime_config.get("key_credit_cost") or 0),
         "auth_status": admin_auth.status(),
-        "stats": {
+    }
+    # 旧调用方（不带分页参数且无筛选）：保持返回全量 users，字段向后兼容
+    if page is None and page_size is None and not q.strip() and status in ("", "all") and credit in ("", "all") and sort in ("", "newest"):
+        users = store.list_users()
+        stats = {
             "total": len(users),
             "active": sum(1 for u in users if not u["disabled"]),
             "disabled": sum(1 for u in users if u["disabled"]),
@@ -1216,8 +1283,27 @@ def list_users() -> dict:
             "today_done": sum(u["todayDone"] for u in users),
             "total_requests": sum(u["totalCount"] for u in users),
             "total_credits": sum(int(u.get("credits") or 0) for u in users),
-        },
-    }
+        }
+        return {
+            "ok": True,
+            "users": users,
+            "paged": False,
+            "total": len(users),
+            "page": 1,
+            "page_size": len(users) or 10,
+            "pages": 1,
+            "stats": stats,
+            **meta,
+        }
+    out = store.query_users(
+        q=q,
+        status=status,
+        credit=credit,
+        sort=sort,
+        page=page if page is not None else 1,
+        page_size=page_size if page_size is not None else 10,
+    )
+    return {"ok": True, "paged": True, **out, **meta}
 
 
 @router.post("/users")
@@ -1378,25 +1464,36 @@ def access(request: Request) -> dict:
     mgr = _mgr()
     default = mgr.default_model()
     base = _base_url(request)
-    users = store.list_users()
+    access_users = store.query_users(page=1, page_size=2, sort="oldest")
+    users = access_users["users"]
+    users_total = int(access_users["stats"].get("total") or 0)
     available = access_policy.local_models()
     assigned = access_policy.assigned_model()
     rec = hardware.recommendations()
     # 界面不展示服务器地址：示例里的地址统一用占位符，复制时前端再替换成当前来源地址；
     # 响应字段名与结构保持不变，避免影响既有调用方。
     PH = "{base_url}"
+    net = runtime_info.access_urls(_PROCESS_LISTEN_PORT, _PROCESS_LISTEN_HOST)
     return {
         "ok": True,
         "base_url": PH,
         "endpoint_url": PH,
         "v1_url": PH,
+        "access_urls": net["urls"],
+        "lan_urls": net["lan_urls"],
+        "listen_host": net["listen_host"],
+        "lan_enabled": net["lan_enabled"],
         "default_model": assigned,
         "models": available,
+        "lazy_models": access_policy.lazy_models(),
+        "lazy_load": access_policy.lazy_enabled(),
+        "callable_models": access_policy.callable_models(),
         "assigned_model": assigned,
         "allow_model_switch": access_policy.allow_switch(),
         "recommended_primary": rec["recommended_primary"],
         "auth_required": bool(runtime_config.get("api_key_required")),
         "users": [{"name": u["name"], "hint": u["keyHint"], "role": u["role"]} for u in users],
+        "users_total": users_total,
         "snippets": {
             "curl_infer": (
                 f"curl -X POST {PH}/ \\\n"

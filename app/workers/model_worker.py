@@ -82,6 +82,12 @@ class StateWriter:
             "error": host.error,
             "progress": round(float(host._progress_now()), 1),  # noqa: SLF001
             "load_seconds": host.load_seconds,
+            # 阶段插值元数据：网关在两次状态写入之间用它们把进度平滑推进（不依赖 worker 线程心跳，
+            # 避免 Windows spawn 规则子进程时因进程内已有线程而死锁）
+            "phase_from": round(float(getattr(host, "_phase_from", 0.0) or 0.0), 1),
+            "phase_to": round(float(getattr(host, "_phase_to", 0.0) or 0.0), 1),
+            "phase_est_s": float(getattr(host, "_phase_est", 0.0) or 0.0),
+            "phase_started_at": float(getattr(host, "_stage_started_at", 0.0) or 0.0),
         }
         payload.update(extra)
         self.write(payload)

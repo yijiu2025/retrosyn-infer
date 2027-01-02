@@ -93,12 +93,12 @@ def invalidate_cache() -> None:
 
 
 def device_info(force_gpu: bool = False) -> Dict[str, Any]:
-    """读取内存 / CPU / GPU / 磁盘（整机 2 秒缓存，GPU 5 秒缓存可 force 刷新）。"""
+    """读取内存 / CPU / GPU / 磁盘（整机 5 秒缓存；GPU 过期时后台刷新，不阻塞请求）。"""
     now = time.time()
     if not force_gpu:
         with _static_lock:
             cached_device = _device_cache["data"]
-            if cached_device and now - _device_cache["at"] < 2.0:
+            if cached_device and now - _device_cache["at"] < 5.0:
                 return cached_device
     with _static_lock:
         cached = _static_cache["data"]

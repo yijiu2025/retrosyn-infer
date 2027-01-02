@@ -69,7 +69,9 @@ class AbstractSmilesTransformerModel(Generic[InputType, ReactionType]):
         vocab_path = get_unique_file_in_dir(self.model_dir, pattern="*.txt")
 
         with suppress_outputs():
-            self.model = TransformerModel.load_from_checkpoint(chkpt_path, vocab_path=vocab_path)
+            from retrochimera.utils.checkpoint import load_inference_model
+
+            self.model = load_inference_model(TransformerModel, chkpt_path, vocab_path=vocab_path)
 
         self.model = self.model.to(self.device)
         self.model.eval()

@@ -77,7 +77,7 @@ curl -X POST http://127.0.0.1:8001/ \
 | `max_calls` | int | 60 | 5 ~ 400 | 模型调用次数上限 |
 | `time_limit` | float | 120 | 10 ~ 600 秒 | 单次搜索时间上限 |
 | `max_depth` | int | 3 | 1 ~ 8 | 路线最大深度 |
-| `max_heavy_atoms` | int | 10 | 1 ~ 40 | 单分子重原子数上限 |
+| `max_heavy_atoms` | int | 0（自动） | 0 ~ 40 | 可购买原料的重原子数上限；0=按目标大小自动取 10~40，显式 1~40 优先生效 |
 | `preset` | string | `fast` | `fast` / `balanced` / `broad` / `verified` / `mcts` / `pdvn` | 预设档位；显式参数优先级更高 |
 | `use_forward_filter` | bool | false | — | 用正向模型做前体过滤（需 `forward_pistachio`） |
 | `forward_top_k` | int | 5 | 1 ~ 50 | 正向过滤返回数 |

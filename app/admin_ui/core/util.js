@@ -36,7 +36,27 @@ export function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 export function icon(name, cls) {
-  return '<svg class="ico' + (cls ? ' ' + cls : '') + '"><use href="#i-' + esc(name) + '"></use></svg>';
+  return '<svg class="ico' + (cls ? ' ' + cls : '') + '" aria-hidden="true" focusable="false"><use href="#i-' + esc(name) + '"></use></svg>';
+}
+/* 统一清理后端 / 上游透传的原始错误文本：
+ * - 剥掉 HTML 错误页（如 nginx「502 Bad Gateway」整页），优先保留 <title>；
+ * - 折叠 http(s) 地址、IPv4、localhost、[::1] 为本机「后台服务」；
+ * - 合并多余空白。 */
+export function cleanMsg(text) {
+  let s = String(text == null ? '' : text);
+  if (/<\/?[a-z][\s\S]*>/i.test(s)) {
+    const title = (s.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
+    s = title || s.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+  }
+  return s
+    .replace(/https?:\/\/[^\s，。；;）)，、"']+/g, '后台服务')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '后台服务')
+    .replace(/\blocalhost(?::\d+)?\b/gi, '后台服务')
+    .replace(/\[::1\](?::\d+)?/g, '后台服务')
+    .replace(/(?:后台服务[\s/:：-]*){2,}/g, '后台服务')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 export function num(v) { const n = Number(v); return isFinite(n) ? n : 0; }
 export function fmtInt(n) { return num(n).toLocaleString('zh-CN'); }
@@ -82,10 +102,13 @@ export function fmtEta(sec) {
   if (s < 60) return '约 ' + s + ' 秒';
   return '约 ' + Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
 }
-export function loadingLabel(m) {
-  return (m.phase || '加载中') + ' · ' + num(m.progress).toFixed(0) + '%' +
+export function loadingMeta(m) {
+  return num(m.progress).toFixed(0) + '%' +
     (m.eta_seconds ? ' · 预计还需 ' + fmtEta(m.eta_seconds) : '') +
     (m.elapsed ? ' · 已用 ' + num(m.elapsed).toFixed(0) + 's' : '');
+}
+export function loadingLabel(m) {
+  return (m.phase || '加载中') + ' · ' + loadingMeta(m);
 }
 export function hashStr(s) {
   let h = 2166136261;
@@ -93,26 +116,67 @@ export function hashStr(s) {
   return String(h >>> 0);
 }
 
+const TOAST_ICON = { ok: 'check', error: 'info', warn: 'info', info: 'info' };
+
 let modalCloseHook = null;
+let modalLastFocus = null;
+let modalKeyHandler = null;
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 export function setModalCloseHook(fn) { modalCloseHook = fn; }
 export function toast(msg, kind = '') {
   const el = $('#toast');
-  el.textContent = msg;
+  el.innerHTML = icon(TOAST_ICON[kind] || 'info') + '<span>' + esc(msg) + '</span>';
   el.className = 'toast ' + kind;
   el.classList.remove('hidden');
+  // 连续 toast 时重放入场动画
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  el.style.animation = '';
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.add('hidden'), kind === 'error' ? 4200 : 2400);
 }
 export function openModal(title, bodyHtml, footHtml) {
   modalCloseHook = null;
+  const modal = $('#modal');
+  if (!modal) return;
+  if (modal.classList.contains('hidden')) modalLastFocus = document.activeElement;
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = bodyHtml;
-  $('#modalFoot').innerHTML = footHtml || '<button class="btn" data-modal-close>关闭</button>';
-  $('#modal').classList.remove('hidden');
+  $('#modalFoot').innerHTML = footHtml || '<button type="button" class="btn" data-modal-close>关闭</button>';
+  modal.classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  if (!modalKeyHandler) {
+    // Esc 关闭 + Tab 焦点陷阱（弹窗打开期间焦点不逃逸到背景页）
+    modalKeyHandler = e => {
+      if (modal.classList.contains('hidden')) return;
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+      if (e.key !== 'Tab') return;
+      const items = $$(FOCUSABLE, modal).filter(el => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      const activeEl = document.activeElement;
+      if (e.shiftKey && (activeEl === first || !modal.contains(activeEl))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (activeEl === last || !modal.contains(activeEl))) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener('keydown', modalKeyHandler);
+  }
+  requestAnimationFrame(() => {
+    if (modal.classList.contains('hidden')) return;
+    if (modal.contains(document.activeElement)) return; // 调用方已主动聚焦（如输入框）
+    const target = $('#modalFoot .btn.primary') || $('#modalFoot .btn') || $$(FOCUSABLE, modal)[0];
+    if (target && modal.contains(target)) { try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); } }
+  });
 }
 export function closeModal() {
-  $('#modal').classList.add('hidden');
-  if (modalCloseHook) { modalCloseHook(); modalCloseHook = null; }
+  const modal = $('#modal');
+  const wasOpen = !!modal && !modal.classList.contains('hidden');
+  if (modal) modal.classList.add('hidden');
+  document.body.classList.remove('modal-open');
+  if (wasOpen && modalLastFocus && document.contains(modalLastFocus)) {
+    try { modalLastFocus.focus({ preventScroll: true }); } catch (e) { /* 原元素可能已卸载 */ }
+  }
+  modalLastFocus = null;
+  if (modalCloseHook) { const hook = modalCloseHook; modalCloseHook = null; hook(); }
 }
 export function copyText(text, okMsg = '已复制') {
   const done = () => toast(okMsg, 'ok');
@@ -162,6 +226,7 @@ export function promptDialog(title, label, initial, onOk, validate) {
     '<div class="field"><label for="dlgInput">' + esc(label) + '</label><input type="text" id="dlgInput" value="' + esc(initial) + '"></div>',
     '<button class="btn" data-modal-close>取消</button><button class="btn primary" id="dlgConfirm">保存</button>');
   $('#dlgInput').focus();
+  $('#dlgInput').select();
   const submit = async () => {
     const raw = $('#dlgInput').value.trim();
     const err = validate && validate(raw);

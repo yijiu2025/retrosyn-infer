@@ -1,7 +1,7 @@
 /* 运行日志：等级筛选、关键字检索、暂停自动刷新与清空 */
 import { $, $$, esc, fmtTime, icon, toast, confirmDialog } from '../core/util.js';
 import { api } from '../core/api.js';
-import { state, renderIfChanged, loadPage, clearTimer } from '../core/state.js';
+import { state, renderIfChanged, loadPage, clearTimer, paintZone } from '../core/state.js';
 
 const LEVELS = [['', '全部'], ['info', 'INFO'], ['warn', 'WARN'], ['error', 'ERROR']];
 
@@ -13,13 +13,21 @@ function safeMsg(text) {
     .replace(/后台服务后台服务/g, '后台服务');
 }
 
+// 筛选/搜索触发的加载会递增该序号；迟到的旧查询结果直接丢弃，避免筛选条件与内容错位
+let querySeq = 0;
+
 export async function load() {
+  const my = ++querySeq;
   const data = await api('/admin/api/logs?limit=200&level=' + encodeURIComponent(state.logsLevel) + '&q=' + encodeURIComponent(state.logsQuery));
-  if (state.page !== 'logs') return;
+  if (state.page !== 'logs' || my !== querySeq) return;
   state.data.logs = data;
   renderIfChanged('logs', data);
+  return data;
 }
-export { load as silent };
+export async function silent() {
+  const data = await api('/admin/api/logs?limit=200&level=' + encodeURIComponent(state.logsLevel) + '&q=' + encodeURIComponent(state.logsQuery));
+  return state.page === 'logs' ? data : null;
+}
 
 export function paint(data) {
   const box = $('#content'), logs = data.logs || [];
@@ -35,12 +43,13 @@ export function paint(data) {
   }
   const rows = logs.length ? logs.map(l =>
     '<div class="log-row"><span class="log-time">' + fmtTime(l.ts) + '</span>' +
-    '<span class="lvl ' + (l.level === 'error' ? 'error' : (l.level === 'warn' ? 'warn' : 'info')) + '">' + esc(l.level.toUpperCase()) + '</span>' +
+    '<span class="lvl ' + (l.level === 'error' ? 'error' : (l.level === 'warn' ? 'warn' : 'info')) + '">' + esc(String(l.level || 'info').toUpperCase()) + '</span>' +
     '<span class="log-src">' + esc(l.source) + '</span><span class="grow">' + esc(safeMsg(l.message)) + '</span></div>'
   ).join('') : '<div class="empty">暂无匹配日志</div>';
-  $('#lgRows').innerHTML = rows;
-  $('#lgCount').textContent = '当前显示 ' + logs.length + ' 条（最多保留最近 2000 条）';
-  $('#lgPause').innerHTML = icon(state.logsPaused ? 'play' : 'pause') + (state.logsPaused ? '继续刷新' : '暂停刷新');
+  // 内容未变时不触碰 DOM（SSE 每次事件都会触发刷新）
+  paintZone('#lgRows', rows);
+  paintZone('#lgCount', '当前显示 ' + logs.length + ' 条（最多保留最近 2000 条）');
+  paintZone('#lgPause', icon(state.logsPaused ? 'play' : 'pause') + (state.logsPaused ? '继续刷新' : '暂停刷新'));
   $$('#lgLevels [data-lvl]').forEach(btn => btn.classList.toggle('primary', btn.getAttribute('data-lvl') === state.logsLevel));
 }
 
